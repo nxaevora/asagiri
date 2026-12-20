@@ -3,7 +3,7 @@
 
 # Asagiri design
 
-Status: accepted as the plan for the prototype. Nothing here is built. A number marked "measured" comes from the current renderer. Everything else is a plan.
+Status: accepted as the plan for the prototype. The memory import probe exists, and no renderer code exists. A number marked "measured" comes from the current renderer. Everything else is a plan.
 
 ## Goal
 
@@ -28,7 +28,7 @@ has to change too. The GPU has room, so Asagiri may move work from the CPU to th
 1. **Decode once.** A state object, a program or a texture is turned into its Vulkan form when it is first seen. A draw looks up small ids. It does not read registers and does not hash state.
 2. **Trust the fences.** The guest API has explicit fences and coherent memory. The software may not change memory that a submitted frame still reads. Asagiri uses that contract and does not compare or
    hash buffer contents at each draw. A debug mode checks the contract and reports each violation.
-3. **No copy without a need.** Buffers that the guest writes are read in place by the GPU if the host allows it. Results of the GPU stay on the GPU until somebody reads them.
+3. **No copy without a need.** Guest buffers are copied into device memory at most once for each frame and range. Results of the GPU stay on the GPU until somebody reads them.
 4. **Few passes.** Work that needs no render target does not end a render pass.
 5. **Wake a thread only when it has work, and take no shared lock for each draw.** The current renderer loses about 4.6 ms a frame in calls that wake threads and 3.0 ms in contended locks (measured).
 6. **Nothing is skipped in silence.** An operation that Asagiri does not support is reported with its name and stops the use of Asagiri for the run.
@@ -63,7 +63,7 @@ through a call.
 
 **Asagiri to engine (callbacks)**
 
-- `memory_find`: guest GPU address and size to a host pointer and, if imported, a Vulkan buffer and offset.
+- `memory_find`: guest GPU address and size to a host pointer.
 - `object_find`: address and generation to the description of a texture, pool, event or sync object.
 - `shader_get`: program and stage to SPIR-V and its binding layout.
 - `frame_done`: the GPU finished a frame. The engine signals the guest from this, and nothing else signals it.
@@ -76,13 +76,19 @@ names them by address and generation. Asagiri resolves them at submit and report
 
 ## Memory
 
-This is the most important open decision, because the buffer work is the largest part of a draw (10.2 of 22 ms, measured). Today the GPU cannot see guest memory. Each range is copied, tracked and compared.
+The decision is plan B: one upload for each frame and range, found from the list at submit, into a ring in device memory, with no compare at each draw. Buffer work is the largest part of a draw (10.2 of 22 ms, measured). Today the GPU cannot see guest memory. Each range is copied, tracked and compared.
 
-- **Plan A**: import guest memory into Vulkan with `VK_EXT_external_memory_host`, and let vertex, index and uniform reads go to it directly. A draw then only needs an offset.
-- **Plan B**, if the import fails or is slow: one upload per frame and range, found from the list at submit, into a ring in device memory. No compare at each draw.
+Plan A was to import guest memory into Vulkan with `VK_EXT_external_memory_host`, and let vertex, index and uniform reads go to it directly so that a draw only needs an offset. Plan A is rejected because imported memory is too slow to read on the GPU. More than one pass of a frame reads the same range, so one upload costs less than many slow reads.
 
-Plan A needs a test first: whether the driver imports memory that is mapped the way the engine maps it, how fast the GPU reads it, and how it behaves on NVIDIA, AMD and Intel. Results of the GPU
-(skinned vertices, storage buffers, targets) live in device memory in both plans, with a table of ranges. A later read of such a range uses the device copy.
+The [memory import probe](../probes/host_import/README.md) measured this on two PC graphics cards, an RTX 2060 SUPER and a GTX 1650, both at PCIe 3.0 x4. AMD and Intel are not tested.
+
+- On the RTX 2060 SUPER, GPU linear read speed is 423 GB/s from device memory and 3.2 GB/s from imported memory.
+- On the RTX 2060 SUPER, GPU 16-byte read speed with a 128-byte stride is 85 GB/s from device memory and 0.39 GB/s from imported memory.
+- The import works for committed memory: one 2 GB buffer, 16 buffers of 256 MB, and one import for each committed 2 MB block. The GPU sees CPU writes made after the import.
+- A range with uncommitted pages cannot be imported, and after the failed import all later allocations of the process failed.
+- The import marks all pages in the write watch one time. After a reset the watch is exact.
+
+Results of the GPU (skinned vertices, storage buffers, targets) live in device memory, with a table of ranges. A later read of such a range uses the device copy.
 
 ## Frame and threads
 
@@ -107,7 +113,7 @@ version comes second, only if the first version is still too slow.
 **Order of work**
 
 1. Count where the skinning draws sit in a frame and whether a batch is legal.
-2. Test the memory import (plan A).
+2. Test the memory import (done, see [Memory](#memory)).
 3. Build the batch behind a switch that is off by default.
 4. Compare.
 
@@ -136,7 +142,7 @@ places with the most risk here, the Vulkan calls and the memory shared with the 
 
 ## Open questions
 
-- Does the memory import work, and how fast is it?
+- Can imported memory be the copy source of the upload, and does this save the CPU copy? It is not measured.
 - Does the software keep the fence contract everywhere? The debug mode of principle 2 answers this.
 - Are the skinning draws of a frame next to each other?
 - Are the same lists submitted again in later frames? If so, their translated form can be kept.

@@ -17,7 +17,7 @@ The goal is 60 frames each second in heavy scenes, with a correct picture. That 
 
 ## Plan
 
-First, we will test whether the GPU can read guest memory in place. Next, we will build a prototype that does only the skinning, and compare it with the current renderer in the same scene. Work continues only if the result is good. The [design](docs/design.md) has the details and the pass criteria. NXAevora keeps using its current renderer until Asagiri can replace it.
+The memory import test is done, and the design uses one upload for each frame and range. Next, we will build a prototype that does only the skinning, and compare it with the current renderer in the same scene. Work continues only if the result is good. The [design](docs/design.md) has the details and the pass criteria. NXAevora keeps using its current renderer until Asagiri can replace it.
 
 ## Contributing
 
