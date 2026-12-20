@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#version 450
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Input { uint words[]; };
+layout(set = 0, binding = 1) writeonly buffer Output { uint sums[]; };
+layout(push_constant) uniform Params {
+    uint count;
+    uint strideWords;
+    uint pad0;
+    uint pad1;
+}
+params;
+const uint WorkgroupSize = 256u;
+const uint ItemsPerThread = 16u;
+shared uint partial[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * (WorkgroupSize * ItemsPerThread) + tid;
+    uint sum = 0u;
+    if (params.strideWords == 0u) {
+        for (uint k = 0u; k < ItemsPerThread; ++k) {
+            uint index = base + k * WorkgroupSize;
+            if (index < params.count) { sum += words[index]; }
+        }
+    } else {
+        for (uint k = 0u; k < ItemsPerThread; ++k) {
+            uint index = base + k * WorkgroupSize;
+            if (index < params.count) {
+                uint word = index * params.strideWords;
+                sum += words[word] + words[word + 1u] + words[word + 2u] + words[word + 3u];
+            }
+        }
+    }
+    partial[tid] = sum;
+    memoryBarrierShared();
+    barrier();
+    for (uint stride = WorkgroupSize / 2u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) { partial[tid] += partial[tid + stride]; }
+        memoryBarrierShared();
+        barrier();
+    }
+    if (tid == 0u) { sums[gl_WorkGroupID.x] = partial[0]; }
+}
