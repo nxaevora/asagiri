@@ -7,7 +7,7 @@ Asagiri Renderer (朝霧, morning mist in Japanese) is a Vulkan renderer for [NX
 
 ## Status
 
-Asagiri Renderer is in the design stage. There is no renderer code, nothing to build and nothing to run. The interface to NXAevora Engine is not designed yet.
+The design of the prototype is written. Read it in [docs/design.md](docs/design.md). There is no renderer code yet, so there is nothing to build and nothing to run.
 
 ## Why a new renderer
 
@@ -17,7 +17,7 @@ The goal is 60 frames each second in heavy scenes, with a correct picture. That 
 
 ## Plan
 
-First, we will design the interface to NXAevora Engine. Next, we will build a small prototype of one part of the frame and compare it with the current renderer in the same scene. Work continues only if the result is good. NXAevora keeps using its current renderer until Asagiri can replace it.
+First, we will test whether the GPU can read guest memory in place. Next, we will build a prototype that does only the skinning, and compare it with the current renderer in the same scene. Work continues only if the result is good. The [design](docs/design.md) has the details and the pass criteria. NXAevora keeps using its current renderer until Asagiri can replace it.
 
 ## Contributing
 
@@ -31,4 +31,4 @@ This repository contains no game files, no keys and no extracted assets. You mus
 
 ## License
 
-Asagiri Renderer is free software under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE).
+Asagiri Renderer is free software under the GNU General Public License, version 3 or later. See [LICENSE](LICENSE). Files that come from other projects are listed in [docs/CREDITS.md](docs/CREDITS.md).
