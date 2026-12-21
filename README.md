@@ -3,9 +3,17 @@
 
 # Asagiri
 
-![Asagiri mascot: a morning mist drifter](assets/asagiri.svg)
+<p align="center">
+ <img alt="Asagiri mascot: a morning mist drifter" src="assets/asagiri.svg" width="320">
+ <br>
+ <strong>a goofy logo that looks like Asagiri's "mascot"?</strong>
+</p>
 
-Asagiri (朝霧, morning mist in Japanese) is a Vulkan renderer for [NXAevora Engine](https://github.com/nxaevora/NXAevora), targeting specific NX software.
+Asagiri (朝霧, morning mist in Japanese) is a Vulkan renderer for [NXAevora Engine](https://github.com/nxaevora/NXAevora), targeting specific NX software. It replaces the draw core of the existing renderer step by step, and the goal is the same picture in less time, measured in the same scenes.
+
+The current renderer spends most of its frame on repeated work. Every draw checks and copies its buffer ranges again, even when nothing has changed, and the replay thread decodes tens of thousands of recorded operations one at a time. Asagiri cuts at the recorded command lists and rebuilds the path from them to the GPU, so this repeated work leaves the draw path. The engine keeps the guest API, the Vulkan device, shader translation, fences, present, menu and effects.
+
+The project is in the design phase and no renderer code exists yet. The first milestone is a vertical slice that draws one full frame of the simplest scene. The architecture, the measurements and the prototype plan are in [docs/design.md](docs/design.md).
 
 ## Principles
 
