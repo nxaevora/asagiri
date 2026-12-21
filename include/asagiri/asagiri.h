@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 // Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
-#define ASAGIRI_INTERFACE_VERSION 1u
+#define ASAGIRI_INTERFACE_VERSION 2u
 
 // Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
 typedef uint64_t asagiri_vulkan_handle;
@@ -192,6 +192,10 @@ typedef struct asagiri_submission {
     const asagiri_submission_target* targets;
     uint32_t target_count;
     uint64_t frame_number;
+    // Engine-owned fence, created before submission_submit and signaled by the engine at vkQueueSubmit.
+    asagiri_vulkan_handle completion_fence;
+    // 1 when this submission is the last queue submission of its frame, else 0.
+    uint32_t is_frame_last;
 } asagiri_submission;
 
 // Creates one Asagiri instance. Validates info, out_instance, the nested headers, all 8 callbacks and the handles.

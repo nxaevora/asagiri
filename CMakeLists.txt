@@ -16,12 +16,26 @@ endif()
 
 option(ASAGIRI_BUILD_TESTS "Build the Asagiri host tests" ON)
 
+include(FetchContent)
+FetchContent_Declare(
+    vulkan_headers
+    URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.365.tar.gz
+    URL_HASH SHA256=ed832b3292cce324ebba6522fd2d3004bf1b797fa49bfbcad0b302ff23d56abc
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+)
+FetchContent_MakeAvailable(vulkan_headers)
+
+find_package(Threads REQUIRED)
+
 add_library(asagiri STATIC
     src/asagiri_stub.cpp
+    src/vulkan_loader.cpp
 )
 target_include_directories(asagiri PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
+target_compile_definitions(asagiri PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
+target_link_libraries(asagiri PRIVATE Vulkan::Headers Threads::Threads)
 target_compile_options(asagiri PRIVATE -Wall -Wextra)
 
 if(ASAGIRI_BUILD_TESTS)
@@ -42,4 +56,10 @@ if(ASAGIRI_BUILD_TESTS)
     target_link_libraries(asagiri_test_stub PRIVATE asagiri)
     target_compile_options(asagiri_test_stub PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_stub COMMAND asagiri_test_stub)
+
+    add_executable(asagiri_test_submission_loop tests/test_submission_loop.cpp)
+    target_link_libraries(asagiri_test_submission_loop PRIVATE asagiri Vulkan::Headers)
+    target_compile_definitions(asagiri_test_submission_loop PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
+    target_compile_options(asagiri_test_submission_loop PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_submission_loop COMMAND asagiri_test_submission_loop)
 endif()

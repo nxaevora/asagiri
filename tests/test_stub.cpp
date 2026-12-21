@@ -12,13 +12,9 @@ struct LogState {
     asagiri_log_level last_level = ASAGIRI_LOG_INFO;
 };
 
-void* dummy_memory_find(void*, uint64_t, uint64_t) {
-    return nullptr;
-}
+void* dummy_memory_find(void*, uint64_t, uint64_t) { return nullptr; }
 
-bool dummy_object_find(void*, uint64_t, uint64_t, asagiri_object_desc*) {
-    return false;
-}
+bool dummy_object_find(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
 
 asagiri_result dummy_shader_get(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) {
     return ASAGIRI_RESULT_UNSUPPORTED;
@@ -108,10 +104,10 @@ void test_create_rejects_null_log() {
 void test_create_rejects_wrong_version() {
     LogState state;
     asagiri_create_info info = make_valid_info(&state);
-    info.version = 2u;
+    info.version = ASAGIRI_INTERFACE_VERSION + 1u;
     asagiri* out = nullptr;
-    expect_result("create(version 2)", asagiri_create(&info, &out), ASAGIRI_RESULT_INVALID_ARGUMENT);
-    expect_true("create(version 2) leaves out NULL", out == nullptr);
+    expect_result("create(version + 1)", asagiri_create(&info, &out), ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_true("create(version + 1) leaves out NULL", out == nullptr);
 }
 
 void test_create_rejects_bad_headers_and_flags() {
@@ -125,7 +121,7 @@ void test_create_rejects_bad_headers_and_flags() {
     expect_create_rejected("create(settings size mismatch)", info);
 
     info = make_valid_info(&state);
-    info.settings.version = 2u;
+    info.settings.version = ASAGIRI_INTERFACE_VERSION + 1u;
     expect_create_rejected("create(settings version mismatch)", info);
 
     info = make_valid_info(&state);
@@ -137,7 +133,7 @@ void test_create_rejects_bad_headers_and_flags() {
     expect_create_rejected("create(callbacks size mismatch)", info);
 
     info = make_valid_info(&state);
-    info.callbacks.version = 2u;
+    info.callbacks.version = ASAGIRI_INTERFACE_VERSION + 1u;
     expect_create_rejected("create(callbacks version mismatch)", info);
 }
 
@@ -189,66 +185,19 @@ void test_create_rejects_zero_handles() {
     expect_create_rejected("create(queue 0)", info);
 }
 
-void test_create_valid_and_destroy() {
-    LogState state;
-    asagiri_create_info info = make_valid_info(&state);
-    asagiri* instance = nullptr;
-    expect_result("create(valid)", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
-    expect_true("create(valid) sets instance", instance != nullptr);
-    expect_true("create(valid) does not log", state.count == 0);
-    if (instance != nullptr) {
-        expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
-    }
-    expect_result("destroy(NULL)", asagiri_destroy(nullptr), ASAGIRI_RESULT_INVALID_ARGUMENT);
-}
-
-void test_unsupported_calls() {
-    LogState state;
-    asagiri_create_info info = make_valid_info(&state);
-    asagiri* instance = nullptr;
-    expect_result("create(valid)", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
-    if (instance == nullptr) {
-        expect_true("create(valid) sets instance", false);
-        return;
-    }
-
-    auto expect_unsupported = [&state](const char* what, asagiri_result result) {
-        expect_result(what, result, ASAGIRI_RESULT_UNSUPPORTED);
-        expect_true("unsupported call logs once", state.count == 1);
-        expect_true("unsupported call logs error", state.last_level == ASAGIRI_LOG_ERROR);
-        state.count = 0;
-        state.last_level = ASAGIRI_LOG_INFO;
-    };
-
+void test_submission_submit_rejects_null_instance() {
     asagiri_submission submission{};
     submission.size = sizeof(submission);
     submission.version = ASAGIRI_INTERFACE_VERSION;
     const char* reason = nullptr;
-    expect_unsupported("submission_submit", asagiri_submission_submit(instance, &submission, &reason));
-    expect_true("submission_submit sets reason", reason != nullptr);
+    expect_result("submission_submit(NULL instance)", asagiri_submission_submit(nullptr, &submission, &reason),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_true("submission_submit(NULL instance) sets reason", reason != nullptr);
 
-    expect_unsupported("submission_submit(out_reason NULL)",
-                       asagiri_submission_submit(instance, &submission, nullptr));
-
-    asagiri_object_event object{};
-    object.size = sizeof(object);
-    object.version = ASAGIRI_INTERFACE_VERSION;
-    expect_unsupported("object_changed", asagiri_object_changed(instance, &object));
-    expect_unsupported("object_removed", asagiri_object_removed(instance, &object));
-
-    asagiri_range range{};
-    range.size = sizeof(range);
-    range.version = ASAGIRI_INTERFACE_VERSION;
-    expect_unsupported("range_need_read", asagiri_range_need_read(instance, &range));
-    expect_unsupported("range_need_write", asagiri_range_need_write(instance, &range));
-
-    asagiri_target target{};
-    target.size = sizeof(target);
-    target.version = ASAGIRI_INTERFACE_VERSION;
-    expect_unsupported("target_acquire", asagiri_target_acquire(instance, &target));
-    expect_unsupported("target_release", asagiri_target_release(instance, &target));
-
-    expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    reason = nullptr;
+    expect_result("submission_submit(NULL instance, NULL submission)",
+                  asagiri_submission_submit(nullptr, nullptr, &reason), ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_true("submission_submit(NULL instance, NULL submission) sets reason", reason != nullptr);
 }
 
 } // namespace
@@ -260,7 +209,6 @@ int main() {
     test_create_rejects_bad_headers_and_flags();
     test_create_rejects_each_null_callback();
     test_create_rejects_zero_handles();
-    test_create_valid_and_destroy();
-    test_unsupported_calls();
+    test_submission_submit_rejects_null_instance();
     return failures == 0 ? 0 : 1;
 }
