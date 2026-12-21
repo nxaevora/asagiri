@@ -1,0 +1,89 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright 2026 the NXAevora contributors -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="780" viewBox="0 0 1000 780" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444444"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="780" fill="#ffffff"/>
+
+  <!-- zones -->
+  <rect x="20" y="60" width="240" height="640" fill="#f5f5f5" stroke="#999999" rx="8"/>
+  <rect x="310" y="60" width="350" height="640" fill="#eef4fb" stroke="#2e6da4" stroke-width="2" rx="8"/>
+  <rect x="685" y="60" width="295" height="640" fill="#f5f5f5" stroke="#999999" rx="8"/>
+
+  <!-- zone titles -->
+  <text x="140" y="88" text-anchor="middle" font-size="15" font-weight="bold" fill="#222222">Guest threads</text>
+  <text x="140" y="106" text-anchor="middle" font-size="11" fill="#666666">(NXAevora Engine keeps)</text>
+  <text x="485" y="88" text-anchor="middle" font-size="16" font-weight="bold" fill="#2e6da4">Asagiri</text>
+  <text x="485" y="106" text-anchor="middle" font-size="11" fill="#666666">(this repository)</text>
+  <text x="832" y="88" text-anchor="middle" font-size="15" font-weight="bold" fill="#222222">NXAevora Engine</text>
+  <text x="832" y="106" text-anchor="middle" font-size="11" fill="#666666">(keeps)</text>
+
+  <!-- the cut -->
+  <line x1="285" y1="60" x2="285" y2="700" stroke="#c0392b" stroke-width="3" stroke-dasharray="10,6"/>
+  <text x="273" y="380" transform="rotate(-90 273 380)" text-anchor="middle" font-size="12" font-weight="bold" fill="#c0392b">the cut</text>
+
+  <!-- zone A boxes -->
+  <rect x="40" y="130" width="200" height="50" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="140" y="160" text-anchor="middle" font-size="13" fill="#222222">NVN API entry points</text>
+  <rect x="40" y="230" width="200" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="140" y="255" text-anchor="middle" font-size="13" fill="#222222">Record command lists</text>
+  <text x="140" y="275" text-anchor="middle" font-size="13" fill="#222222">(NvnOpList)</text>
+
+  <!-- zone B boxes -->
+  <rect x="330" y="110" width="310" height="50" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="140" text-anchor="middle" font-size="13" fill="#222222">State, pipelines, descriptors</text>
+  <rect x="330" y="230" width="310" height="60" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="265" text-anchor="middle" font-size="13" fill="#222222">Resolve objects and ranges</text>
+  <rect x="330" y="320" width="310" height="50" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="350" text-anchor="middle" font-size="13" fill="#222222">Build the pass list</text>
+  <rect x="330" y="400" width="310" height="50" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="430" text-anchor="middle" font-size="13" fill="#222222">Move skinning draws in front</text>
+  <rect x="330" y="480" width="310" height="50" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="510" text-anchor="middle" font-size="13" fill="#222222">Record render passes</text>
+  <rect x="330" y="580" width="310" height="60" fill="#ffffff" stroke="#2e6da4" rx="6"/>
+  <text x="485" y="605" text-anchor="middle" font-size="13" fill="#222222">Buffers, textures,</text>
+  <text x="485" y="625" text-anchor="middle" font-size="13" fill="#222222">render targets</text>
+
+  <!-- zone C boxes -->
+  <rect x="705" y="110" width="255" height="50" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="140" text-anchor="middle" font-size="13" fill="#222222">Shader translation to SPIR-V</text>
+  <rect x="705" y="230" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="265" text-anchor="middle" font-size="13" fill="#222222">Guest memory, object records</text>
+  <rect x="705" y="395" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="420" text-anchor="middle" font-size="13" fill="#222222">Effects</text>
+  <text x="832" y="440" text-anchor="middle" font-size="13" fill="#222222">(TAA, fog, AO, lighting)</text>
+  <rect x="705" y="475" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="500" text-anchor="middle" font-size="13" fill="#222222">Vulkan device, queues,</text>
+  <text x="832" y="520" text-anchor="middle" font-size="13" fill="#222222">swapchain</text>
+  <rect x="705" y="580" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="605" text-anchor="middle" font-size="13" fill="#222222">Present, fences to the guest,</text>
+  <text x="832" y="625" text-anchor="middle" font-size="13" fill="#222222">menu, save states</text>
+
+  <!-- arrows -->
+  <line x1="140" y1="180" x2="140" y2="225" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="240" y1="260" x2="325" y2="260" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="705" y1="260" x2="645" y2="260" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="290" x2="485" y2="315" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="370" x2="485" y2="395" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="450" x2="485" y2="475" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="640" y1="505" x2="700" y2="505" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="832" y1="535" x2="832" y2="575" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="705" y1="135" x2="645" y2="135" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="640" y1="425" x2="700" y2="425" stroke="#444444" stroke-width="1.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+
+  <!-- arrow labels -->
+  <text x="285" y="250" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">command lists</text>
+  <text x="672" y="250" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">callbacks</text>
+  <text x="672" y="127" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">SPIR-V</text>
+  <text x="672" y="468" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">command buffers</text>
+  <text x="672" y="413" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">effect hooks</text>
+
+  <!-- captions -->
+  <text x="500" y="728" text-anchor="middle" font-size="12" fill="#c0392b">The cut is at the recorded command lists, before they become GPU register writes.</text>
+  <text x="500" y="750" text-anchor="middle" font-size="11" fill="#666666">Threads: guest threads record the lists, the Asagiri thread resolves and records, a completion thread waits once per submission and calls frame_done.</text>
+  <text x="500" y="768" text-anchor="middle" font-size="11" fill="#666666">Interface: one public C header (include/asagiri/asagiri.h), with calls and callbacks. Memory: plan B, one upload a frame and range into a ring in device memory.</text>
+</svg>

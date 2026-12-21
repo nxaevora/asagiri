@@ -1,0 +1,88 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright 2026 the NXAevora contributors -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="830" viewBox="0 0 1000 830" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#444444"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1000" height="830" fill="#ffffff"/>
+
+  <!-- zones -->
+  <rect x="20" y="60" width="240" height="700" fill="#f5f5f5" stroke="#999999" rx="8"/>
+  <rect x="310" y="60" width="350" height="700" fill="#fbf0ee" stroke="#c0392b" stroke-width="2" rx="8"/>
+  <rect x="685" y="60" width="295" height="700" fill="#f5f5f5" stroke="#999999" rx="8"/>
+
+  <!-- zone titles -->
+  <text x="140" y="88" text-anchor="middle" font-size="15" font-weight="bold" fill="#222222">Guest threads</text>
+  <text x="140" y="106" text-anchor="middle" font-size="11" fill="#666666">(NXAevora Engine)</text>
+  <text x="485" y="88" text-anchor="middle" font-size="15" font-weight="bold" fill="#c0392b">Replay thread and draw core</text>
+  <text x="485" y="106" text-anchor="middle" font-size="11" fill="#666666">(NXAevora Engine: frame_run, render_draw)</text>
+  <text x="832" y="88" text-anchor="middle" font-size="15" font-weight="bold" fill="#222222">NXAevora Engine runtime</text>
+  <text x="832" y="106" text-anchor="middle" font-size="11" fill="#666666">(device, release thread, present)</text>
+
+  <!-- zone A boxes -->
+  <rect x="40" y="110" width="200" height="50" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="140" y="140" text-anchor="middle" font-size="13" fill="#222222">NVN API entry points</text>
+  <rect x="40" y="190" width="200" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="140" y="215" text-anchor="middle" font-size="13" fill="#222222">Record command lists</text>
+  <text x="140" y="235" text-anchor="middle" font-size="13" fill="#222222">(NvnOpList)</text>
+
+  <!-- zone B boxes -->
+  <rect x="330" y="190" width="310" height="60" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="225" text-anchor="middle" font-size="13" fill="#222222">Decode op lists, one by one</text>
+  <rect x="330" y="280" width="310" height="50" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="310" text-anchor="middle" font-size="13" fill="#222222">Translate to Maxwell method words</text>
+  <rect x="330" y="360" width="310" height="50" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="390" text-anchor="middle" font-size="13" fill="#222222">Dispatch methods (maxwell3d)</text>
+  <rect x="330" y="440" width="310" height="50" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="470" text-anchor="middle" font-size="13" fill="#222222">Bind and copy buffers, per range</text>
+  <rect x="330" y="520" width="310" height="50" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="550" text-anchor="middle" font-size="13" fill="#222222">Validate state and descriptors</text>
+  <rect x="330" y="600" width="310" height="60" fill="#ffffff" stroke="#c0392b" rx="6"/>
+  <text x="485" y="625" text-anchor="middle" font-size="13" fill="#222222">Record Vulkan commands,</text>
+  <text x="485" y="645" text-anchor="middle" font-size="13" fill="#222222">end pass per skinning draw</text>
+
+  <!-- zone C boxes -->
+  <rect x="705" y="110" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="135" text-anchor="middle" font-size="13" fill="#222222">Effects</text>
+  <text x="832" y="155" text-anchor="middle" font-size="13" fill="#222222">(TAA, fog, AO, lighting)</text>
+  <rect x="705" y="200" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="225" text-anchor="middle" font-size="13" fill="#222222">Release thread</text>
+  <text x="832" y="245" text-anchor="middle" font-size="13" fill="#222222">(land results, write back)</text>
+  <rect x="705" y="435" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="460" text-anchor="middle" font-size="13" fill="#222222">Guest memory</text>
+  <text x="832" y="480" text-anchor="middle" font-size="13" fill="#222222">(copied, tracked, compared)</text>
+  <rect x="705" y="520" width="255" height="50" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="550" text-anchor="middle" font-size="13" fill="#222222">Shader translation to SPIR-V</text>
+  <rect x="705" y="600" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="625" text-anchor="middle" font-size="13" fill="#222222">Vulkan device, queues,</text>
+  <text x="832" y="645" text-anchor="middle" font-size="13" fill="#222222">swapchain</text>
+  <rect x="705" y="690" width="255" height="60" fill="#ffffff" stroke="#666666" rx="6"/>
+  <text x="832" y="715" text-anchor="middle" font-size="13" fill="#222222">Present, fences to the guest,</text>
+  <text x="832" y="735" text-anchor="middle" font-size="13" fill="#222222">menu, save states</text>
+
+  <!-- arrows -->
+  <line x1="140" y1="160" x2="140" y2="185" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="240" y1="220" x2="325" y2="220" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="250" x2="485" y2="275" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="330" x2="485" y2="355" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="410" x2="485" y2="435" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="490" x2="485" y2="515" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="485" y1="570" x2="485" y2="595" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="640" y1="465" x2="700" y2="465" stroke="#444444" stroke-width="1.5" marker-start="url(#arr)" marker-end="url(#arr)"/>
+  <line x1="705" y1="545" x2="645" y2="545" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="640" y1="630" x2="700" y2="630" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+  <line x1="832" y1="660" x2="832" y2="685" stroke="#444444" stroke-width="1.5" marker-end="url(#arr)"/>
+
+  <!-- arrow labels -->
+  <text x="285" y="208" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">command lists</text>
+  <text x="672" y="425" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">copy, track, compare</text>
+  <text x="672" y="533" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">SPIR-V</text>
+  <text x="672" y="593" text-anchor="middle" font-size="11" fill="#444444" paint-order="stroke" stroke="#ffffff" stroke-width="3" stroke-linejoin="round">command buffers</text>
+
+  <!-- captions -->
+  <text x="500" y="788" text-anchor="middle" font-size="11" fill="#666666">Threads: guest threads record the lists, the replay thread decodes and draws, a release thread lands results and writes guest memory.</text>
+  <text x="500" y="806" text-anchor="middle" font-size="11" fill="#666666">All of this is NXAevora Engine today. Each draw re-binds and re-checks its buffers and state, and each skinning draw ends its render pass.</text>
+</svg>

@@ -5,6 +5,34 @@
 
 Status: accepted as the plan for the prototype. The memory import probe exists, and no renderer code exists. A number marked "measured" comes from the current renderer. Everything else is a plan.
 
+## Current state
+
+![Current architecture of NXAevora Engine](docs/architecture-current.svg)
+
+### Measurements of 2026-12-21
+
+Measured in the village scene at steady state (ms a frame):
+
+- The replay thread site `start_end` measures 26.65 ms. Only 7.14 ms of it had timers before this measurement.
+- With the draw timers on (`SNX_ARCEUS_PERF_DRAW=2`, which adds about 3 ms of overhead): `start_end` is 29.6 ms, of which `render_draw` (`step_draw`) is 19.7 ms and the op replay outside `render_draw` is about 9.9 ms.
+- Inside `render_draw`: buffer binding `step_bufs` is 9.4 ms (vertex buffers `bufs_vtx` 5.6 ms, the single largest cost, about 3 us a draw over 1900 draws a frame; fragment constant banks `bufs_setfs` 1.65 ms; vertex constant banks `bufs_setvs` 1.36 ms; index buffer `bufs_idx` 0.41 ms), and transform feedback `step_xfb` is 3.74 ms.
+
+The per-draw buffer binding path is the largest single cost, which is what the principles "Decode once" and "No copy without a need" (plan B) address.
+
+### Problems of the current design
+
+Measured in the village scene at steady state on 2026-12-21. The replay thread needs 26.65 ms a frame.
+
+- **The same checks run again for every draw.** Each draw re-checks its buffer ranges and copies the writable ones, even when nothing has changed. This is the largest single cost: 9.4 ms a frame, and 5.6 ms of it is vertex buffers alone.
+- **The GPU cannot read guest memory.** Every range is copied into device memory before use, and every copy is tracked and compared. Reading guest memory directly was measured far too slow: 3.3 GB/s against 423 GB/s for device memory.
+- **Every op is decoded one at a time.** The replay thread reads 37,759 ops and 5,426 method words a frame, one by one. About 9.9 ms a frame goes to this, outside `render_draw`.
+- **Transform feedback takes 3.7 ms.** Each skinning draw also ends its render pass, 333 pass ends a frame.
+- **Fewer passes alone do not help.** A prototype cut render passes from 460 to 132 and skinning pass ends from 333 to 0, and the frame time did not move. The cost sits in the repeated work above, not in the passes.
+
+## Plan: Asagiri
+
+![Planned architecture of Asagiri](docs/architecture-plan.svg)
+
 ## Goal
 
 The goal is a renderer more efficient than the current one, with the same picture, measured in the same scenes. There is no fixed frame rate target.
@@ -22,16 +50,6 @@ Measured in one heavy outdoor scene at about 27 frames each second (one PC, ms a
 The parts of the replay thread come from a run with more timers, so they add up to more than 34.5.
 A draw that costs nothing would still leave 14.7 ms, so a faster draw function alone is not enough. The path from the recorded commands to the draw
 has to change too. The GPU has room, so Asagiri may move work from the CPU to the GPU.
-
-## Measurements of 2026-12-21
-
-Measured in the village scene at steady state (ms a frame):
-
-- The replay thread site `start_end` measures 26.65 ms. Only 7.14 ms of it had timers before this measurement.
-- With the draw timers on (`SNX_ARCEUS_PERF_DRAW=2`, which adds about 3 ms of overhead): `start_end` is 29.6 ms, of which `render_draw` (`step_draw`) is 19.7 ms and the op replay outside `render_draw` is about 9.9 ms.
-- Inside `render_draw`: buffer binding `step_bufs` is 9.4 ms (vertex buffers `bufs_vtx` 5.6 ms, the single largest cost, about 3 us a draw over 1900 draws a frame; fragment constant banks `bufs_setfs` 1.65 ms; vertex constant banks `bufs_setvs` 1.36 ms; index buffer `bufs_idx` 0.41 ms), and transform feedback `step_xfb` is 3.74 ms.
-
-The per-draw buffer binding path is the largest single cost, which is what the principles "Decode once" and "No copy without a need" (plan B) address.
 
 ## Principles
 
