@@ -7,7 +7,13 @@ Thank you for your interest. This file tells what a change must follow.
 
 ## Before you start
 
-This project is in the design stage. Open an issue before you write code. Keep one pull request for one subject.
+The architecture is accepted and the first prototype is being built. Open an issue before you write code. Keep one pull request for one subject.
+
+## Asagiri rules
+
+- The public interface is one C header and its structures carry a size and a version field, and no Vulkan object changes its owner through a call.
+- Tests run without the guest software, taking recorded synthetic lists in and producing Vulkan validation and image compare out.
+- A prototype change sits behind a switch that is off by default and is compared with the current renderer in the same scene.
 
 ## Game data stays out
 
@@ -15,7 +21,7 @@ Nothing of the game goes into git, an issue, a pull request or a comment. This i
 
 ## Licenses
 
-Asagiri Renderer is GPL-3.0-or-later. A new file starts with this line, in the comment syntax of its language, and the copyright line of the project:
+Asagiri is GPL-3.0-or-later. A new file starts with this line, in the comment syntax of its language, and the copyright line of the project:
 
 ```
 SPDX-License-Identifier: GPL-3.0-or-later
