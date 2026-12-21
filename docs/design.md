@@ -88,9 +88,9 @@ queue submission, present, menu drawing and screenshots stay on one thread and o
 **Engine to Asagiri**
 
 - `create` and `destroy`: the device, the queues, the callbacks and the settings.
-- `submission_submit`: one queue submission (one or more command lists with a sync token), the wait and signal semaphores, the entry and exit image layouts for each target, and a frame number. It returns
+- `submission_submit`: one queue submission (one or more command lists with a sync token), the wait and signal semaphores, the entry and exit image layouts for each target, a frame number, an engine-owned completion fence (`completion_fence`) and a last-of-frame flag (`is_frame_last`). It returns
   a reason if the submission holds an unsupported operation, before anything is recorded. The engine takes a snapshot of the object records and guest memory ranges that the submission references, so
-  that guest threads can continue to mutate the originals without a race.
+  that guest threads can continue to mutate the originals without a race. `completion_fence` is a fence that the engine creates before it calls `submission_submit` and signals at its `vkQueueSubmit` for this submission. The engine keeps it alive until `submission_done` for that sync token, and Asagiri only waits on it and never signals or destroys it. `is_frame_last` is 1 when this submission is the last queue submission of its frame, else 0. A value above 1 is rejected with `ASAGIRI_RESULT_INVALID_ARGUMENT`.
 - `object_changed` and `object_removed`: a texture, pool, program, event or sync object got a new generation or went away. The engine defers the destruction of the Asagiri-side Vulkan objects until all
   in-flight submissions that reference them have completed.
 - `range_need_read`: the guest CPU is about to read a range. Asagiri finishes the GPU work that wrote it and copies the bytes back.
@@ -148,7 +148,9 @@ Results of the GPU (skinned vertices, storage buffers, targets) live in device m
 3. The Asagiri thread takes the snapshot, resolves the objects and builds the pass list. Work that needs no render target moves outside render passes when dependencies allow; work that must stay in place because of a dependency ends the active render pass.
 4. The render passes are recorded on the Asagiri thread. One thread at first. Splitting passes across threads comes later, and only if a measurement asks for it.
 5. The Asagiri thread returns the recorded command buffers to the engine. The engine submits them to the queue with the wait and signal semaphores of the submission.
-6. A completion thread waits for the GPU once for each submission and calls `submission_done`, which signals the guest syncs of that submission. The last submission of a frame also calls `frame_done`.
+6. The completion thread waits in submit order on each submission's completion fence with `vkWaitForFences`, then calls `submission_done` with the sync token, and calls `frame_done` with the frame number when `is_frame_last` is 1.
+
+The command buffers of a submission are freed after `submission_done` for its sync token. The completion thread retires the handles into a list, and only the Asagiri thread calls `vkFreeCommandBuffers` on the command pool, so the pool stays externally synchronized. `asagiri_destroy` waits until every accepted submission has called `submission_done` before it joins the threads and frees the instance. `asagiri_create` validates every argument before it makes any Vulkan call.
 
 Per-frame data belongs to a frame slot and needs no lock. The table of GPU-written ranges is the only state that guest threads and Asagiri share, and it has its own lock. Object records and guest memory ranges are snapshotted at `submission_submit`, so guest threads can mutate the originals without a race. The engine defers the destruction of Asagiri-side Vulkan objects until all in-flight submissions that reference them have completed.
 
@@ -168,7 +170,7 @@ and implemented in priority order until the target scene runs.
 
 **Order of work**
 
-1. Build the repository skeleton: the C interface (`include/asagiri/asagiri.h`), CMake in MSYS2 CLANG64, the submission loop with semaphore passing.
+1. Build the repository skeleton: the C interface (`include/asagiri/asagiri.h`), CMake in MSYS2 CLANG64, the submission loop with semaphore passing. Done: the repository skeleton and the submission loop with semaphore passing are in place, and the interface version (`ASAGIRI_INTERFACE_VERSION`) is now 2.
 2. Implement the op types of the target scene, starting with the most frequent. Principle 6 logs each unsupported op.
 3. Build Plan B buffer uploads with cross-frame caching and write-watch dirty tracking.
 4. Build the decode-once pipeline cache with dynamic state.

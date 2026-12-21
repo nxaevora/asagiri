@@ -20,8 +20,8 @@ static void check_offsets(const char* name, size_t size_offset, size_t version_o
 }
 
 static void check_interface_version(void) {
-    if (ASAGIRI_INTERFACE_VERSION != 1u) {
-        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 1\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+    if (ASAGIRI_INTERFACE_VERSION != 2u) {
+        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 2\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
         failures++;
     }
 }
