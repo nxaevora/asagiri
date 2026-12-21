@@ -1,0 +1,25 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright 2026 the NXAevora contributors -->
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" fill="none" viewBox="0 0 512 512">
+  <!-- Asagiri mascot: a morning mist drifter. Layered arcs suggest mist flowing over the ground. -->
+  <!-- Tail wisp: deep dawn blue, far left, small -->
+  <path style="fill:#5a7aa8;fill-opacity:1;stroke:#ffffff;stroke-width:4;stroke-dasharray:none;stroke-opacity:1"
+    d="M 20,280 Q 60,250 100,265 Q 130,275 140,300 Q 110,310 70,305 Q 35,300 20,280 Z" />
+  <!-- Back body: soft lavender, large horizontal arc -->
+  <path style="fill:#a898d8;fill-opacity:1;stroke:#ffffff;stroke-width:5.5;stroke-dasharray:none;stroke-opacity:1"
+    d="M 120,300 Q 140,200 256,200 Q 372,200 392,300 Q 372,380 256,380 Q 140,380 120,300 Z" />
+  <!-- Front body: pale blue, overlapping -->
+  <path style="fill:#8ab8e0;fill-opacity:1;stroke:#ffffff;stroke-width:5.5;stroke-dasharray:none;stroke-opacity:1"
+    d="M 200,310 Q 215,230 310,230 Q 405,230 420,310 Q 405,370 310,370 Q 215,370 200,310 Z" />
+  <!-- Head crest: pale pink, rising from top -->
+  <path style="fill:#f0c0d8;fill-opacity:1;stroke:#ffffff;stroke-width:4.5;stroke-dasharray:none;stroke-opacity:1"
+    d="M 290,235 Q 280,180 310,140 Q 330,110 320,75 Q 355,105 350,150 Q 345,195 325,235 Q 310,250 290,235 Z" />
+  <!-- Front wisp: pale peach, lower right -->
+  <path style="fill:#f0d0b0;fill-opacity:1;stroke:#ffffff;stroke-width:4;stroke-dasharray:none;stroke-opacity:1"
+    d="M 400,340 Q 450,330 480,355 Q 455,375 420,370 Q 395,365 390,350 Q 392,342 400,340 Z" />
+  <!-- Eyes on the front body -->
+  <circle style="fill:#000000;fill-opacity:1" cx="330" cy="290" r="15" />
+  <circle style="fill:#000000;fill-opacity:1" cx="385" cy="290" r="15" />
+  <circle style="fill:#ffffff;fill-opacity:1" cx="335" cy="284" r="5" />
+  <circle style="fill:#ffffff;fill-opacity:1" cx="390" cy="284" r="5" />
+</svg>
