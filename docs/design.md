@@ -3,11 +3,11 @@
 
 # Asagiri design
 
-Status: accepted as the plan for the prototype. The memory import probe exists, and no renderer code exists. A number marked "measured" comes from the current renderer. Everything else is a plan.
+Status: revised after the design review of 2026-12-21 (7 blocking findings addressed). The plan is a narrow vertical slice: one full frame of the simplest scene drawn by Asagiri. The memory import probe exists, and no renderer code exists. A number marked "measured" comes from the current renderer. Everything else is a plan.
 
 ## Current state
 
-![Current architecture of NXAevora Engine](docs/architecture-current.svg)
+![Current architecture of NXAevora Engine](architecture-current.svg)
 
 ### Measurements of 2026-12-21
 
@@ -16,6 +16,7 @@ Measured in the village scene at steady state (ms a frame):
 - The replay thread site `start_end` measures 26.65 ms. Only 7.14 ms of it had timers before this measurement.
 - With the draw timers on (`SNX_ARCEUS_PERF_DRAW=2`, which adds about 3 ms of overhead): `start_end` is 29.6 ms, of which `render_draw` (`step_draw`) is 19.7 ms and the op replay outside `render_draw` is about 9.9 ms.
 - Inside `render_draw`: buffer binding `step_bufs` is 9.4 ms (vertex buffers `bufs_vtx` 5.6 ms, the single largest cost, about 3 us a draw over 1900 draws a frame; fragment constant banks `bufs_setfs` 1.65 ms; vertex constant banks `bufs_setvs` 1.36 ms; index buffer `bufs_idx` 0.41 ms), and transform feedback `step_xfb` is 3.74 ms.
+- Thread wakeups cost about 4.6 ms a frame and contended locks about 3.0 ms a frame (village scene, measured). Asagiri removes the per-draw shared lock and wakes the Asagiri thread only when a frame is submitted.
 
 The per-draw buffer binding path is the largest single cost, which is what the principles "Decode once" and "No copy without a need" (plan B) address.
 
@@ -24,14 +25,14 @@ The per-draw buffer binding path is the largest single cost, which is what the p
 Measured in the village scene at steady state on 2026-12-21. The replay thread needs 26.65 ms a frame.
 
 - **The same checks run again for every draw.** Each draw re-checks its buffer ranges and copies the writable ones, even when nothing has changed. This is the largest single cost: 9.4 ms a frame, and 5.6 ms of it is vertex buffers alone.
-- **The GPU cannot read guest memory.** Every range is copied into device memory before use, and every copy is tracked and compared. Reading guest memory directly was measured far too slow: 3.3 GB/s against 423 GB/s for device memory.
+- **The GPU cannot read guest memory.** Every range is copied into device memory before use, and every copy is tracked and compared. Reading guest memory directly was measured far too slow: 3.2 GB/s against 423 GB/s for device memory.
 - **Every op is decoded one at a time.** The replay thread reads 37,759 ops and 5,426 method words a frame, one by one. About 9.9 ms a frame goes to this, outside `render_draw`.
 - **Transform feedback takes 3.7 ms.** Each skinning draw also ends its render pass, 333 pass ends a frame.
 - **Fewer passes alone do not help.** A prototype cut render passes from 460 to 132 and skinning pass ends from 333 to 0, and the frame time did not move. The cost sits in the repeated work above, not in the passes.
 
 ## Plan: Asagiri
 
-![Planned architecture of Asagiri](docs/architecture-plan.svg)
+![Planned architecture of Asagiri](architecture-plan.svg)
 
 ## Goal
 
@@ -53,13 +54,13 @@ has to change too. The GPU has room, so Asagiri may move work from the CPU to th
 
 ## Principles
 
-1. **Decode once.** A state object, a program or a texture is turned into its Vulkan form when it is first seen. A draw looks up small ids. It does not read registers and does not hash state.
+1. **Decode once.** A state object, a program or a texture is turned into its Vulkan form when it is first seen. A draw looks up small ids. It does not read registers and does not hash state. The Vulkan pipeline model uses dynamic state for the values that change often (viewport, scissor, blend constants, depth bounds) and a small-id tuple cache for the combined pipeline key (shader stages, vertex layout, render pass format, fixed-state values). `VK_EXT_shader_object` is an alternative if the tuple cache grows too large.
 2. **Trust the fences.** The guest API has explicit fences and coherent memory. The software may not change memory that a submitted frame still reads. Asagiri uses that contract and does not compare or
    hash buffer contents at each draw. A debug mode checks the contract and reports each violation.
-3. **No copy without a need.** Guest buffers are copied into device memory at most once for each frame and range. Results of the GPU stay on the GPU until somebody reads them.
-4. **Few passes.** Work that needs no render target does not end a render pass.
-5. **Wake a thread only when it has work, and take no shared lock for each draw.** The current renderer loses about 4.6 ms a frame in calls that wake threads and 3.0 ms in contended locks (measured).
-6. **Nothing is skipped in silence.** An operation that Asagiri does not support is reported with its name and stops the use of Asagiri for the run.
+3. **No copy without a need.** Guest buffers are copied into device memory at most once for each range, with cross-frame caching: a range that did not change since the last upload is not uploaded again. Dirty tracking uses the write-watch mechanism of the memory import probe. Results of the GPU stay on the GPU until somebody reads them.
+4. **Few passes.** Work that needs no render target moves outside render passes when dependencies allow. Work that must stay in place because of a dependency ends the active render pass.
+5. **Wake a thread only when it has work, and take no shared lock for each draw.** The current renderer loses about 4.6 ms a frame in calls that wake threads and 3.0 ms in contended locks (measured). Asagiri removes the per-draw shared lock and wakes its thread only at submission boundaries.
+6. **Nothing is skipped in silence.** An operation that Asagiri does not support is reported with its name and stops the use of Asagiri for the run. During the vertical-slice prototype this works as a coverage tracker: each unsupported op is logged, and the op list grows until a full frame of the target scene is supported.
 
 ## The boundary
 
@@ -81,30 +82,53 @@ The current renderer stays in NXAevora Engine, stays the default, and is the ref
 A C interface in one public header, `include/asagiri/asagiri.h`, so that the language of either side does not matter. The structures have a size and a version field. No Vulkan object changes its owner
 through a call.
 
+**Queue ownership.** The engine owns the Vulkan queues and the swapchain. Asagiri records command buffers on its own thread and returns them to the engine. The engine submits them to the queue, so that
+queue submission, present, menu drawing and screenshots stay on one thread and one owner. Asagiri never calls `vkQueueSubmit` or `vkQueuePresentKHR`.
+
 **Engine to Asagiri**
 
 - `create` and `destroy`: the device, the queues, the callbacks and the settings.
-- `frame_submit`: the lists of one frame in order, the output image and a frame number. It returns a reason if the frame holds an unsupported operation, before anything is recorded.
-- `object_changed` and `object_removed`: a texture, pool, program, event or sync object got a new generation or went away.
-- `range_need`: the guest CPU is about to read or write a range. Asagiri finishes the GPU work that wrote it and copies the bytes back.
-- `target_acquire`: gives an effect, the menu or a screenshot the image, layout and size of a named target.
+- `submission_submit`: one queue submission (one or more command lists with a sync token), the wait and signal semaphores, the entry and exit image layouts for each target, and a frame number. It returns
+  a reason if the submission holds an unsupported operation, before anything is recorded. The engine takes a snapshot of the object records and guest memory ranges that the submission references, so
+  that guest threads can continue to mutate the originals without a race.
+- `object_changed` and `object_removed`: a texture, pool, program, event or sync object got a new generation or went away. The engine defers the destruction of the Asagiri-side Vulkan objects until all
+  in-flight submissions that reference them have completed.
+- `range_need_read`: the guest CPU is about to read a range. Asagiri finishes the GPU work that wrote it and copies the bytes back.
+- `range_need_write`: the guest CPU is about to write a range. Asagiri invalidates the device copy of that range so that the next draw uploads the new bytes.
+- `target_acquire`: gives an effect, the menu or a screenshot the image, layout and size of a named target, with the semaphore that guards it.
+- `target_release`: returns a target to Asagiri with its final layout, so that Asagiri can transition it for the next submission.
 
 **Asagiri to engine (callbacks)**
 
-- `memory_find`: guest GPU address and size to a host pointer.
-- `object_find`: address and generation to the description of a texture, pool, event or sync object.
-- `shader_get`: program and stage to SPIR-V and its binding layout.
-- `frame_done`: the GPU finished a frame. The engine signals the guest from this, and nothing else signals it.
+- `memory_find`: guest GPU address and size to a host pointer. Called only during `submission_submit` (snapshot) or `range_need_read`/`range_need_write`, never from the Asagiri thread while guest
+  threads can mutate the range.
+- `object_find`: address and generation to the description of a texture, pool, event or sync object. Called only during `submission_submit` (snapshot).
+- `shader_get`: program and stage to SPIR-V and its binding layout. The engine keeps the SPIR-V alive until `object_removed` for the program, and Asagiri defers its own destruction until in-flight
+  submissions finish.
+- `submission_done`: the GPU finished one queue submission. The engine signals the guest sync objects and events of that submission from this callback. Each submission signals its own syncs, so a guest
+  thread that waits on a sync of submission A before it records submission B does not deadlock.
+- `frame_done`: the GPU finished the last submission of a frame. The engine presents from this.
 - `effect_point`: the frame reached a named point, with the targets and the command buffer.
 - `log`.
 
+**Thread-safety rules.** Guest threads call `object_changed`, `object_removed`, `range_need_read`, `range_need_write`, `target_acquire` and `target_release` from any thread. The Asagiri thread calls
+`submission_submit` and the callbacks `memory_find`, `object_find` and `shader_get` run on the thread that calls `submission_submit`. The only state shared between guest threads and the Asagiri thread
+is the table of GPU-written ranges, which has its own lock. All other per-frame data belongs to a frame slot and needs no lock.
+
 **Command format.** The first version reads the lists that the engine records today. Five kinds of operation still hold raw register words there: state binds, program binds, vertex attributes, raster setters
-and counters. Asagiri needs these as plain values. The engine will record the native form beside the words, so both renderers can read the same list. A list does not keep its textures and pools alive, it
+and counters. Asagiri needs these as plain values. The engine will record the native form beside the words, so both renderers can read the same list. Recording the native form adds CPU work to the guest
+thread (already 15.4 ms in the heavy scene); the cost is measured before this change is accepted. A list does not keep its textures and pools alive, it
 names them by address and generation. Asagiri resolves them at submit and reports a stale one.
 
 ## Memory
 
-The decision is plan B: one upload for each frame and range, found from the list at submit, into a ring in device memory, with no compare at each draw. Buffer work is the largest part of a draw (10.2 of 22 ms, measured). Today the GPU cannot see guest memory. Each range is copied, tracked and compared.
+The decision is plan B: one upload for each range, found from the list at submit, into device memory, with no compare at each draw. Buffer work is the largest part of a draw (10.2 of 22 ms in the heavy outdoor scene, measured). Today the GPU cannot see guest memory. Each range is copied, tracked and compared.
+
+**Cross-frame caching.** A range that did not change since its last upload is not uploaded again. Dirty tracking uses the write-watch mechanism tested in the memory import probe: the engine resets the write watch after each upload, and the next submission checks which pages were written. Static buffers (vertex data, textures that never change) are uploaded once and stay in device memory across frames.
+
+**Sub-ranges and aliasing.** A GPU write can update a sub-range of a tracked range (for example `[A+256, A+512]` inside `[A, A+2048]`). The range table splits and merges entries so that a later read of any sub-range gets the correct bytes from the device copy. Guest texture memory updates and aliasing (two guest addresses that map to the same device range) are tracked in the same table.
+
+**CPU read and write.** `range_need_read` finishes the GPU work that wrote the range and copies the bytes back to the guest. `range_need_write` invalidates the device copy of the range, so that the next draw uploads the new bytes from the guest. The engine intercepts CPU memory access to the guest address space and calls these at the access, not at the draw.
 
 Plan A was to import guest memory into Vulkan with `VK_EXT_external_memory_host`, and let vertex, index and uniform reads go to it directly so that a draw only needs an offset. Plan A is rejected because imported memory is too slow to read on the GPU. More than one pass of a frame reads the same range, so one upload costs less than many slow reads.
 
@@ -121,52 +145,50 @@ Results of the GPU (skinned vertices, storage buffers, targets) live in device m
 ## Frame and threads
 
 1. The guest threads record lists, as today.
-2. The Asagiri thread takes a submitted frame, resolves the objects and builds the pass list.
-3. Skinning draws move in front of the first render pass, if no earlier command of the frame writes their inputs or reads their outputs. Otherwise they stay in place.
-4. The render passes are recorded. One thread at first. Splitting passes across threads comes later, and only if a measurement asks for it.
-5. A completion thread waits for the GPU once for each submission and calls `frame_done`.
+2. The engine calls `submission_submit` for each queue submission. The call takes a snapshot of the object records and guest memory ranges that the submission references.
+3. The Asagiri thread takes the snapshot, resolves the objects and builds the pass list. Work that needs no render target moves outside render passes when dependencies allow; work that must stay in place because of a dependency ends the active render pass.
+4. The render passes are recorded on the Asagiri thread. One thread at first. Splitting passes across threads comes later, and only if a measurement asks for it.
+5. The Asagiri thread returns the recorded command buffers to the engine. The engine submits them to the queue with the wait and signal semaphores of the submission.
+6. A completion thread waits for the GPU once for each submission and calls `submission_done`, which signals the guest syncs of that submission. The last submission of a frame also calls `frame_done`.
 
-Per-frame data belongs to a frame slot and needs no lock. The table of GPU-written ranges is the only state that guest threads and Asagiri share, and it has its own lock.
+Per-frame data belongs to a frame slot and needs no lock. The table of GPU-written ranges is the only state that guest threads and Asagiri share, and it has its own lock. Object records and guest memory ranges are snapshotted at `submission_submit`, so guest threads can mutate the originals without a race. The engine defers the destruction of Asagiri-side Vulkan objects until all in-flight submissions that reference them have completed.
 
-## Prototype: skinning
+## Prototype: narrow vertical slice
 
-Skinning is the first part because it is separate and expensive. Measured for each frame: about 1,050 outputs, 3.7 MB, 349 of 502 render passes end because of it, 4.8 ms of CPU time in its step alone and
-about 1.6 ms of GPU time in its passes. In the measured scene, the guest CPU read none of these outputs.
+The first prototype is a full-frame vertical slice of the simplest scene, not a partial-frame handoff. Asagiri owns the entire frame: all command lists, all render passes, all buffer uploads. The engine
+submits the recorded command buffers and presents. There is no mixing of Asagiri and the current renderer within one frame.
 
-**Scope.** Asagiri takes only the skinning draws of the current renderer. The current renderer binds the results in its later draws.
+The earlier plan was a skinning-only prototype with transform-feedback batching. A batch prototype (`SNX_ARCEUS_XFB_BATCH=1`) already tested pass reduction: render passes dropped from 460 to 132 and
+skinning pass ends from 333 to 0, but the frame time did not change. Pass reduction alone is not sufficient. The measured bottlenecks are buffer binding (9.4 ms in the village scene) and op decoding
+(9.9 ms), so the prototype targets these from the start.
 
-**Method.** First keep the translated vertex shader with transform feedback, and record all skinning draws of a batch in one pass without counters between them, because each output starts at offset 0. A compute
-version comes second, only if the first version is still too slow.
+**Scope.** The simplest scene that the game renders (for example the title screen or a menu). The goal is one full frame drawn by Asagiri with the same picture as the current renderer.
+
+**Method.** Plan B (cross-frame cached uploads with dirty tracking) and the decode-once pipeline model are built into the first version, not added later. Unsupported ops are reported by name (principle 6)
+and implemented in priority order until the target scene runs.
 
 **Order of work**
 
-1. Count where the skinning draws sit in a frame and whether a batch is legal.
-2. Test the memory import (done, see [Memory](#memory)).
-3. Build the batch behind a switch that is off by default.
-4. Compare.
+1. Build the repository skeleton: the C interface (`include/asagiri/asagiri.h`), CMake in MSYS2 CLANG64, the submission loop with semaphore passing.
+2. Implement the op types of the target scene, starting with the most frequent. Principle 6 logs each unsupported op.
+3. Build Plan B buffer uploads with cross-frame caching and write-watch dirty tracking.
+4. Build the decode-once pipeline cache with dynamic state.
+5. Compare against the current renderer in the same scene.
 
-**Pass criteria**, same scene, three runs with the switch off and three with it on:
+**Pass criteria**, same scene, three runs with Asagiri and three with the current renderer:
 
-- The bytes of all skinning outputs are the same as from the current renderer, in a compare mode.
-- At most 10 render passes a frame end because of skinning, down from 349.
+- The picture is the same (image compare).
 - The frame time is lower than the current renderer's in the same scene (the goal is efficiency, not a fixed frame rate; decision of the user, 2026-12-21).
-- No new stall, no crash, and the picture is the same in a second and a third area.
+- No new stall, no crash.
+- Buffer binding time is lower than the current renderer's 9.4 ms (village scene reference).
+- Op decoding time is lower than the current renderer's 9.9 ms (village scene reference).
 
-If the third point fails, the work stops there and this document says why.
-
-### Result of the batch prototype (2026-12-21)
-
-A switch `SNX_ARCEUS_XFB_BATCH=1` in the engine let consecutive skinning draws share one render pass.
-
-- Render passes dropped from 460 to 132 a frame (minus 71 percent) and pass ends because of skinning dropped from 333 to 0, but the replay thread time (26.8 ms) and the frame time did not change.
-- The picture was unchanged and nothing crashed.
-
-Few passes alone (principle 4) is not sufficient; the work continues under the new goal (decision of the user, 2026-12-21).
+If the frame-time criterion fails, the work stops there and this document says why.
 
 ## After the prototype
 
-Scene draws follow: depth and shadow passes first, because they have few textures, then the main pass, then the effect points. Each step runs behind the switch and is compared with the current renderer.
-The default changes only after Asagiri draws whole frames in all areas that were tested.
+More scenes follow, from the simplest to the heaviest. Each new scene adds its unsupported ops to the implementation list. The default changes only after Asagiri draws whole frames in all areas that were
+tested.
 
 ## Building
 
@@ -181,6 +203,7 @@ places with the most risk here, the Vulkan calls and the memory shared with the 
 
 - Can imported memory be the copy source of the upload, and does this save the CPU copy? It is not measured.
 - Does the software keep the fence contract everywhere? The debug mode of principle 2 answers this.
-- Are the skinning draws of a frame next to each other?
 - Are the same lists submitted again in later frames? If so, their translated form can be kept.
 - What does the GPU do between passes? Only the time inside passes is measured.
+- What is the CPU cost of recording native values beside the register words? The guest thread is already at 15.4 ms in the heavy scene.
+- Which scene is the simplest full-frame target for the vertical slice? The op coverage of each candidate scene needs to be counted.
