@@ -82,7 +82,7 @@ The current renderer stays in NXAevora Engine, stays the default, and is the ref
 A C interface in one public header, `include/asagiri/asagiri.h`, so that the language of either side does not matter. The structures have a size and a version field. No Vulkan object changes its owner
 through a call.
 
-**Queue ownership.** The engine owns the Vulkan queues and the swapchain. Asagiri records command buffers on its own thread and returns them to the engine. The engine submits them to the queue, so that
+**Queue ownership.** The engine owns the Vulkan queues and the swapchain. Asagiri records command buffers on its own thread and returns them to the engine through the `command_buffers_ready` callback. The engine submits them to the queue, so that
 queue submission, present, menu drawing and screenshots stay on one thread and one owner. Asagiri never calls `vkQueueSubmit` or `vkQueuePresentKHR`.
 
 **Engine to Asagiri**
@@ -109,11 +109,10 @@ queue submission, present, menu drawing and screenshots stay on one thread and o
   thread that waits on a sync of submission A before it records submission B does not deadlock.
 - `frame_done`: the GPU finished the last submission of a frame. The engine presents from this.
 - `effect_point`: the frame reached a named point, with the targets and the command buffer.
+- `command_buffers_ready`: the Asagiri thread finished recording the command buffers of one submission, with the sync token of that submission and the command buffer handles. The engine submits them to the queue with the wait and signal semaphores of the submission. Asagiri does not reuse the command buffers until `submission_done` for that sync token. The callback has a `user_data` pointer like the other callbacks.
 - `log`.
 
-**Thread-safety rules.** Guest threads call `object_changed`, `object_removed`, `range_need_read`, `range_need_write`, `target_acquire` and `target_release` from any thread. The Asagiri thread calls
-`submission_submit` and the callbacks `memory_find`, `object_find` and `shader_get` run on the thread that calls `submission_submit`. The only state shared between guest threads and the Asagiri thread
-is the table of GPU-written ranges, which has its own lock. All other per-frame data belongs to a frame slot and needs no lock.
+**Thread-safety rules.** Guest threads call `object_changed`, `object_removed`, `range_need_read`, `range_need_write`, `target_acquire` and `target_release` from any thread. The engine thread calls `submission_submit`. The callbacks `memory_find`, `object_find` and `shader_get` run on the thread that calls `submission_submit`, and `memory_find` also runs on the thread that calls `range_need_read` or `range_need_write`. None of these callbacks runs on the Asagiri thread while guest threads can mutate the range. The only state shared between guest threads and the Asagiri thread is the table of GPU-written ranges, which has its own lock. All other per-frame data belongs to a frame slot and needs no lock.
 
 **Command format.** The first version reads the lists that the engine records today. Five kinds of operation still hold raw register words there: state binds, program binds, vertex attributes, raster setters
 and counters. Asagiri needs these as plain values. The engine will record the native form beside the words, so both renderers can read the same list. Recording the native form adds CPU work to the guest

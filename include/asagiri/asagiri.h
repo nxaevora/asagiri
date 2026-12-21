@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#ifndef ASAGIRI_ASAGIRI_H
+#define ASAGIRI_ASAGIRI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
+#define ASAGIRI_INTERFACE_VERSION 1u
+
+// Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
+typedef uint64_t asagiri_vulkan_handle;
+
+// Setting flag for the debug mode that checks the guest fence contract and reports each violation.
+#define ASAGIRI_SETTING_DEBUG_FENCE_CHECKS (1u << 0)
+
+typedef enum asagiri_result {
+    ASAGIRI_RESULT_OK = 0,
+    ASAGIRI_RESULT_INVALID_ARGUMENT = 1,
+    ASAGIRI_RESULT_UNSUPPORTED = 2,
+    ASAGIRI_RESULT_OUT_OF_MEMORY = 3
+} asagiri_result;
+
+typedef enum asagiri_object_kind {
+    ASAGIRI_OBJECT_TEXTURE = 0,
+    ASAGIRI_OBJECT_POOL = 1,
+    ASAGIRI_OBJECT_PROGRAM = 2,
+    ASAGIRI_OBJECT_EVENT = 3,
+    ASAGIRI_OBJECT_SYNC = 4
+} asagiri_object_kind;
+
+typedef enum asagiri_log_level {
+    ASAGIRI_LOG_INFO = 0,
+    ASAGIRI_LOG_WARNING = 1,
+    ASAGIRI_LOG_ERROR = 2
+} asagiri_log_level;
+
+// The Asagiri instance is opaque to the engine.
+typedef struct asagiri asagiri;
+
+// No Vulkan object changes its owner through a call. The engine owns the queues and the swapchain.
+// Asagiri never calls vkQueueSubmit or vkQueuePresentKHR.
+
+// Thread safety: guest threads call object_changed, object_removed, range_need_read,
+// range_need_write, target_acquire and target_release from any thread.
+
+// The engine thread calls submission_submit. memory_find, object_find and shader_get run on the
+// thread that calls submission_submit. memory_find also runs on the thread that calls
+// range_need_read or range_need_write. They never run on the Asagiri thread while guest threads
+// can mutate the range.
+
+// The Asagiri thread records command buffers and calls command_buffers_ready.
+// Only the table of GPU-written ranges is shared by guest threads and the Asagiri thread, and it has its own lock.
+// All other per-frame data belongs to a frame slot and needs no lock.
+
+// Flags for create. Bit mask of ASAGIRI_SETTING_* values, 0 for defaults.
+typedef struct asagiri_settings {
+    uint32_t size;
+    uint32_t version;
+    uint32_t flags;
+} asagiri_settings;
+
+// SPIR-V words and binding layout of one stage. The engine keeps shader data alive until object_removed.
+typedef struct asagiri_shader {
+    uint32_t size;
+    uint32_t version;
+    const uint32_t* spirv_words;
+    size_t spirv_word_count;
+    const void* binding_layout;
+    size_t binding_layout_size;
+} asagiri_shader;
+
+// Engine-side description of one texture, pool, event or sync object, valid only during submission_submit.
+typedef struct asagiri_object_desc {
+    uint32_t size;
+    uint32_t version;
+    asagiri_object_kind kind;
+    const void* data;
+    size_t data_size;
+} asagiri_object_desc;
+
+// Identity of an object by guest GPU address and generation.
+typedef struct asagiri_object_event {
+    uint32_t size;
+    uint32_t version;
+    asagiri_object_kind kind;
+    uint64_t address;
+    uint64_t generation;
+} asagiri_object_event;
+
+// Guest GPU address and length in bytes of a memory range.
+typedef struct asagiri_range {
+    uint32_t size;
+    uint32_t version;
+    uint64_t address;
+    uint64_t length;
+} asagiri_range;
+
+// Target names and effect point names are NUL-terminated UTF-8 strings.
+// Named target with its image, layout, width and height. target_acquire fills the fields after name.
+typedef struct asagiri_target {
+    uint32_t size;
+    uint32_t version;
+    const char* name;
+    asagiri_vulkan_handle image;
+    asagiri_vulkan_handle semaphore;
+    uint32_t layout;
+    uint32_t width;
+    uint32_t height;
+} asagiri_target;
+
+typedef void* (*asagiri_memory_find_fn)(void* user_data, uint64_t address, uint64_t length);
+typedef bool (*asagiri_object_find_fn)(void* user_data, uint64_t address, uint64_t generation,
+                                       asagiri_object_desc* out_desc);
+typedef asagiri_result (*asagiri_shader_get_fn)(void* user_data, uint64_t program_address,
+                                                uint64_t program_generation, uint32_t stage,
+                                                asagiri_shader* out_shader);
+typedef void (*asagiri_submission_done_fn)(void* user_data, uint64_t sync_token);
+typedef void (*asagiri_frame_done_fn)(void* user_data, uint64_t frame_number);
+typedef void (*asagiri_effect_point_fn)(void* user_data, const char* point_name,
+                                        asagiri_vulkan_handle command_buffer, const asagiri_target* targets,
+                                        uint32_t target_count);
+typedef void (*asagiri_log_fn)(void* user_data, asagiri_log_level level, const char* message);
+
+// Called on the Asagiri thread when the recording of one submission finished. The engine submits the handles
+// to the queue with the wait and signal semaphores of the submission that carries sync_token.
+// Asagiri does not reuse the command buffers until submission_done for that sync token.
+typedef void (*asagiri_command_buffers_ready_fn)(void* user_data, uint64_t sync_token,
+                                                 const asagiri_vulkan_handle* command_buffers,
+                                                 uint32_t command_buffer_count);
+
+typedef struct asagiri_callbacks {
+    uint32_t size;
+    uint32_t version;
+    asagiri_memory_find_fn memory_find;
+    asagiri_object_find_fn object_find;
+    asagiri_shader_get_fn shader_get;
+    asagiri_submission_done_fn submission_done;
+    asagiri_frame_done_fn frame_done;
+    asagiri_effect_point_fn effect_point;
+    asagiri_log_fn log;
+    asagiri_command_buffers_ready_fn command_buffers_ready;
+} asagiri_callbacks;
+
+// Engine-owned device, queue, callbacks and settings used by create.
+typedef struct asagiri_create_info {
+    uint32_t size;
+    uint32_t version;
+    asagiri_vulkan_handle device;
+    asagiri_vulkan_handle queue;
+    uint32_t queue_family_index;
+    asagiri_settings settings;
+    asagiri_callbacks callbacks;
+    void* user_data;
+} asagiri_create_info;
+
+// Raw recorded command list bytes. data stays valid for the call.
+typedef struct asagiri_command_list {
+    uint32_t size;
+    uint32_t version;
+    const void* data;
+    size_t length;
+} asagiri_command_list;
+
+// Entry and exit image layouts of one named target for a submission.
+typedef struct asagiri_submission_target {
+    uint32_t size;
+    uint32_t version;
+    const char* name;
+    uint32_t entry_layout;
+    uint32_t exit_layout;
+} asagiri_submission_target;
+
+// One queue submission: command lists, sync token, semaphores, target layouts and frame number.
+// sync_token is passed to submission_done and frame_number is passed to frame_done.
+typedef struct asagiri_submission {
+    uint32_t size;
+    uint32_t version;
+    const asagiri_command_list* command_lists;
+    uint32_t command_list_count;
+    uint64_t sync_token;
+    const asagiri_vulkan_handle* wait_semaphores;
+    uint32_t wait_semaphore_count;
+    const asagiri_vulkan_handle* signal_semaphores;
+    uint32_t signal_semaphore_count;
+    const asagiri_submission_target* targets;
+    uint32_t target_count;
+    uint64_t frame_number;
+} asagiri_submission;
+
+// Creates one Asagiri instance. Validates info, out_instance, the nested headers, all 8 callbacks and the handles.
+asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance);
+
+// Destroys the instance. A NULL instance is an invalid argument.
+asagiri_result asagiri_destroy(asagiri* instance);
+
+// Submits one queue submission. If it holds an unsupported operation, returns ASAGIRI_RESULT_UNSUPPORTED
+// with a reason in out_reason (which may be NULL) before anything is recorded.
+asagiri_result asagiri_submission_submit(asagiri* instance, const asagiri_submission* submission,
+                                         const char** out_reason);
+
+// Reports that an object got a new generation. Guest threads may call it any time.
+asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object);
+
+// Reports that an object went away. Guest threads may call it any time.
+asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object);
+
+// Reports that the guest CPU is about to read a range. Asagiri finishes the GPU writes and copies the bytes back.
+asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range);
+
+// Reports that the guest CPU is about to write a range. Asagiri invalidates the device copy of the range.
+asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range);
+
+// Fills image, semaphore, layout, width and height of target for target->name.
+asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target);
+
+// Returns the target to Asagiri with target->layout as its final layout.
+asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
