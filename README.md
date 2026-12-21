@@ -16,7 +16,23 @@ Asagiri (朝霧, morning mist in Japanese) is a Vulkan renderer for [NXAevora En
 
 ## Architecture
 
-The cut is at the recorded command lists, before they become GPU register writes.
+### Current state
+
+![Current architecture of NXAevora Engine](docs/architecture-current.svg)
+
+#### Problems of the current design
+
+Measured in the village scene at steady state on 2026-12-21. The replay thread needs 26.65 ms a frame.
+
+- **The same checks run again for every draw.** Each draw re-checks its buffer ranges and copies the writable ones, even when nothing has changed. This is the largest single cost: 9.4 ms a frame, and 5.6 ms of it is vertex buffers alone.
+- **The GPU cannot read guest memory.** Every range is copied into device memory before use, and every copy is tracked and compared. Reading guest memory directly was measured far too slow: 3.3 GB/s against 423 GB/s for device memory.
+- **Every op is decoded one at a time.** The replay thread reads 37,759 ops and 5,426 method words a frame, one by one. About 9.9 ms a frame goes to this, outside `render_draw`.
+- **Transform feedback takes 3.7 ms.** Each skinning draw also ends its render pass, 333 pass ends a frame.
+- **Fewer passes alone do not help.** A prototype cut render passes from 460 to 132 and skinning pass ends from 333 to 0, and the frame time did not move. The cost sits in the repeated work above, not in the passes.
+
+### Plan: Asagiri
+
+![Planned architecture of Asagiri](docs/architecture-plan.svg)
 
 | Asagiri owns | NXAevora Engine keeps |
 |---|---|
@@ -27,17 +43,7 @@ The cut is at the recorded command lists, before they become GPU register writes
 | The skinning pass | Fences to the guest, present, menu, screenshots, save states |
 | Hook points for effects | The effects (temporal anti-aliasing, fog, ambient occlusion, lighting) |
 
-Frame flow:
-
-```
-guest threads (record lists)
-  -> Asagiri thread (resolve objects, build pass list, move skinning draws in front, record render passes)
-  -> completion thread (wait once per submission, call frame_done)
-```
-
-The public interface is one C header, `include/asagiri/asagiri.h`. Engine-to-Asagiri calls cover lifecycle, frame submission, object updates, range readbacks and target acquisition. Asagiri-to-engine callbacks cover memory lookup, object lookup, shader lookup, frame completion, effect points and logging.
-
-The memory model uses plan B, which does one upload for each frame and range into a ring in device memory with no compare at each draw. Plan A imported host memory with `VK_EXT_external_memory_host`, but it was measured too slow to read on the GPU.
+The interface and the memory model are detailed in [docs/design.md](docs/design.md).
 
 ## Documents
 
