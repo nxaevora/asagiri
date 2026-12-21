@@ -7,7 +7,7 @@ Status: accepted as the plan for the prototype. The memory import probe exists, 
 
 ## Goal
 
-60 frames each second in heavy scenes, with the same picture as the current renderer. One frame then has 16.7 ms.
+The goal is a renderer more efficient than the current one, with the same picture, measured in the same scenes. There is no fixed frame rate target.
 
 Measured in one heavy outdoor scene at about 27 frames each second (one PC, ms a frame):
 
@@ -20,8 +20,18 @@ Measured in one heavy outdoor scene at about 27 frames each second (one PC, ms a
 | GPU, inside render passes | 5.2 |
 
 The parts of the replay thread come from a run with more timers, so they add up to more than 34.5.
-The replay thread must come down to about 14 ms. A draw that costs nothing would still leave 14.7 ms, so a faster draw function alone is not enough. The path from the recorded commands to the draw
+A draw that costs nothing would still leave 14.7 ms, so a faster draw function alone is not enough. The path from the recorded commands to the draw
 has to change too. The GPU has room, so Asagiri may move work from the CPU to the GPU.
+
+## Measurements of 2026-12-21
+
+Measured in the village scene at steady state (ms a frame):
+
+- The replay thread site `start_end` measures 26.65 ms. Only 7.14 ms of it had timers before this measurement.
+- With the draw timers on (`SNX_ARCEUS_PERF_DRAW=2`, which adds about 3 ms of overhead): `start_end` is 29.6 ms, of which `render_draw` (`step_draw`) is 19.7 ms and the op replay outside `render_draw` is about 9.9 ms.
+- Inside `render_draw`: buffer binding `step_bufs` is 9.4 ms (vertex buffers `bufs_vtx` 5.6 ms, the single largest cost, about 3 us a draw over 1900 draws a frame; fragment constant banks `bufs_setfs` 1.65 ms; vertex constant banks `bufs_setvs` 1.36 ms; index buffer `bufs_idx` 0.41 ms), and transform feedback `step_xfb` is 3.74 ms.
+
+The per-draw buffer binding path is the largest single cost, which is what the principles "Decode once" and "No copy without a need" (plan B) address.
 
 ## Principles
 
@@ -121,10 +131,19 @@ version comes second, only if the first version is still too slow.
 
 - The bytes of all skinning outputs are the same as from the current renderer, in a compare mode.
 - At most 10 render passes a frame end because of skinning, down from 349.
-- The replay thread is at least 4 ms a frame faster.
+- The frame time is lower than the current renderer's in the same scene (the goal is efficiency, not a fixed frame rate; decision of the user, 2026-12-21).
 - No new stall, no crash, and the picture is the same in a second and a third area.
 
 If the third point fails, the work stops there and this document says why.
+
+### Result of the batch prototype (2026-12-21)
+
+A switch `SNX_ARCEUS_XFB_BATCH=1` in the engine let consecutive skinning draws share one render pass.
+
+- Render passes dropped from 460 to 132 a frame (minus 71 percent) and pass ends because of skinning dropped from 333 to 0, but the replay thread time (26.8 ms) and the frame time did not change.
+- The picture was unchanged and nothing crashed.
+
+Few passes alone (principle 4) is not sufficient; the work continues under the new goal (decision of the user, 2026-12-21).
 
 ## After the prototype
 
