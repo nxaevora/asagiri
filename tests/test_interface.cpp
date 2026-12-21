@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#include "asagiri/asagiri.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <type_traits>
+
+static int failures = 0;
+
+static void check_offsets(const char* name, size_t size_offset, size_t version_offset) {
+    if (size_offset != 0) {
+        std::fprintf(stderr, "%s: size offset %zu is not 0\n", name, size_offset);
+        failures++;
+    }
+    if (version_offset != 4) {
+        std::fprintf(stderr, "%s: version offset %zu is not 4\n", name, version_offset);
+        failures++;
+    }
+}
+
+static void check_interface_version() {
+    if (ASAGIRI_INTERFACE_VERSION != 1u) {
+        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 1\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+        failures++;
+    }
+}
+
+template <typename T>
+static void check_struct(const char* name) {
+    T value{};
+    (void)value;
+    check_offsets(name, offsetof(T, size), offsetof(T, version));
+}
+
+extern "C" {
+typedef void* (*memory_find_fn)(void*, uint64_t, uint64_t);
+typedef bool (*object_find_fn)(void*, uint64_t, uint64_t, asagiri_object_desc*);
+typedef asagiri_result (*shader_get_fn)(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*);
+typedef void (*submission_done_fn)(void*, uint64_t);
+typedef void (*frame_done_fn)(void*, uint64_t);
+typedef void (*effect_point_fn)(void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t);
+typedef void (*log_fn)(void*, asagiri_log_level, const char*);
+typedef void (*command_buffers_ready_fn)(void*, uint64_t, const asagiri_vulkan_handle*, uint32_t);
+typedef asagiri_result (*create_fn)(const asagiri_create_info*, asagiri**);
+typedef asagiri_result (*destroy_fn)(asagiri*);
+typedef asagiri_result (*submission_submit_fn)(asagiri*, const asagiri_submission*, const char**);
+typedef asagiri_result (*object_changed_fn)(asagiri*, const asagiri_object_event*);
+typedef asagiri_result (*object_removed_fn)(asagiri*, const asagiri_object_event*);
+typedef asagiri_result (*range_need_read_fn)(asagiri*, const asagiri_range*);
+typedef asagiri_result (*range_need_write_fn)(asagiri*, const asagiri_range*);
+typedef asagiri_result (*target_acquire_fn)(asagiri*, asagiri_target*);
+typedef asagiri_result (*target_release_fn)(asagiri*, const asagiri_target*);
+}
+
+static_assert(std::is_same_v<asagiri_memory_find_fn, memory_find_fn>);
+static_assert(std::is_same_v<asagiri_object_find_fn, object_find_fn>);
+static_assert(std::is_same_v<asagiri_shader_get_fn, shader_get_fn>);
+static_assert(std::is_same_v<asagiri_submission_done_fn, submission_done_fn>);
+static_assert(std::is_same_v<asagiri_frame_done_fn, frame_done_fn>);
+static_assert(std::is_same_v<asagiri_effect_point_fn, effect_point_fn>);
+static_assert(std::is_same_v<asagiri_log_fn, log_fn>);
+static_assert(std::is_same_v<asagiri_command_buffers_ready_fn, command_buffers_ready_fn>);
+
+static_assert(std::is_same_v<decltype(asagiri_callbacks::memory_find), memory_find_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::object_find), object_find_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::shader_get), shader_get_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::submission_done), submission_done_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::frame_done), frame_done_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::effect_point), effect_point_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::log), log_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::command_buffers_ready), command_buffers_ready_fn>);
+
+static_assert(std::is_same_v<decltype(&asagiri_create), create_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_destroy), destroy_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_submission_submit), submission_submit_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_object_changed), object_changed_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_object_removed), object_removed_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_range_need_read), range_need_read_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_range_need_write), range_need_write_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_target_acquire), target_acquire_fn>);
+static_assert(std::is_same_v<decltype(&asagiri_target_release), target_release_fn>);
+
+int main() {
+    check_struct<asagiri_settings>("asagiri_settings");
+    check_struct<asagiri_shader>("asagiri_shader");
+    check_struct<asagiri_object_desc>("asagiri_object_desc");
+    check_struct<asagiri_object_event>("asagiri_object_event");
+    check_struct<asagiri_range>("asagiri_range");
+    check_struct<asagiri_target>("asagiri_target");
+    check_struct<asagiri_callbacks>("asagiri_callbacks");
+    check_struct<asagiri_create_info>("asagiri_create_info");
+    check_struct<asagiri_command_list>("asagiri_command_list");
+    check_struct<asagiri_submission_target>("asagiri_submission_target");
+    check_struct<asagiri_submission>("asagiri_submission");
+    check_interface_version();
+    return failures == 0 ? 0 : 1;
+}
