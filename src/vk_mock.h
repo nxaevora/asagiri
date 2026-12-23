@@ -59,6 +59,16 @@ struct MockDrawIndexedCall {
     uint32_t first_instance = 0;
 };
 
+struct MockPipelineBarrierCall {
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    VkPipelineStageFlags src_stage_mask = 0;
+    VkPipelineStageFlags dst_stage_mask = 0;
+    VkDependencyFlags dependency_flags = 0;
+    std::vector<VkMemoryBarrier> memory_barriers;
+    std::vector<VkBufferMemoryBarrier> buffer_memory_barriers;
+    std::vector<VkImageMemoryBarrier> image_memory_barriers;
+};
+
 // Mock Vulkan command sink. The active mock (the most recently constructed one) receives every call.
 class VkMock {
 public:
@@ -80,6 +90,7 @@ public:
     std::vector<MockStencilCall> stencil_write_masks;
     std::vector<MockDrawCall> draws;
     std::vector<MockDrawIndexedCall> draws_indexed;
+    std::vector<MockPipelineBarrierCall> pipeline_barriers;
 
 private:
     VkMock* previous_ = nullptr;

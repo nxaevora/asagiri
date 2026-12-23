@@ -121,6 +121,7 @@ struct VkCommandFns {
     PFN_vkCmdSetStencilWriteMask set_stencil_write_mask = nullptr;
     PFN_vkCmdDraw draw = nullptr;
     PFN_vkCmdDrawIndexed draw_indexed = nullptr;
+    PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
 };
 
 using VkRecordLogFn = void (*)(void* user_data, const char* message);

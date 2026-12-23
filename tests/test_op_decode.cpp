@@ -359,6 +359,24 @@ void test_alpha_ref() {
     expect_value("alpha_ref reserved", value.reserved, 0xDEADBEEFu);
 }
 
+void test_barrier() {
+    std::vector<uint8_t> legacy(8, 0);
+    put_u32(legacy, 0, 0x1FFu);
+    put_u32(legacy, 4, 0xDEADBEEFu);
+    std::vector<uint8_t> list;
+    append_entry(list, op::kNvnOpBarrier, legacy, {});
+    const op::DecodeResult result = decode(list);
+    expect_ok("barrier", result);
+    expect_value("barrier ops", result.ops.size(), size_t{1});
+    if (result.ops.size() != 1) { return; }
+    expect_value("barrier code", result.ops[0].code, op::kNvnOpBarrier);
+    const op::Barrier& value = std::get<op::Barrier>(result.ops[0].value);
+    expect_value("barrier bits", value.bits, 0x1FFu);
+    expect_value("barrier reserved", value.reserved, 0xDEADBEEFu);
+    const char* name = op::op_code_name(op::kNvnOpBarrier);
+    expect_true("barrier name", name != nullptr && std::strcmp(name, "BARRIER") == 0);
+}
+
 void test_depth_range() {
     std::vector<uint8_t> legacy(16, 0);
     put_u32(legacy, 0, 1);
@@ -879,6 +897,16 @@ void test_error_cases() {
     expect_error("legacy too small", decode(small_legacy), op::DecodeResultCode::InvalidLegacyPayload,
                  "less than legacy size 40");
 
+    std::vector<uint8_t> short_barrier;
+    append_entry(short_barrier, op::kNvnOpBarrier, {}, {});
+    expect_error("barrier payload too small", decode(short_barrier), op::DecodeResultCode::InvalidLegacyPayload,
+                 "less than legacy size 8");
+
+    std::vector<uint8_t> barrier_with_native;
+    append_entry(barrier_with_native, op::kNvnOpBarrier, std::vector<uint8_t>(8, 0), make_native(8));
+    expect_error("barrier typed op with native", decode(barrier_with_native), op::DecodeResultCode::InvalidNativeBlock,
+                 "native_bytes 8");
+
     expect_error("null data", op::decode_command_list(nullptr, 4), op::DecodeResultCode::InvalidArgument,
                  "data is NULL");
 
@@ -1082,6 +1110,7 @@ int main() {
     test_stencil();
     test_blend_color();
     test_alpha_ref();
+    test_barrier();
     test_depth_range();
     test_clear_color();
     test_clear_depth_stencil();

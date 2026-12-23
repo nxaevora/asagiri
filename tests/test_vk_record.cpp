@@ -371,6 +371,96 @@ void test_alpha_ref() {
     expect_value("alpha_ref value", fixture.state.pipeline.alpha_ref, bits_to_float(value.bits));
 }
 
+op::DecodedOp decode_barrier(const char* what, uint32_t bits) {
+    std::vector<uint8_t> legacy(8, 0);
+    put_u32(legacy, 0, bits);
+    return decode_single(what, op::kNvnOpBarrier, legacy);
+}
+
+void expect_barrier_memory(const char* what, const vkr::MockPipelineBarrierCall& call, VkPipelineStageFlags src_stage,
+                           VkPipelineStageFlags dst_stage, VkAccessFlags src_access, VkAccessFlags dst_access) {
+    expect_value(what, call.src_stage_mask, src_stage);
+    expect_value(what, call.dst_stage_mask, dst_stage);
+    expect_value(what, call.dependency_flags, static_cast<VkDependencyFlags>(0));
+    expect_value(what, call.memory_barriers.size(), size_t{1});
+    expect_true(what, call.buffer_memory_barriers.empty());
+    expect_true(what, call.image_memory_barriers.empty());
+    if (call.memory_barriers.empty()) { return; }
+    expect_value(what, call.memory_barriers[0].sType, VK_STRUCTURE_TYPE_MEMORY_BARRIER);
+    expect_true(what, call.memory_barriers[0].pNext == nullptr);
+    expect_value(what, call.memory_barriers[0].srcAccessMask, src_access);
+    expect_value(what, call.memory_barriers[0].dstAccessMask, dst_access);
+}
+
+void test_barrier() {
+    const VkPipelineStageFlags all_commands = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    const VkAccessFlags full_src_access = VK_ACCESS_MEMORY_WRITE_BIT;
+    const VkAccessFlags full_dst_access =
+        static_cast<VkAccessFlags>(VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+    const VkPipelineStageFlags color_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkAccessFlags color_access =
+        static_cast<VkAccessFlags>(VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+    struct Case {
+        uint32_t bits;
+        VkPipelineStageFlags src_stage;
+        VkPipelineStageFlags dst_stage;
+        VkAccessFlags src_access;
+        VkAccessFlags dst_access;
+    };
+    const Case cases[] = {
+        {0x1FFu, all_commands, all_commands, full_src_access, full_dst_access},
+        {0u, all_commands, all_commands, full_src_access, full_dst_access},
+        {0x200u, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 0, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 3, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 4, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 5, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 6, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 7, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 8, all_commands, all_commands, full_src_access, full_dst_access},
+        {1u << 1, color_stage, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+         VK_ACCESS_SHADER_READ_BIT},
+        {1u << 2, color_stage, color_stage, color_access, color_access},
+        {(1u << 1) | (1u << 2), color_stage,
+         static_cast<VkPipelineStageFlags>(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | color_stage), color_access,
+         static_cast<VkAccessFlags>(VK_ACCESS_SHADER_READ_BIT | color_access)},
+    };
+    for (const Case& item : cases) {
+        const op::DecodedOp decoded = decode_barrier("barrier decode", item.bits);
+        const op::Barrier& value = std::get<op::Barrier>(decoded.value);
+        expect_value("barrier bits", value.bits, item.bits);
+        Fixture fixture;
+        if (!record_decoded("barrier record", fixture, decoded)) { continue; }
+        expect_value("barrier calls", fixture.mock.pipeline_barriers.size(), size_t{1});
+        if (fixture.mock.pipeline_barriers.empty()) { continue; }
+        const vkr::MockPipelineBarrierCall& call = fixture.mock.pipeline_barriers[0];
+        expect_value("barrier command buffer", call.command_buffer, test_command_buffer());
+        expect_barrier_memory("barrier", call, item.src_stage, item.dst_stage, item.src_access, item.dst_access);
+    }
+
+    const op::DecodedOp decoded = decode_barrier("barrier missing function decode", 1u);
+    Fixture fixture;
+    fixture.context.functions.pipeline_barrier = nullptr;
+    fixture.context.log = capture_log;
+    fixture.context.log_user_data = nullptr;
+    log_count = 0;
+    last_log.clear();
+    const vkr::VkRecordResult result = vkr::record_command_list(fixture.context, fixture.state, &decoded, 1);
+    expect_record_error("barrier missing function", result, vkr::VkRecordResultCode::MissingFunction,
+                        "vkCmdPipelineBarrier", "is NULL");
+    expect_value("barrier missing function log", log_count, 1);
+    expect_true("barrier missing function no call", fixture.mock.pipeline_barriers.empty());
+
+    op::DecodedOp wrong;
+    wrong.code = op::kNvnOpBarrier;
+    Fixture wrong_fixture;
+    const vkr::VkRecordResult wrong_result =
+        vkr::record_command_list(wrong_fixture.context, wrong_fixture.state, &wrong, 1);
+    expect_record_error("barrier wrong value", wrong_result, vkr::VkRecordResultCode::InvalidArgument,
+                        "decoded value type mismatch");
+    expect_true("barrier wrong value no call", wrong_fixture.mock.pipeline_barriers.empty());
+}
+
 void test_depth_range() {
     std::vector<uint8_t> legacy(16, 0);
     put_u32(legacy, 0, 1);
@@ -793,6 +883,7 @@ int main() {
     test_stencil();
     test_blend_color();
     test_alpha_ref();
+    test_barrier();
     test_depth_range();
     test_set_raster();
     test_bind_vertex_stream();

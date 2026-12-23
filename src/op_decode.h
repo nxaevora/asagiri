@@ -28,6 +28,7 @@ inline constexpr uint32_t kNvnOpSetRenderTargets = 3;
 inline constexpr uint32_t kNvnOpSetViewport = 4;
 inline constexpr uint32_t kNvnOpSetScissor = 5;
 inline constexpr uint32_t kNvnOpClearColor = 6;
+inline constexpr uint32_t kNvnOpBarrier = 7;
 inline constexpr uint32_t kNvnOpSetStencil = 9;
 inline constexpr uint32_t kNvnOpSetBlendColor = 10;
 inline constexpr uint32_t kNvnOpSetAlphaRef = 11;
@@ -142,6 +143,11 @@ struct BlendColor {
 };
 
 struct AlphaRef {
+    uint32_t bits = 0;
+    uint32_t reserved = 0;
+};
+
+struct Barrier {
     uint32_t bits = 0;
     uint32_t reserved = 0;
 };
@@ -313,7 +319,7 @@ struct SetRaster {
 
 using DecodedValue =
     std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
-                 AlphaRef, DepthRange, ClearColor, ClearDepthStencil, BindState, BindProgram, BindVertexAttrib,
+                 AlphaRef, DepthRange, ClearColor, ClearDepthStencil, Barrier, BindState, BindProgram, BindVertexAttrib,
                  SetRaster>;
 
 struct DecodedOp {
