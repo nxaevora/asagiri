@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#include "op_decode.h"
+#include "vk_mock.h"
+#include "vk_record.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace op = asagiri_op;
+namespace vkr = asagiri_vk;
+
+namespace {
+
+int failures = 0;
+
+void expect_true(const char* what, bool value) {
+    if (!value) {
+        std::fprintf(stderr, "%s: condition is false\n", what);
+        failures++;
+    }
+}
+
+template <typename T> void expect_value(const char* what, T got, T want) {
+    if (!(got == want)) {
+        std::fprintf(stderr, "%s: value mismatch\n", what);
+        failures++;
+    }
+}
+
+void expect_decode_ok(const char* what, const op::DecodeResult& result) {
+    if (result.code != op::DecodeResultCode::Ok) {
+        std::fprintf(stderr, "%s: decode failed: %s\n", what, result.error.c_str());
+        failures++;
+    }
+}
+
+void expect_record_ok(const char* what, const vkr::VkRecordResult& result) {
+    if (result.code != vkr::VkRecordResultCode::Ok) {
+        std::fprintf(stderr, "%s: record failed: %s\n", what, result.error.c_str());
+        failures++;
+    }
+}
+
+void expect_record_error(const char* what, const vkr::VkRecordResult& result, vkr::VkRecordResultCode code,
+                         const char* text1 = nullptr, const char* text2 = nullptr) {
+    if (result.code != code) {
+        std::fprintf(stderr, "%s: result code %u is not %u (%s)\n", what, static_cast<unsigned>(result.code),
+                     static_cast<unsigned>(code), result.error.c_str());
+        failures++;
+    }
+    if (text1 != nullptr && result.error.find(text1) == std::string::npos) {
+        std::fprintf(stderr, "%s: error text does not contain %s: %s\n", what, text1, result.error.c_str());
+        failures++;
+    }
+    if (text2 != nullptr && result.error.find(text2) == std::string::npos) {
+        std::fprintf(stderr, "%s: error text does not contain %s: %s\n", what, text2, result.error.c_str());
+        failures++;
+    }
+}
+
+void put_u16(std::vector<uint8_t>& out, size_t offset, uint16_t value) {
+    out[offset] = static_cast<uint8_t>(value & 0xFFu);
+    out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+}
+
+void put_u32(std::vector<uint8_t>& out, size_t offset, uint32_t value) {
+    out[offset] = static_cast<uint8_t>(value & 0xFFu);
+    out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+    out[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+    out[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+}
+
+void put_u64(std::vector<uint8_t>& out, size_t offset, uint64_t value) {
+    put_u32(out, offset, static_cast<uint32_t>(value & 0xFFFFFFFFu));
+    put_u32(out, offset + 4, static_cast<uint32_t>(value >> 32));
+}
+
+void put_f32(std::vector<uint8_t>& out, size_t offset, float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    put_u32(out, offset, bits);
+}
+
+float bits_to_float(uint32_t bits) {
+    float value = 0.0f;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+void append_entry(std::vector<uint8_t>& list, uint32_t code, const std::vector<uint8_t>& legacy,
+                  const std::vector<uint8_t>& native) {
+    const uint32_t raw_bytes = static_cast<uint32_t>(legacy.size());
+    const uint32_t native_bytes = static_cast<uint32_t>(native.size());
+    append_u32(list, code);
+    append_u32(list, raw_bytes + native_bytes);
+    append_u32(list, raw_bytes);
+    append_u32(list, native_bytes);
+    list.insert(list.end(), legacy.begin(), legacy.end());
+    list.insert(list.end(), native.begin(), native.end());
+}
+
+std::vector<uint8_t> make_native(uint32_t size) {
+    std::vector<uint8_t> native(size, 0);
+    if (size >= op::kNativeHeaderBytes) {
+        put_u32(native, 0, op::kNativeVersion);
+        put_u32(native, 4, size);
+    }
+    return native;
+}
+
+op::DecodeResult decode(const std::vector<uint8_t>& list) {
+    return op::decode_command_list(list.data(), list.size());
+}
+
+op::DecodedOp decode_single(const char* what, uint32_t code, const std::vector<uint8_t>& legacy,
+                            const std::vector<uint8_t>& native = {}) {
+    std::vector<uint8_t> list;
+    append_entry(list, code, legacy, native);
+    const op::DecodeResult result = decode(list);
+    expect_decode_ok(what, result);
+    expect_value(what, result.ops.size(), size_t{1});
+    if (result.ops.size() != 1) { return op::DecodedOp{}; }
+    return result.ops[0];
+}
+
+VkCommandBuffer test_command_buffer() {
+    return reinterpret_cast<VkCommandBuffer>(static_cast<uintptr_t>(0x1234));
+}
+
+struct Fixture {
+    vkr::VkMock mock;
+    vkr::VkRecordState state;
+    vkr::VkRecordContext context;
+
+    Fixture() {
+        context.command_buffer = test_command_buffer();
+        context.functions = mock.functions();
+    }
+};
+
+bool record_decoded(const char* what, Fixture& fixture, const op::DecodedOp& decoded) {
+    const vkr::VkRecordResult result = vkr::record_command_list(fixture.context, fixture.state, &decoded, 1);
+    expect_record_ok(what, result);
+    return result.code == vkr::VkRecordResultCode::Ok;
+}
+
+int log_count = 0;
+std::string last_log;
+
+void capture_log(void*, const char* message) {
+    log_count++;
+    last_log = message;
+}
+
+void test_viewport() {
+    std::vector<uint8_t> legacy(24, 0);
+    put_u32(legacy, 0, 2);
+    put_f32(legacy, 4, -1.5f);
+    put_f32(legacy, 8, 2.25f);
+    put_f32(legacy, 12, 640.5f);
+    put_f32(legacy, 16, 360.25f);
+    const op::DecodedOp decoded = decode_single("viewport decode", op::kNvnOpSetViewport, legacy);
+    const op::Viewport& value = std::get<op::Viewport>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("viewport record", fixture, decoded)) { return; }
+    expect_value("viewport calls", fixture.mock.viewports.size(), size_t{1});
+    if (fixture.mock.viewports.empty()) { return; }
+    const vkr::MockViewportCall& call = fixture.mock.viewports[0];
+    expect_value("viewport command buffer", call.command_buffer, test_command_buffer());
+    expect_value("viewport first", call.first, value.index);
+    expect_value("viewport count", call.values.size(), size_t{1});
+    if (call.values.empty()) { return; }
+    expect_value("viewport x", call.values[0].x, value.x);
+    expect_value("viewport y", call.values[0].y, value.y);
+    expect_value("viewport width", call.values[0].width, value.width);
+    expect_value("viewport height", call.values[0].height, value.height);
+    expect_value("viewport min depth", call.values[0].minDepth, 0.0f);
+    expect_value("viewport max depth", call.values[0].maxDepth, 1.0f);
+}
+
+void test_scissor() {
+    std::vector<uint8_t> legacy(24, 0);
+    put_u32(legacy, 0, 1);
+    put_u32(legacy, 4, static_cast<uint32_t>(-10));
+    put_u32(legacy, 8, 20u);
+    put_u32(legacy, 12, 100u);
+    put_u32(legacy, 16, 200u);
+    const op::DecodedOp decoded = decode_single("scissor decode", op::kNvnOpSetScissor, legacy);
+    const op::Scissor& value = std::get<op::Scissor>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("scissor record", fixture, decoded)) { return; }
+    expect_value("scissor calls", fixture.mock.scissors.size(), size_t{1});
+    if (fixture.mock.scissors.empty()) { return; }
+    const vkr::MockScissorCall& call = fixture.mock.scissors[0];
+    expect_value("scissor command buffer", call.command_buffer, test_command_buffer());
+    expect_value("scissor first", call.first, value.index);
+    expect_value("scissor count", call.values.size(), size_t{1});
+    if (call.values.empty()) { return; }
+    expect_value("scissor x", call.values[0].offset.x, value.x);
+    expect_value("scissor y", call.values[0].offset.y, value.y);
+    expect_value("scissor width", call.values[0].extent.width, static_cast<uint32_t>(value.width));
+    expect_value("scissor height", call.values[0].extent.height, static_cast<uint32_t>(value.height));
+}
+
+void put_target(std::vector<uint8_t>& out, size_t offset, uint64_t texture, uint32_t generation, uint32_t has_view,
+                uint32_t seed) {
+    put_u64(out, offset + 0, texture);
+    put_u32(out, offset + 8, generation);
+    put_u32(out, offset + 12, has_view);
+    const size_t view = offset + 16;
+    out[view + 0] = static_cast<uint8_t>(seed + 1);
+    out[view + 1] = static_cast<uint8_t>(seed + 2);
+    out[view + 2] = static_cast<uint8_t>(seed + 3);
+    put_u16(out, view + 4, static_cast<uint16_t>(seed + 4));
+    put_u16(out, view + 6, static_cast<uint16_t>(seed + 5));
+    put_u32(out, view + 8, seed + 6);
+    for (uint32_t i = 0; i < 4; ++i) { put_u32(out, view + 12 + i * 4, seed + 7 + i); }
+    put_u32(out, view + 28, seed + 11);
+    put_u32(out, view + 32, seed + 12);
+}
+
+void expect_target_equal(const char* what, const op::Target& got, const op::Target& want) {
+    expect_value(what, got.texture, want.texture);
+    expect_value(what, got.generation, want.generation);
+    expect_value(what, got.has_view, want.has_view);
+    expect_value(what, got.view.flags, want.view.flags);
+    expect_value(what, got.view.base_level, want.view.base_level);
+    expect_value(what, got.view.level_count, want.view.level_count);
+    expect_value(what, got.view.base_layer, want.view.base_layer);
+    expect_value(what, got.view.layer_count, want.view.layer_count);
+    expect_value(what, got.view.format, want.view.format);
+    for (uint32_t i = 0; i < 4; ++i) { expect_value(what, got.view.swizzle[i], want.view.swizzle[i]); }
+    expect_value(what, got.view.depth_stencil_mode, want.view.depth_stencil_mode);
+    expect_value(what, got.view.target, want.view.target);
+}
+
+void test_render_targets() {
+    std::vector<uint8_t> legacy(512, 0);
+    put_u32(legacy, 0, 2);
+    for (uint32_t i = 0; i < 8; ++i) {
+        put_target(legacy, 8 + i * 56, 0x100000000ULL + i, 100 + i, i & 1u, 10 + i * 10);
+    }
+    put_target(legacy, 456, 0x200000000ULL, 200, 1, 200);
+    const op::DecodedOp decoded = decode_single("render_targets decode", op::kNvnOpSetRenderTargets, legacy);
+    const op::RenderTargets& value = std::get<op::RenderTargets>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("render_targets record", fixture, decoded)) { return; }
+    expect_value("render_targets count", fixture.state.framebuffer.count, value.count);
+    for (uint32_t i = 0; i < op::kMaxRenderTargets; ++i) {
+        expect_target_equal("render_targets color", fixture.state.framebuffer.color[i], value.color[i]);
+    }
+    expect_target_equal("render_targets depth", fixture.state.framebuffer.depth, value.depth);
+}
+
+void test_clear_color() {
+    std::vector<uint8_t> legacy(24, 0);
+    put_u32(legacy, 0, 5);
+    put_u32(legacy, 4, 0xFu);
+    put_f32(legacy, 8, 1.0f);
+    put_f32(legacy, 12, 0.5f);
+    put_f32(legacy, 16, 0.25f);
+    put_f32(legacy, 20, -1.0f);
+    const op::DecodedOp decoded = decode_single("clear_color decode", op::kNvnOpClearColor, legacy);
+    const op::ClearColor& value = std::get<op::ClearColor>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("clear_color record", fixture, decoded)) { return; }
+    expect_value("clear_color intents", fixture.state.clear_colors.size(), size_t{1});
+    if (fixture.state.clear_colors.empty()) { return; }
+    const vkr::ClearColorIntent& intent = fixture.state.clear_colors[0];
+    expect_value("clear_color index", intent.index, value.index);
+    expect_value("clear_color mask", intent.mask, value.mask);
+    for (uint32_t i = 0; i < 4; ++i) {
+        expect_value("clear_color component", intent.color[i], bits_to_float(value.color[i]));
+    }
+    expect_true("clear_color no Vulkan call", fixture.mock.blend_constants.empty() && fixture.mock.draws.empty());
+}
+
+void test_clear_depth_stencil() {
+    std::vector<uint8_t> legacy(16, 0);
+    put_f32(legacy, 0, 1.0f);
+    put_u32(legacy, 4, 1);
+    put_u32(legacy, 8, 0x55);
+    put_u32(legacy, 12, 0xFF);
+    const op::DecodedOp decoded = decode_single("clear_depth_stencil decode", op::kNvnOpClearDepthStencil, legacy);
+    const op::ClearDepthStencil& value = std::get<op::ClearDepthStencil>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("clear_depth_stencil record", fixture, decoded)) { return; }
+    expect_value("clear_depth_stencil intents", fixture.state.clear_depth_stencils.size(), size_t{1});
+    if (fixture.state.clear_depth_stencils.empty()) { return; }
+    const vkr::ClearDepthStencilIntent& intent = fixture.state.clear_depth_stencils[0];
+    expect_value("clear_depth_stencil depth", intent.depth, bits_to_float(value.depth_bits));
+    expect_value("clear_depth_stencil depth_enable", intent.depth_enable, value.depth_enable != 0);
+    expect_value("clear_depth_stencil stencil", intent.stencil, value.stencil);
+    expect_value("clear_depth_stencil stencil_mask", intent.stencil_mask, value.stencil_mask);
+}
+
+void expect_stencil_call(const char* what, const std::vector<vkr::MockStencilCall>& calls,
+                         const op::Stencil& value) {
+    expect_value(what, calls.size(), size_t{1});
+    if (calls.empty()) { return; }
+    expect_value(what, calls[0].command_buffer, test_command_buffer());
+    expect_value(what, calls[0].face_mask, static_cast<VkStencilFaceFlags>(value.face));
+    expect_value(what, calls[0].value, value.value);
+}
+
+void test_stencil() {
+    for (uint32_t which = 0; which <= 2; ++which) {
+        std::vector<uint8_t> legacy(16, 0);
+        put_u32(legacy, 0, which);
+        put_u32(legacy, 4, 3);
+        put_u32(legacy, 8, 0x10u + which);
+        put_u32(legacy, 12, 0);
+        const op::DecodedOp decoded = decode_single("stencil decode", op::kNvnOpSetStencil, legacy);
+        const op::Stencil& value = std::get<op::Stencil>(decoded.value);
+        Fixture fixture;
+        if (!record_decoded("stencil record", fixture, decoded)) { continue; }
+        if (which == 0) {
+            expect_stencil_call("stencil reference", fixture.mock.stencil_references, value);
+            expect_true("stencil compare empty", fixture.mock.stencil_compare_masks.empty());
+            expect_true("stencil write empty", fixture.mock.stencil_write_masks.empty());
+        } else if (which == 1) {
+            expect_stencil_call("stencil compare", fixture.mock.stencil_compare_masks, value);
+            expect_true("stencil reference empty", fixture.mock.stencil_references.empty());
+            expect_true("stencil write empty", fixture.mock.stencil_write_masks.empty());
+        } else {
+            expect_stencil_call("stencil write", fixture.mock.stencil_write_masks, value);
+            expect_true("stencil reference empty", fixture.mock.stencil_references.empty());
+            expect_true("stencil compare empty", fixture.mock.stencil_compare_masks.empty());
+        }
+    }
+}
+
+void test_blend_color() {
+    std::vector<uint8_t> legacy(16, 0);
+    put_f32(legacy, 0, 1.0f);
+    put_f32(legacy, 4, 0.5f);
+    put_f32(legacy, 8, 0.0f);
+    put_f32(legacy, 12, -1.0f);
+    const op::DecodedOp decoded = decode_single("blend_color decode", op::kNvnOpSetBlendColor, legacy);
+    const op::BlendColor& value = std::get<op::BlendColor>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("blend_color record", fixture, decoded)) { return; }
+    expect_value("blend_color calls", fixture.mock.blend_constants.size(), size_t{1});
+    if (fixture.mock.blend_constants.empty()) { return; }
+    const vkr::MockBlendConstantsCall& call = fixture.mock.blend_constants[0];
+    expect_value("blend_color command buffer", call.command_buffer, test_command_buffer());
+    for (uint32_t i = 0; i < 4; ++i) {
+        expect_value("blend_color component", call.constants[i], bits_to_float(value.color[i]));
+    }
+}
+
+void test_alpha_ref() {
+    std::vector<uint8_t> legacy(8, 0);
+    put_u32(legacy, 0, 0x3E800000u);
+    put_u32(legacy, 4, 0xDEADBEEFu);
+    const op::DecodedOp decoded = decode_single("alpha_ref decode", op::kNvnOpSetAlphaRef, legacy);
+    const op::AlphaRef& value = std::get<op::AlphaRef>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("alpha_ref record", fixture, decoded)) { return; }
+    expect_value("alpha_ref value", fixture.state.pipeline.alpha_ref, bits_to_float(value.bits));
+}
+
+void test_depth_range() {
+    std::vector<uint8_t> legacy(16, 0);
+    put_u32(legacy, 0, 1);
+    put_u32(legacy, 4, 2);
+    put_f32(legacy, 8, 0.25f);
+    put_f32(legacy, 12, 0.75f);
+    const op::DecodedOp decoded = decode_single("depth_range decode", op::kNvnOpSetDepthRange, legacy);
+    const op::DepthRange& value = std::get<op::DepthRange>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("depth_range record", fixture, decoded)) { return; }
+    expect_value("depth_range calls", fixture.mock.depth_bounds.size(), size_t{1});
+    if (!fixture.mock.depth_bounds.empty()) {
+        const vkr::MockDepthBoundsCall& call = fixture.mock.depth_bounds[0];
+        expect_value("depth_range command buffer", call.command_buffer, test_command_buffer());
+        expect_value("depth_range min", call.min_depth_bound, bits_to_float(value.near_bits));
+        expect_value("depth_range max", call.max_depth_bound, bits_to_float(value.far_bits));
+    }
+    expect_value("depth_range index", fixture.state.pipeline.depth_range_index, value.index);
+    expect_value("depth_range mode", fixture.state.pipeline.depth_range_mode, value.depth_mode);
+}
+
+void test_set_raster() {
+    const uint32_t sizes[6] = {24, 16, 24, 16, 16, 16};
+    for (uint32_t which = 0; which <= 5; ++which) {
+        std::vector<uint8_t> legacy(16, 0);
+        put_u32(legacy, 0, which);
+        std::vector<uint8_t> native = make_native(sizes[which]);
+        put_u32(native, 8, which);
+        switch (which) {
+            case 0:
+                put_u32(native, 12, 1);
+                put_f32(native, 16, 0.25f);
+                put_f32(native, 20, 0.75f);
+                break;
+            case 1: put_u32(native, 12, 1); break;
+            case 2:
+                put_u32(native, 12, 5);
+                put_f32(native, 16, 2.5f);
+                put_f32(native, 20, 4.0f);
+                break;
+            case 3: put_u32(native, 12, 1); break;
+            case 4: put_f32(native, 12, 3.5f); break;
+            case 5: put_f32(native, 12, 8.0f); break;
+            default: break;
+        }
+        const op::DecodedOp decoded = decode_single("set_raster decode", op::kNvnOpSetRaster, legacy, native);
+        const op::SetRaster& value = std::get<op::SetRaster>(decoded.value);
+        Fixture fixture;
+        if (!record_decoded("set_raster record", fixture, decoded)) { continue; }
+        expect_value("set_raster which", fixture.state.pipeline.raster.which, value.values.which);
+        switch (which) {
+            case 0:
+                expect_value("set_raster depth_bounds_enabled", fixture.state.pipeline.raster.depth_bounds_enabled,
+                             value.values.depth_bounds_enabled);
+                expect_value("set_raster min_depth", fixture.state.pipeline.raster.min_depth, value.values.min_depth);
+                expect_value("set_raster max_depth", fixture.state.pipeline.raster.max_depth, value.values.max_depth);
+                expect_value("set_raster depth_bounds calls", fixture.mock.depth_bounds.size(), size_t{1});
+                if (!fixture.mock.depth_bounds.empty()) {
+                    expect_value("set_raster depth_bounds min", fixture.mock.depth_bounds[0].min_depth_bound,
+                                 value.values.min_depth);
+                    expect_value("set_raster depth_bounds max", fixture.mock.depth_bounds[0].max_depth_bound,
+                                 value.values.max_depth);
+                }
+                break;
+            case 1:
+                expect_value("set_raster discard", fixture.state.pipeline.raster.discard, value.values.discard);
+                break;
+            case 2:
+                expect_value("set_raster polygon_offset_factor",
+                             fixture.state.pipeline.raster.polygon_offset_factor, value.values.polygon_offset_factor);
+                expect_value("set_raster polygon_offset_units", fixture.state.pipeline.raster.polygon_offset_units,
+                             value.values.polygon_offset_units);
+                expect_value("set_raster polygon_offset_clamp", fixture.state.pipeline.raster.polygon_offset_clamp,
+                             value.values.polygon_offset_clamp);
+                break;
+            case 3:
+                expect_value("set_raster depth_clamp_near", fixture.state.pipeline.raster.depth_clamp_near,
+                             value.values.depth_clamp_near);
+                break;
+            case 4:
+                expect_value("set_raster line_width", fixture.state.pipeline.raster.line_width,
+                             value.values.line_width);
+                break;
+            case 5:
+                expect_value("set_raster point_size", fixture.state.pipeline.raster.point_size,
+                             value.values.point_size);
+                break;
+            default: break;
+        }
+    }
+}
+
+void test_bind_vertex_stream() {
+    std::vector<uint8_t> legacy(136, 0);
+    put_u32(legacy, 0, 3);
+    for (uint32_t i = 0; i < op::kMaxVertexStreams; ++i) {
+        put_u32(legacy, 4 + i * 4, 16 + i * 4);
+        put_u32(legacy, 68 + i * 4, i % 3);
+    }
+    const op::DecodedOp decoded = decode_single("bind_vertex_stream decode", op::kNvnOpBindVertexStream, legacy);
+    const op::BindVertexStream& value = std::get<op::BindVertexStream>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("bind_vertex_stream record", fixture, decoded)) { return; }
+    const vkr::VertexLayoutKey& layout = fixture.state.pipeline.vertex_layout;
+    expect_value("bind_vertex_stream count", layout.stream_count, value.count);
+    for (uint32_t i = 0; i < op::kMaxVertexStreams; ++i) {
+        expect_value("bind_vertex_stream stride", layout.stride[i], value.stride[i]);
+        expect_value("bind_vertex_stream divisor", layout.divisor[i], value.divisor[i]);
+    }
+}
+
+void test_bind_vertex_attrib() {
+    std::vector<uint8_t> legacy(72, 0);
+    put_u32(legacy, 0, 2);
+    for (uint32_t i = 0; i < op::kMaxVertexAttribs; ++i) { put_u32(legacy, 4 + i * 4, 0x2000 + i); }
+    std::vector<uint8_t> native = make_native(8 + 2 * 16);
+    put_u32(native, 8, 1);
+    put_u32(native, 12, 10);
+    put_u32(native, 16, 20);
+    put_u32(native, 20, 1);
+    put_u32(native, 24, 0);
+    put_u32(native, 28, 1023);
+    put_u32(native, 32, 16383);
+    put_u32(native, 36, 31);
+    const op::DecodedOp decoded = decode_single("bind_vertex_attrib decode", op::kNvnOpBindVertexAttrib, legacy,
+                                                native);
+    const op::BindVertexAttrib& value = std::get<op::BindVertexAttrib>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("bind_vertex_attrib record", fixture, decoded)) { return; }
+    const vkr::VertexLayoutKey& layout = fixture.state.pipeline.vertex_layout;
+    expect_value("bind_vertex_attrib count", layout.attrib_count, value.count);
+    for (uint32_t i = 0; i < value.count; ++i) {
+        expect_value("bind_vertex_attrib enabled", layout.attribs[i].enabled, value.attribs[i].enabled);
+        expect_value("bind_vertex_attrib format", layout.attribs[i].format_index, value.attribs[i].format_index);
+        expect_value("bind_vertex_attrib offset", layout.attribs[i].relative_offset,
+                     value.attribs[i].relative_offset);
+        expect_value("bind_vertex_attrib stream", layout.attribs[i].stream_index, value.attribs[i].stream_index);
+    }
+}
+
+void test_bind_buffer() {
+    std::vector<uint8_t> legacy(32, 0);
+    put_u32(legacy, 0, 2);
+    put_u32(legacy, 4, 1);
+    put_u32(legacy, 8, 5);
+    put_u32(legacy, 12, 1);
+    put_u64(legacy, 16, 0x0102030405060708ULL);
+    put_u64(legacy, 24, 0x1000ULL);
+    const op::DecodedOp decoded = decode_single("bind_buffer decode", op::kNvnOpBindBuffer, legacy);
+    const op::BindBuffer& value = std::get<op::BindBuffer>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("bind_buffer record", fixture, decoded)) { return; }
+    expect_value("bind_buffer entries", fixture.state.bindings.buffers.size(), size_t{1});
+    if (fixture.state.bindings.buffers.empty()) { return; }
+    const vkr::BufferBinding& entry = fixture.state.bindings.buffers[0];
+    expect_value("bind_buffer kind", entry.kind, value.kind);
+    expect_value("bind_buffer stage", entry.stage, value.stage);
+    expect_value("bind_buffer slot", entry.slot, value.slot);
+    expect_value("bind_buffer plural", entry.plural, value.plural);
+    expect_value("bind_buffer addr", entry.addr, value.addr);
+    expect_value("bind_buffer size", entry.size, value.size);
+}
+
+void test_bind_texture() {
+    std::vector<uint8_t> legacy(24, 0);
+    put_u32(legacy, 0, 3);
+    put_u32(legacy, 4, 17);
+    put_u64(legacy, 8, 0xAABBCCDDEEFF0011ULL);
+    put_u32(legacy, 16, 1);
+    const op::DecodedOp decoded = decode_single("bind_texture decode", op::kNvnOpBindTexture, legacy);
+    const op::BindTexture& value = std::get<op::BindTexture>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("bind_texture record", fixture, decoded)) { return; }
+    expect_value("bind_texture entries", fixture.state.bindings.textures.size(), size_t{1});
+    if (fixture.state.bindings.textures.empty()) { return; }
+    const vkr::TextureBinding& entry = fixture.state.bindings.textures[0];
+    expect_value("bind_texture stage", entry.stage, value.stage);
+    expect_value("bind_texture slot", entry.slot, value.slot);
+    expect_value("bind_texture handle", entry.handle, value.handle);
+    expect_value("bind_texture plural", entry.plural, value.plural);
+}
+
+void test_bind_program() {
+    std::vector<uint8_t> legacy(744, 0);
+    const uint64_t program = 0x1122334455667788ULL;
+    const uint64_t set_ns = 0x8877665544332211ULL;
+    put_u64(legacy, 0, program);
+    put_u64(legacy, 8, set_ns);
+    put_u32(legacy, 16, 0x05u);
+    put_u32(legacy, 20, 0x03u);
+    put_u32(legacy, 24, 0);
+    std::vector<uint8_t> native = make_native(40);
+    put_u64(native, 8, program);
+    put_u32(native, 16, 0xABCDEF01u);
+    put_u32(native, 20, 0x05u);
+    put_u64(native, 24, set_ns);
+    put_u32(native, 32, 0x03u);
+    put_u32(native, 36, 0);
+    const op::DecodedOp decoded = decode_single("bind_program decode", op::kNvnOpBindProgram, legacy, native);
+    const op::BindProgram& value = std::get<op::BindProgram>(decoded.value);
+    Fixture fixture;
+    if (!record_decoded("bind_program record", fixture, decoded)) { return; }
+    expect_value("bind_program entries", fixture.state.bindings.programs.size(), size_t{1});
+    if (fixture.state.bindings.programs.empty()) { return; }
+    const vkr::ProgramBinding& entry = fixture.state.bindings.programs[0];
+    expect_value("bind_program program", entry.program, value.program);
+    expect_value("bind_program set_ns", entry.set_ns, value.set_ns);
+    expect_value("bind_program stage_mask", entry.stage_mask, value.stage_mask);
+    expect_value("bind_program program_mask", entry.program_mask, value.program_mask);
+    expect_value("bind_program generation", entry.generation, value.generation);
+}
+
+void test_bind_state() {
+    const uint32_t sizes[11] = {56, 64, 56, 32, 72, 144, 16, 24, 32, 24, 32};
+    Fixture fixture;
+    for (uint32_t kind = 0; kind <= 10; ++kind) {
+        std::vector<uint8_t> legacy(32, 0);
+        put_u32(legacy, 0, kind);
+        put_u32(legacy, 4, 1);
+        for (uint32_t i = 0; i < 5; ++i) { put_u32(legacy, 8 + i * 4, 0x100 + kind * 0x10 + i); }
+        std::vector<uint8_t> native = make_native(sizes[kind]);
+        put_u32(native, 8, kind);
+        switch (kind) {
+            case 0:
+                put_u32(native, 12, 5);
+                put_u32(native, 16, 9);
+                for (uint32_t i = 0; i < 8; ++i) { put_u32(native, 20 + i * 4, i + 1); }
+                break;
+            case 1:
+                for (uint32_t j = 0; j < 12; ++j) { put_u32(native, 12 + j * 4, 20 + j); }
+                break;
+            case 2:
+                put_u32(native, 12, 1);
+                put_u32(native, 16, 2);
+                put_u32(native, 20, 3);
+                put_u32(native, 24, 1);
+                put_u32(native, 28, 0);
+                put_u32(native, 32, 4);
+                put_u32(native, 36, 5);
+                for (uint32_t i = 0; i < 4; ++i) { put_u32(native, 40 + i * 4, 6 + i); }
+                break;
+            case 3:
+                put_u32(native, 12, 2);
+                put_u32(native, 16, 1);
+                put_u32(native, 20, 3);
+                put_u32(native, 24, 4);
+                break;
+            case 4:
+                put_u32(native, 12, 1);
+                put_u32(native, 16, 0);
+                put_u32(native, 20, 1);
+                put_u32(native, 24, 1);
+                put_u32(native, 28, 0);
+                put_u32(native, 32, 4);
+                put_u32(native, 36, 2);
+                put_u32(native, 40, 8);
+                put_u32(native, 44, 1);
+                put_u32(native, 48, 3);
+                for (uint32_t i = 0; i < 4; ++i) { put_u32(native, 52 + i * 4, 0x11111111u * (i + 1)); }
+                break;
+            case 5:
+                for (uint32_t r = 0; r < 8; ++r) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        put_u32(native, 12 + (r * 4 + c) * 4, r * 4 + c + 1);
+                    }
+                }
+                break;
+            case 6: put_u32(native, 12, 7); break;
+            case 7:
+                put_f32(native, 12, 1.5f);
+                put_f32(native, 16, 2.25f);
+                break;
+            case 8:
+                put_f32(native, 12, 1.25f);
+                put_f32(native, 16, 2.5f);
+                put_f32(native, 20, 3.75f);
+                put_f32(native, 24, 4.0f);
+                break;
+            case 9:
+                put_u32(native, 12, 1);
+                put_u32(native, 16, 0x1234);
+                break;
+            case 10:
+                put_u32(native, 12, 3);
+                put_u32(native, 16, 1);
+                put_u64(native, 24, 0x0102030405060708ULL);
+                break;
+            default: break;
+        }
+        const op::DecodedOp decoded = decode_single("bind_state decode", op::kNvnOpBindState, legacy, native);
+        const op::BindState& value = std::get<op::BindState>(decoded.value);
+        if (!record_decoded("bind_state record", fixture, decoded)) { continue; }
+        expect_true("bind_state recorded", fixture.state.pipeline.has_bind_state[kind]);
+        const op::BindStateValues& stored = fixture.state.pipeline.bind_state[kind];
+        expect_value("bind_state kind", stored.kind, value.values.kind);
+        switch (kind) {
+            case 0:
+                expect_value("bind_state logic_op", stored.logic_op, value.values.logic_op);
+                expect_value("bind_state blend_enable", stored.blend_enable[0], value.values.blend_enable[0]);
+                break;
+            case 1:
+                expect_value("bind_state depth_func", stored.depth_func, value.values.depth_func);
+                expect_value("bind_state front_zpass", stored.front_zpass, value.values.front_zpass);
+                break;
+            case 2:
+                expect_value("bind_state rgb_equation", stored.rgb_equation, value.values.rgb_equation);
+                expect_value("bind_state blend_func", stored.blend_func[3], value.values.blend_func[3]);
+                break;
+            case 3: expect_value("bind_state cull_face", stored.cull_face, value.values.cull_face); break;
+            case 4: expect_value("bind_state samples", stored.samples, value.values.samples); break;
+            case 5:
+                expect_value("bind_state channel_mask", stored.channel_mask[7][3], value.values.channel_mask[7][3]);
+                break;
+            case 6: expect_value("bind_state patches", stored.patches, value.values.patches); break;
+            case 7:
+                expect_value("bind_state inner_levels", stored.inner_levels[1], value.values.inner_levels[1]);
+                break;
+            case 8:
+                expect_value("bind_state outer_levels", stored.outer_levels[3], value.values.outer_levels[3]);
+                break;
+            case 9:
+                expect_value("bind_state restart_index", stored.restart_index, value.values.restart_index);
+                break;
+            case 10: expect_value("bind_state sync", stored.sync, value.values.sync); break;
+            default: break;
+        }
+    }
+}
+
+void test_draw() {
+    for (uint32_t kind = 0; kind <= 1; ++kind) {
+        std::vector<uint8_t> legacy(40, 0);
+        put_u32(legacy, 0, kind);
+        put_u32(legacy, 4, 1);
+        put_u32(legacy, 8, 3);
+        put_u32(legacy, 12, 1234);
+        put_u32(legacy, 16, 5);
+        put_u32(legacy, 20, 7);
+        put_u32(legacy, 24, 9);
+        put_u32(legacy, 28, 2);
+        put_u64(legacy, 32, 0x1122334455667788ULL);
+        const op::DecodedOp decoded = decode_single("draw decode", op::kNvnOpDraw, legacy);
+        const op::Draw& value = std::get<op::Draw>(decoded.value);
+        Fixture fixture;
+        if (!record_decoded("draw record", fixture, decoded)) { continue; }
+        expect_value("draw pipeline mode", fixture.state.pipeline.draw_mode, value.mode);
+        expect_value("draw pipeline type", fixture.state.pipeline.index_type, value.type);
+        if (kind == 0) {
+            expect_value("draw calls", fixture.mock.draws.size(), size_t{1});
+            expect_true("draw indexed empty", fixture.mock.draws_indexed.empty());
+            if (!fixture.mock.draws.empty()) {
+                const vkr::MockDrawCall& call = fixture.mock.draws[0];
+                expect_value("draw command buffer", call.command_buffer, test_command_buffer());
+                expect_value("draw vertex_count", call.vertex_count, value.count);
+                expect_value("draw instance_count", call.instance_count, value.instances);
+                expect_value("draw first_vertex", call.first_vertex, value.first);
+                expect_value("draw first_instance", call.first_instance, value.base_instance);
+            }
+        } else {
+            expect_value("draw indexed calls", fixture.mock.draws_indexed.size(), size_t{1});
+            expect_true("draw empty", fixture.mock.draws.empty());
+            if (!fixture.mock.draws_indexed.empty()) {
+                const vkr::MockDrawIndexedCall& call = fixture.mock.draws_indexed[0];
+                expect_value("draw indexed command buffer", call.command_buffer, test_command_buffer());
+                expect_value("draw indexed index_count", call.index_count, value.count);
+                expect_value("draw indexed instance_count", call.instance_count, value.instances);
+                expect_value("draw indexed first_index", call.first_index, value.first);
+                expect_value("draw indexed vertex_offset", call.vertex_offset,
+                             static_cast<int32_t>(value.base_vertex));
+                expect_value("draw indexed first_instance", call.first_instance, value.base_instance);
+            }
+        }
+    }
+}
+
+void test_unsupported_op() {
+    Fixture fixture;
+    fixture.context.log = capture_log;
+    fixture.context.log_user_data = nullptr;
+
+    op::DecodedOp unsupported;
+    unsupported.code = 25;
+    log_count = 0;
+    last_log.clear();
+    const vkr::VkRecordResult result = vkr::record_command_list(fixture.context, fixture.state, &unsupported, 1);
+    expect_record_error("unsupported op", result, vkr::VkRecordResultCode::UnsupportedOp, "REPORT_COUNTER", "25");
+    expect_value("unsupported op log count", log_count, 1);
+    expect_true("unsupported op log text", last_log.find("REPORT_COUNTER") != std::string::npos);
+
+    op::DecodedOp unknown;
+    unknown.code = 999;
+    log_count = 0;
+    last_log.clear();
+    const vkr::VkRecordResult unknown_result =
+        vkr::record_command_list(fixture.context, fixture.state, &unknown, 1);
+    expect_record_error("unknown op", unknown_result, vkr::VkRecordResultCode::UnsupportedOp, "UNKNOWN", "999");
+    expect_value("unknown op log count", log_count, 1);
+    expect_true("unknown op log text", last_log.find("999") != std::string::npos);
+
+    std::vector<uint8_t> buffer_legacy(32, 0);
+    put_u64(buffer_legacy, 16, 0x1000ULL);
+    const op::DecodedOp bind_buffer = decode_single("unsupported list bind_buffer decode", op::kNvnOpBindBuffer,
+                                                    buffer_legacy);
+    const op::DecodedOp ops[2] = {bind_buffer, unsupported};
+    log_count = 0;
+    const vkr::VkRecordResult list_result = vkr::record_command_list(fixture.context, fixture.state, ops, 2);
+    expect_record_error("unsupported list", list_result, vkr::VkRecordResultCode::UnsupportedOp, "REPORT_COUNTER");
+    expect_true("unsupported list state unchanged", fixture.state.bindings.buffers.empty());
+    expect_true("unsupported list no Vulkan call", fixture.mock.viewports.empty() && fixture.mock.draws.empty());
+}
+
+} // namespace
+
+int main() {
+    test_viewport();
+    test_scissor();
+    test_render_targets();
+    test_clear_color();
+    test_clear_depth_stencil();
+    test_stencil();
+    test_blend_color();
+    test_alpha_ref();
+    test_depth_range();
+    test_set_raster();
+    test_bind_vertex_stream();
+    test_bind_vertex_attrib();
+    test_bind_buffer();
+    test_bind_texture();
+    test_bind_program();
+    test_bind_state();
+    test_draw();
+    test_unsupported_op();
+    return failures == 0 ? 0 : 1;
+}

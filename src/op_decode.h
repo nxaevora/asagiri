@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace asagiri_op {
+
+inline constexpr uint32_t kEntryHeaderBytes = 16;
+inline constexpr uint32_t kEntryAlignBytes = 8;
+inline constexpr uint32_t kNativeVersion = 1;
+inline constexpr uint32_t kNativeHeaderBytes = 8;
+inline constexpr uint32_t kMaxRenderTargets = 8;
+inline constexpr uint32_t kMaxVertexStreams = 16;
+inline constexpr uint32_t kMaxVertexAttribs = 16;
+inline constexpr uint32_t kMaxProgramWords = 178;
+inline constexpr uint32_t kMaxProgramStages = 6;
+inline constexpr uint32_t kMaxXfbStreams = 4;
+inline constexpr uint32_t kProgramStageRecordBytes = 112;
+inline constexpr uint32_t kBindStateMaxWords = 5;
+inline constexpr uint32_t kRasterWordCount = 3;
+
+inline constexpr uint32_t kNvnOpSetRenderTargets = 3;
+inline constexpr uint32_t kNvnOpSetViewport = 4;
+inline constexpr uint32_t kNvnOpSetScissor = 5;
+inline constexpr uint32_t kNvnOpClearColor = 6;
+inline constexpr uint32_t kNvnOpSetStencil = 9;
+inline constexpr uint32_t kNvnOpSetBlendColor = 10;
+inline constexpr uint32_t kNvnOpSetAlphaRef = 11;
+inline constexpr uint32_t kNvnOpBindTexture = 12;
+inline constexpr uint32_t kNvnOpBindBuffer = 13;
+inline constexpr uint32_t kNvnOpBindState = 14;
+inline constexpr uint32_t kNvnOpDraw = 15;
+inline constexpr uint32_t kNvnOpBindProgram = 17;
+inline constexpr uint32_t kNvnOpSetRaster = 18;
+inline constexpr uint32_t kNvnOpBindVertexAttrib = 19;
+inline constexpr uint32_t kNvnOpBindVertexStream = 20;
+inline constexpr uint32_t kNvnOpSetDepthRange = 21;
+inline constexpr uint32_t kNvnOpClearDepthStencil = 22;
+
+enum class DecodeResultCode : uint32_t {
+    Ok = 0,
+    InvalidArgument = 1,
+    TruncatedHeader = 2,
+    TruncatedPayload = 3,
+    InvalidEntrySize = 4,
+    UnsupportedOp = 5,
+    InvalidLegacyPayload = 6,
+    InvalidNativeVersion = 7,
+    InvalidNativeBlock = 8,
+    OutOfMemory = 9
+};
+
+struct TextureView {
+    uint32_t flags = 0;
+    uint32_t base_level = 0;
+    uint32_t level_count = 0;
+    uint32_t base_layer = 0;
+    uint32_t layer_count = 0;
+    uint32_t format = 0;
+    uint32_t swizzle[4] = {};
+    uint32_t depth_stencil_mode = 0;
+    uint32_t target = 0;
+};
+
+struct Target {
+    uint64_t texture = 0;
+    uint32_t generation = 0;
+    uint32_t has_view = 0;
+    TextureView view;
+};
+
+struct RenderTargets {
+    uint32_t count = 0;
+    Target color[kMaxRenderTargets];
+    Target depth;
+};
+
+struct Draw {
+    uint32_t kind = 0;
+    uint32_t mode = 0;
+    uint32_t type = 0;
+    uint32_t count = 0;
+    uint32_t first = 0;
+    uint32_t base_vertex = 0;
+    uint32_t base_instance = 0;
+    uint32_t instances = 0;
+    uint64_t address = 0;
+};
+
+struct BindTexture {
+    uint32_t stage = 0;
+    uint32_t slot = 0;
+    uint64_t handle = 0;
+    uint32_t plural = 0;
+};
+
+struct BindBuffer {
+    uint32_t kind = 0;
+    uint32_t stage = 0;
+    uint32_t slot = 0;
+    uint32_t plural = 0;
+    uint64_t addr = 0;
+    uint64_t size = 0;
+};
+
+struct BindVertexStream {
+    uint32_t count = 0;
+    uint32_t stride[kMaxVertexStreams] = {};
+    uint32_t divisor[kMaxVertexStreams] = {};
+};
+
+struct Viewport {
+    uint32_t index = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+};
+
+struct Scissor {
+    uint32_t index = 0;
+    int32_t x = 0;
+    int32_t y = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+};
+
+struct Stencil {
+    uint32_t which = 0;
+    uint32_t face = 0;
+    uint32_t value = 0;
+    uint32_t reserved = 0;
+};
+
+struct BlendColor {
+    uint32_t color[4] = {};
+};
+
+struct AlphaRef {
+    uint32_t bits = 0;
+    uint32_t reserved = 0;
+};
+
+struct DepthRange {
+    uint32_t index = 0;
+    uint32_t depth_mode = 0;
+    uint32_t near_bits = 0;
+    uint32_t far_bits = 0;
+};
+
+struct ClearColor {
+    uint32_t index = 0;
+    uint32_t mask = 0;
+    uint32_t color[4] = {};
+};
+
+struct ClearDepthStencil {
+    uint32_t depth_bits = 0;
+    uint32_t depth_enable = 0;
+    uint32_t stencil = 0;
+    uint32_t stencil_mask = 0;
+};
+
+struct BindStateValues {
+    uint32_t kind = 0;
+    uint32_t logic_op = 0;
+    uint32_t alpha_test = 0;
+    uint32_t blend_enable[8] = {};
+    uint32_t depth_test_enable = 0;
+    uint32_t depth_write_enable = 0;
+    uint32_t depth_func = 0;
+    uint32_t stencil_test_enable = 0;
+    uint32_t front_func = 0;
+    uint32_t front_fail = 0;
+    uint32_t front_zfail = 0;
+    uint32_t front_zpass = 0;
+    uint32_t back_func = 0;
+    uint32_t back_fail = 0;
+    uint32_t back_zfail = 0;
+    uint32_t back_zpass = 0;
+    uint32_t target = 0;
+    uint32_t advanced_mode = 0;
+    uint32_t advanced_overlap = 0;
+    uint32_t advanced_premultiplied_src = 0;
+    uint32_t advanced_normalized_dst = 0;
+    uint32_t rgb_equation = 0;
+    uint32_t alpha_equation = 0;
+    uint32_t blend_func[4] = {};
+    uint32_t cull_face = 0;
+    uint32_t front_face = 0;
+    uint32_t polygon_mode = 0;
+    uint32_t polygon_offset_enables = 0;
+    uint32_t enable = 0;
+    uint32_t alpha_to_coverage_enable = 0;
+    uint32_t dither = 0;
+    uint32_t sample_locations_enable = 0;
+    uint32_t grid_enable = 0;
+    uint32_t samples = 0;
+    uint32_t coverage_modulation_mode = 0;
+    uint32_t raster_samples = 0;
+    uint32_t coverage_to_color_enable = 0;
+    uint32_t coverage_to_color_output = 0;
+    uint32_t sample_locations[4] = {};
+    uint32_t channel_mask[8][4] = {};
+    uint32_t patches = 0;
+    float inner_levels[2] = {};
+    float outer_levels[4] = {};
+    uint32_t restart_enable = 0;
+    uint32_t restart_index = 0;
+    uint32_t form = 0;
+    uint32_t condition = 0;
+    uint64_t sync = 0;
+};
+
+struct BindState {
+    uint32_t kind = 0;
+    uint32_t words = 0;
+    uint32_t w[kBindStateMaxWords] = {};
+    BindStateValues values;
+};
+
+struct XfbStream {
+    uint32_t buffer_index = 0;
+    uint32_t stride = 0;
+    uint32_t layout_id = 0;
+};
+
+struct ProgramStage {
+    uint32_t stage = 0;
+    uint32_t kind = 0;
+    uint32_t code_offset = 0;
+    uint32_t cb_offset = 0;
+    uint32_t header_value = 0;
+    uint32_t header_control = 0;
+    uint32_t fragment_d8 = 0;
+    uint32_t fragment_489 = 0;
+    uint32_t fragment_65b = 0;
+    uint32_t fragment_1d5 = 0;
+    uint32_t fragment_3d0 = 0;
+    uint32_t fragment_3d1 = 0;
+    uint32_t fragment_084 = 0;
+    uint32_t fragment_3c7 = 0;
+    uint32_t xfb_count = 0;
+    XfbStream xfb[kMaxXfbStreams];
+    uint32_t compute_code_offset = 0;
+    uint32_t compute_cb_offset = 0;
+    uint32_t compute_h6fc = 0;
+    uint32_t compute_h710 = 0;
+    uint32_t compute_h70c = 0;
+    uint32_t compute_block_x = 0;
+    uint32_t compute_block_y = 0;
+    uint32_t compute_block_z = 0;
+    uint32_t compute_shared_bytes = 0;
+    uint32_t compute_local_pos = 0;
+    uint32_t compute_local_neg = 0;
+    uint32_t compute_local_crs = 0;
+    uint32_t compute_barriers = 0;
+    uint32_t compute_h6f8 = 0;
+    uint32_t compute_h778_low = 0;
+    uint32_t compute_h778_high = 0;
+    uint32_t compute_flags = 0;
+};
+
+struct BindProgram {
+    uint64_t program = 0;
+    uint64_t set_ns = 0;
+    uint32_t stage_mask = 0;
+    uint32_t program_mask = 0;
+    uint32_t word_count = 0;
+    uint32_t words[kMaxProgramWords] = {};
+    uint32_t generation = 0;
+    uint32_t stage_count = 0;
+    ProgramStage stages[kMaxProgramStages];
+};
+
+struct VertexAttribValue {
+    uint32_t enabled = 0;
+    uint32_t format_index = 0;
+    uint32_t relative_offset = 0;
+    uint32_t stream_index = 0;
+};
+
+struct BindVertexAttrib {
+    uint32_t count = 0;
+    uint32_t w[kMaxVertexAttribs] = {};
+    VertexAttribValue attribs[kMaxVertexAttribs];
+};
+
+struct RasterValues {
+    uint32_t which = 0;
+    uint32_t depth_bounds_enabled = 0;
+    float min_depth = 0.0f;
+    float max_depth = 0.0f;
+    uint32_t discard = 0;
+    uint32_t polygon_offset_factor = 0;
+    float polygon_offset_units = 0.0f;
+    float polygon_offset_clamp = 0.0f;
+    uint32_t depth_clamp_near = 0;
+    float line_width = 0.0f;
+    float point_size = 0.0f;
+};
+
+struct SetRaster {
+    uint32_t which = 0;
+    uint32_t w[kRasterWordCount] = {};
+    RasterValues values;
+};
+
+using DecodedValue =
+    std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
+                 AlphaRef, DepthRange, ClearColor, ClearDepthStencil, BindState, BindProgram, BindVertexAttrib,
+                 SetRaster>;
+
+struct DecodedOp {
+    uint32_t code = 0;
+    DecodedValue value;
+};
+
+struct DecodeResult {
+    DecodeResultCode code = DecodeResultCode::Ok;
+    std::vector<DecodedOp> ops;
+    std::string error;
+};
+
+// Returns the NVN op name for a known code, or NULL for an unknown code.
+const char* op_code_name(uint32_t code);
+
+// Decodes one command list byte arena. On error, ops stays empty and error names the cause.
+DecodeResult decode_command_list(const uint8_t* data, size_t length);
+
+} // namespace asagiri_op
