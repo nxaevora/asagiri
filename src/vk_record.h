@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#ifndef VK_NO_PROTOTYPES
+#define VK_NO_PROTOTYPES
+#endif
+
+#include "op_decode.h"
+
+#include <vulkan/vulkan.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace asagiri_vk {
+
+inline constexpr uint32_t kBindStateKindCount = 11;
+inline constexpr uint32_t kColorComponentCount = 4;
+inline constexpr uint32_t kMaxRasterWhich = 5;
+inline constexpr uint32_t kRasterWhichDepthBounds = 0;
+inline constexpr uint32_t kStencilWhichReference = 0;
+inline constexpr uint32_t kStencilWhichCompareMask = 1;
+inline constexpr uint32_t kStencilWhichWriteMask = 2;
+inline constexpr uint32_t kStencilFaceFront = 1;
+inline constexpr uint32_t kStencilFaceBack = 2;
+inline constexpr uint32_t kStencilFaceBoth = kStencilFaceFront | kStencilFaceBack;
+inline constexpr uint32_t kDrawKindArrays = 0;
+inline constexpr uint32_t kDrawKindIndexed = 1;
+
+// Vertex input state for pipeline creation (decode-once pipeline cache task).
+struct VertexLayoutKey {
+    uint32_t stream_count = 0;
+    uint32_t stride[asagiri_op::kMaxVertexStreams] = {};
+    uint32_t divisor[asagiri_op::kMaxVertexStreams] = {};
+    uint32_t attrib_count = 0;
+    asagiri_op::VertexAttribValue attribs[asagiri_op::kMaxVertexAttribs] = {};
+};
+
+// State that needs a pipeline. No Vulkan pipeline is created in this task.
+struct PipelineKey {
+    asagiri_op::RasterValues raster;
+    float alpha_ref = 0.0f;
+    uint32_t depth_range_index = 0;
+    uint32_t depth_range_mode = 0;
+    uint32_t draw_mode = 0;
+    uint32_t index_type = 0;
+    VertexLayoutKey vertex_layout;
+    asagiri_op::BindStateValues bind_state[kBindStateKindCount] = {};
+    bool has_bind_state[kBindStateKindCount] = {};
+};
+
+// Render target views for framebuffer creation (render pass task).
+struct FramebufferKey {
+    uint32_t count = 0;
+    asagiri_op::Target color[asagiri_op::kMaxRenderTargets] = {};
+    asagiri_op::Target depth;
+};
+
+struct BufferBinding {
+    uint32_t kind = 0;
+    uint32_t stage = 0;
+    uint32_t slot = 0;
+    uint32_t plural = 0;
+    uint64_t addr = 0;
+    uint64_t size = 0;
+};
+
+struct TextureBinding {
+    uint32_t stage = 0;
+    uint32_t slot = 0;
+    uint32_t plural = 0;
+    uint64_t handle = 0;
+};
+
+struct ProgramBinding {
+    uint64_t program = 0;
+    uint64_t set_ns = 0;
+    uint32_t stage_mask = 0;
+    uint32_t program_mask = 0;
+    uint32_t generation = 0;
+};
+
+struct BindingTable {
+    std::vector<BufferBinding> buffers;
+    std::vector<TextureBinding> textures;
+    std::vector<ProgramBinding> programs;
+};
+
+struct ClearColorIntent {
+    uint32_t index = 0;
+    uint32_t mask = 0;
+    float color[kColorComponentCount] = {};
+};
+
+struct ClearDepthStencilIntent {
+    float depth = 0.0f;
+    bool depth_enable = false;
+    uint32_t stencil = 0;
+    uint32_t stencil_mask = 0;
+};
+
+// Host-owned recording state. The recorder never writes to game memory.
+struct VkRecordState {
+    PipelineKey pipeline;
+    FramebufferKey framebuffer;
+    BindingTable bindings;
+    std::vector<ClearColorIntent> clear_colors;
+    std::vector<ClearDepthStencilIntent> clear_depth_stencils;
+};
+
+struct VkCommandFns {
+    PFN_vkCmdSetViewport set_viewport = nullptr;
+    PFN_vkCmdSetScissor set_scissor = nullptr;
+    PFN_vkCmdSetBlendConstants set_blend_constants = nullptr;
+    PFN_vkCmdSetDepthBounds set_depth_bounds = nullptr;
+    PFN_vkCmdSetStencilReference set_stencil_reference = nullptr;
+    PFN_vkCmdSetStencilCompareMask set_stencil_compare_mask = nullptr;
+    PFN_vkCmdSetStencilWriteMask set_stencil_write_mask = nullptr;
+    PFN_vkCmdDraw draw = nullptr;
+    PFN_vkCmdDrawIndexed draw_indexed = nullptr;
+};
+
+using VkRecordLogFn = void (*)(void* user_data, const char* message);
+
+struct VkRecordContext {
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    VkCommandFns functions;
+    VkRecordLogFn log = nullptr;
+    void* log_user_data = nullptr;
+};
+
+enum class VkRecordResultCode : uint32_t {
+    Ok = 0,
+    InvalidArgument = 1,
+    UnsupportedOp = 2,
+    MissingFunction = 3,
+    OutOfMemory = 4
+};
+
+struct VkRecordResult {
+    VkRecordResultCode code = VkRecordResultCode::Ok;
+    std::string error;
+};
+
+// Records decoded ops into context.command_buffer. On error, logs one line and leaves state and the command buffer
+// unchanged (the whole list is validated before any op is applied).
+VkRecordResult record_command_list(const VkRecordContext& context, VkRecordState& state,
+                                   const asagiri_op::DecodedOp* ops, size_t op_count);
+
+} // namespace asagiri_vk

@@ -29,6 +29,8 @@ find_package(Threads REQUIRED)
 
 add_library(asagiri STATIC
     src/asagiri_stub.cpp
+    src/op_decode.cpp
+    src/vk_record.cpp
     src/vulkan_loader.cpp
 )
 target_include_directories(asagiri PUBLIC
@@ -62,4 +64,17 @@ if(ASAGIRI_BUILD_TESTS)
     target_compile_definitions(asagiri_test_submission_loop PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
     target_compile_options(asagiri_test_submission_loop PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_submission_loop COMMAND asagiri_test_submission_loop)
+
+    add_executable(asagiri_test_op_decode tests/test_op_decode.cpp)
+    target_link_libraries(asagiri_test_op_decode PRIVATE asagiri)
+    target_include_directories(asagiri_test_op_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(asagiri_test_op_decode PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_op_decode COMMAND asagiri_test_op_decode)
+
+    add_executable(asagiri_test_vk_record tests/test_vk_record.cpp src/vk_mock.cpp)
+    target_link_libraries(asagiri_test_vk_record PRIVATE asagiri Vulkan::Headers)
+    target_include_directories(asagiri_test_vk_record PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(asagiri_test_vk_record PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
+    target_compile_options(asagiri_test_vk_record PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_vk_record COMMAND asagiri_test_vk_record)
 endif()
