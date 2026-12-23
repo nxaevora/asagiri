@@ -115,6 +115,31 @@ extern "C" void VKAPI_CALL mock_draw_indexed(VkCommandBuffer command_buffer, uin
     mock->draws_indexed.push_back(call);
 }
 
+extern "C" void VKAPI_CALL mock_pipeline_barrier(
+    VkCommandBuffer command_buffer, VkPipelineStageFlags src_stage_mask, VkPipelineStageFlags dst_stage_mask,
+    VkDependencyFlags dependency_flags, uint32_t memory_barrier_count, const VkMemoryBarrier* memory_barriers,
+    uint32_t buffer_memory_barrier_count, const VkBufferMemoryBarrier* buffer_memory_barriers,
+    uint32_t image_memory_barrier_count, const VkImageMemoryBarrier* image_memory_barriers) {
+    VkMock* mock = active_mock();
+    if (mock == nullptr) { return; }
+    MockPipelineBarrierCall call;
+    call.command_buffer = command_buffer;
+    call.src_stage_mask = src_stage_mask;
+    call.dst_stage_mask = dst_stage_mask;
+    call.dependency_flags = dependency_flags;
+    if (memory_barriers != nullptr && memory_barrier_count != 0) {
+        call.memory_barriers.assign(memory_barriers, memory_barriers + memory_barrier_count);
+    }
+    if (buffer_memory_barriers != nullptr && buffer_memory_barrier_count != 0) {
+        call.buffer_memory_barriers.assign(buffer_memory_barriers,
+                                           buffer_memory_barriers + buffer_memory_barrier_count);
+    }
+    if (image_memory_barriers != nullptr && image_memory_barrier_count != 0) {
+        call.image_memory_barriers.assign(image_memory_barriers, image_memory_barriers + image_memory_barrier_count);
+    }
+    mock->pipeline_barriers.push_back(call);
+}
+
 } // namespace
 
 VkMock* VkMock::current_ = nullptr;
@@ -135,6 +160,7 @@ void VkMock::clear() {
     stencil_write_masks.clear();
     draws.clear();
     draws_indexed.clear();
+    pipeline_barriers.clear();
 }
 
 VkCommandFns VkMock::functions() const {
@@ -148,6 +174,7 @@ VkCommandFns VkMock::functions() const {
     fns.set_stencil_write_mask = mock_set_stencil_write_mask;
     fns.draw = mock_draw;
     fns.draw_indexed = mock_draw_indexed;
+    fns.pipeline_barrier = mock_pipeline_barrier;
     return fns;
 }
 

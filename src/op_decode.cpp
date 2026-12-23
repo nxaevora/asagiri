@@ -21,6 +21,7 @@ constexpr uint32_t kLegacyRenderTargetsBytes = 512;
 constexpr uint32_t kLegacyStencilBytes = 16;
 constexpr uint32_t kLegacyBlendColorBytes = 16;
 constexpr uint32_t kLegacyAlphaRefBytes = 8;
+constexpr uint32_t kLegacyBarrierBytes = 8;
 constexpr uint32_t kLegacyDepthRangeBytes = 16;
 constexpr uint32_t kLegacyClearColorBytes = 24;
 constexpr uint32_t kLegacyClearDepthStencilBytes = 16;
@@ -67,6 +68,7 @@ constexpr OpNameEntry kOpNames[] = {
     {kNvnOpSetViewport, "SET_VIEWPORT"},
     {kNvnOpSetScissor, "SET_SCISSOR"},
     {kNvnOpClearColor, "CLEAR_COLOR"},
+    {kNvnOpBarrier, "BARRIER"},
     {kNvnOpSetStencil, "SET_STENCIL"},
     {kNvnOpSetBlendColor, "SET_BLEND_COLOR"},
     {kNvnOpSetAlphaRef, "SET_ALPHA_REF"},
@@ -134,6 +136,7 @@ bool is_supported_code(uint32_t code) {
         case kNvnOpSetViewport:
         case kNvnOpSetScissor:
         case kNvnOpClearColor:
+        case kNvnOpBarrier:
         case kNvnOpSetStencil:
         case kNvnOpSetBlendColor:
         case kNvnOpSetAlphaRef:
@@ -297,6 +300,13 @@ bool decode_blend_color(const uint8_t* p, uint32_t raw_bytes, uint32_t native_by
 bool decode_alpha_ref(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, AlphaRef& out,
                       EntryError& err) {
     if (!require_typed(raw_bytes, native_bytes, kLegacyAlphaRefBytes, err)) { return false; }
+    out.bits = read_u32(p + 0);
+    out.reserved = read_u32(p + 4);
+    return true;
+}
+
+bool decode_barrier(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Barrier& out, EntryError& err) {
+    if (!require_typed(raw_bytes, native_bytes, kLegacyBarrierBytes, err)) { return false; }
     out.bits = read_u32(p + 0);
     out.reserved = read_u32(p + 4);
     return true;
@@ -718,6 +728,12 @@ bool decode_entry(uint32_t code, const uint8_t* payload, uint32_t raw_bytes, uin
         case kNvnOpClearColor: {
             ClearColor op;
             if (!decode_clear_color(payload, raw_bytes, native_bytes, op, err)) { return false; }
+            out.value = std::move(op);
+            return true;
+        }
+        case kNvnOpBarrier: {
+            Barrier op;
+            if (!decode_barrier(payload, raw_bytes, native_bytes, op, err)) { return false; }
             out.value = std::move(op);
             return true;
         }

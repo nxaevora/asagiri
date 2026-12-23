@@ -16,10 +16,66 @@ using namespace asagiri_op;
 constexpr float kViewportMinDepth = 0.0f;
 constexpr float kViewportMaxDepth = 1.0f;
 
+constexpr uint32_t kBarrierBitWaitIdle = 1u << 0;
+constexpr uint32_t kBarrierBitFragment = 1u << 1;
+constexpr uint32_t kBarrierBitTiled = 1u << 2;
+constexpr uint32_t kBarrierBitRefCnt = 1u << 3;
+constexpr uint32_t kBarrierBitInvalidate = 1u << 4;
+constexpr uint32_t kBarrierBitShaderCache = 1u << 5;
+constexpr uint32_t kBarrierBitTextureCache = 1u << 6;
+constexpr uint32_t kBarrierBit4B2 = 1u << 7;
+constexpr uint32_t kBarrierBitMemory = 1u << 8;
+constexpr uint32_t kBarrierBitMask = 0x1FFu;
+
+struct BarrierMasks {
+    VkPipelineStageFlags src_stage = 0;
+    VkPipelineStageFlags dst_stage = 0;
+    VkAccessFlags src_access = 0;
+    VkAccessFlags dst_access = 0;
+};
+
 float bits_to_float(uint32_t bits) {
     float value = 0.0f;
     std::memcpy(&value, &bits, sizeof(value));
     return value;
+}
+
+void add_full_memory_barrier(BarrierMasks& masks) {
+    masks.src_stage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    masks.dst_stage |= VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    masks.src_access |= VK_ACCESS_MEMORY_WRITE_BIT;
+    masks.dst_access |= VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+}
+
+// GUESS: idle, cache, memory and unknown bits use a full memory barrier. FRAGMENT orders color writes before fragment
+// reads. TILED orders color attachment reads and writes. Bits above 8 are ignored, as in the engine.
+BarrierMasks map_barrier_bits(uint32_t bits) {
+    BarrierMasks masks;
+    const uint32_t known = bits & kBarrierBitMask;
+    if (known == 0) {
+        add_full_memory_barrier(masks);
+        return masks;
+    }
+    if ((known & (kBarrierBitWaitIdle | kBarrierBitRefCnt | kBarrierBitInvalidate | kBarrierBitShaderCache |
+                  kBarrierBitTextureCache | kBarrierBit4B2 | kBarrierBitMemory)) != 0) {
+        add_full_memory_barrier(masks);
+        return masks;
+    }
+    if ((known & kBarrierBitFragment) != 0) {
+        masks.src_stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        masks.src_access |= VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        masks.dst_stage |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        masks.dst_access |= VK_ACCESS_SHADER_READ_BIT;
+    }
+    if ((known & kBarrierBitTiled) != 0) {
+        const VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const VkAccessFlags access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        masks.src_stage |= stage;
+        masks.dst_stage |= stage;
+        masks.src_access |= access;
+        masks.dst_access |= access;
+    }
+    return masks;
 }
 
 std::string op_name(uint32_t code) {
@@ -102,6 +158,9 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
             }
             return true;
         }
+        case kNvnOpBarrier:
+            if (!require_value<Barrier>(op, code, reason)) { return false; }
+            return require_function(context.functions.pipeline_barrier, "vkCmdPipelineBarrier", code, reason);
         case kNvnOpSetStencil: {
             if (!require_value<Stencil>(op, code, reason)) { return false; }
             const Stencil& value = std::get<Stencil>(op.value);
@@ -290,6 +349,17 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
                 intent.color[i] = bits_to_float(value.color[i]);
             }
             state.clear_colors.push_back(intent);
+            break;
+        }
+        case kNvnOpBarrier: {
+            const Barrier& value = std::get<Barrier>(op.value);
+            const BarrierMasks masks = map_barrier_bits(value.bits);
+            VkMemoryBarrier memory_barrier{};
+            memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            memory_barrier.srcAccessMask = masks.src_access;
+            memory_barrier.dstAccessMask = masks.dst_access;
+            context.functions.pipeline_barrier(context.command_buffer, masks.src_stage, masks.dst_stage, 0, 1,
+                                               &memory_barrier, 0, nullptr, 0, nullptr);
             break;
         }
         case kNvnOpSetStencil: {
