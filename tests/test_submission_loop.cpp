@@ -455,8 +455,21 @@ void testUnsupportedCalls(TestContext& ctx) {
     asagiri_object_event object{};
     object.size = sizeof(object);
     object.version = ASAGIRI_INTERFACE_VERSION;
-    expectUnsupported("object_changed", asagiri_object_changed(instance, &object));
-    expectUnsupported("object_removed", asagiri_object_removed(instance, &object));
+    object.kind = ASAGIRI_OBJECT_TEXTURE;
+    expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("object_changed logs once", state.log_count == 1);
+        expect_true("object_changed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
+        state.log_count = 0;
+    }
+    expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("object_removed logs once", state.log_count == 1);
+        expect_true("object_removed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
+        state.log_count = 0;
+    }
 
     asagiri_range range{};
     range.size = sizeof(range);

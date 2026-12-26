@@ -20,6 +20,13 @@ static void check_offsets(const char* name, size_t size_offset, size_t version_o
     }
 }
 
+static void check_size(const char* name, size_t size, size_t expected) {
+    if (size != expected) {
+        std::fprintf(stderr, "%s: size %zu is not %zu\n", name, size, expected);
+        failures++;
+    }
+}
+
 static void check_interface_version() {
     if (ASAGIRI_INTERFACE_VERSION != 2u) {
         std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 2\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
@@ -32,6 +39,12 @@ static void check_struct(const char* name) {
     T value{};
     (void)value;
     check_offsets(name, offsetof(T, size), offsetof(T, version));
+}
+
+template <typename T>
+static void check_struct_size(const char* name, size_t expected) {
+    check_struct<T>(name);
+    check_size(name, sizeof(T), expected);
 }
 
 extern "C" {
@@ -87,6 +100,13 @@ int main() {
     check_struct<asagiri_shader>("asagiri_shader");
     check_struct<asagiri_object_desc>("asagiri_object_desc");
     check_struct<asagiri_object_event>("asagiri_object_event");
+    check_struct_size<asagiri_texture_desc>("asagiri_texture_desc", 120);
+    check_struct_size<asagiri_pool_desc>("asagiri_pool_desc", 64);
+    check_struct_size<asagiri_program_desc>("asagiri_program_desc", 104);
+    check_struct_size<asagiri_event_desc>("asagiri_event_desc", 40);
+    check_struct_size<asagiri_sync_desc>("asagiri_sync_desc", 32);
+    check_struct_size<asagiri_binding_layout>("asagiri_binding_layout", 32);
+    check_size("asagiri_binding_entry", sizeof(asagiri_binding_entry), 32);
     check_struct<asagiri_range>("asagiri_range");
     check_struct<asagiri_target>("asagiri_target");
     check_struct<asagiri_callbacks>("asagiri_callbacks");

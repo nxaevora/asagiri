@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstdio>
 
+extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object);
+
 namespace {
 
 struct LogState {
@@ -185,6 +187,43 @@ void test_create_rejects_zero_handles() {
     expect_create_rejected("create(queue 0)", info);
 }
 
+void test_object_event_validation() {
+    asagiri_object_event event{};
+    event.size = sizeof(event);
+    event.version = ASAGIRI_INTERFACE_VERSION;
+    const asagiri_object_kind kinds[] = {ASAGIRI_OBJECT_TEXTURE, ASAGIRI_OBJECT_POOL, ASAGIRI_OBJECT_PROGRAM,
+                                         ASAGIRI_OBJECT_EVENT, ASAGIRI_OBJECT_SYNC};
+    for (asagiri_object_kind kind : kinds) {
+        event.kind = kind;
+        expect_true("valid object event header", asagiri_validate_object_event(&event) == nullptr);
+    }
+    expect_true("NULL object event", asagiri_validate_object_event(nullptr) != nullptr);
+    event.kind = ASAGIRI_OBJECT_TEXTURE;
+    event.size = static_cast<uint32_t>(sizeof(event) - 1);
+    expect_true("object event size mismatch", asagiri_validate_object_event(&event) != nullptr);
+    event.size = sizeof(event);
+    event.version = ASAGIRI_INTERFACE_VERSION + 1u;
+    expect_true("object event version mismatch", asagiri_validate_object_event(&event) != nullptr);
+    event.version = ASAGIRI_INTERFACE_VERSION;
+    event.kind = static_cast<asagiri_object_kind>(ASAGIRI_OBJECT_SYNC + 1);
+    expect_true("object event kind mismatch", asagiri_validate_object_event(&event) != nullptr);
+}
+
+void test_object_events_reject_null_instance() {
+    asagiri_object_event event{};
+    event.size = sizeof(event);
+    event.version = ASAGIRI_INTERFACE_VERSION;
+    event.kind = ASAGIRI_OBJECT_TEXTURE;
+    expect_result("object_changed(NULL instance)", asagiri_object_changed(nullptr, &event),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("object_changed(NULL instance, NULL object)", asagiri_object_changed(nullptr, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("object_removed(NULL instance)", asagiri_object_removed(nullptr, &event),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("object_removed(NULL instance, NULL object)", asagiri_object_removed(nullptr, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+}
+
 void test_submission_submit_rejects_null_instance() {
     asagiri_submission submission{};
     submission.size = sizeof(submission);
@@ -209,6 +248,8 @@ int main() {
     test_create_rejects_bad_headers_and_flags();
     test_create_rejects_each_null_callback();
     test_create_rejects_zero_handles();
+    test_object_event_validation();
+    test_object_events_reject_null_instance();
     test_submission_submit_rejects_null_instance();
     return failures == 0 ? 0 : 1;
 }
