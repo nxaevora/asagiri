@@ -94,6 +94,130 @@ typedef struct asagiri_object_event {
     uint64_t generation;
 } asagiri_object_event;
 
+// Pool kinds for asagiri_pool_desc.pool_kind.
+typedef enum asagiri_pool_kind {
+    ASAGIRI_POOL_MEMORY = 0,
+    ASAGIRI_POOL_TEXTURE = 1,
+    ASAGIRI_POOL_SAMPLER = 2
+} asagiri_pool_kind;
+
+// Binding kinds for asagiri_binding_entry.kind.
+typedef enum asagiri_binding_kind {
+    ASAGIRI_BINDING_CB = 0,
+    ASAGIRI_BINDING_SSBO = 1,
+    ASAGIRI_BINDING_TEX = 2,
+    ASAGIRI_BINDING_IMG = 3,
+    ASAGIRI_BINDING_AUX = 4
+} asagiri_binding_kind;
+
+// Payload of ASAGIRI_OBJECT_TEXTURE. size is sizeof(asagiri_texture_desc).
+typedef struct asagiri_texture_desc {
+    uint32_t size;
+    uint32_t version;
+    uint64_t address;
+    uint64_t pool;
+    uint64_t pool_offset;
+    uint64_t storage_size;
+    uint64_t layer_stride;
+    uint32_t pool_generation;
+    uint32_t flags;
+    uint32_t target;
+    uint32_t format;
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+    uint32_t levels;
+    uint32_t samples;
+    uint32_t linear_stride;
+    uint32_t swizzle[4];
+    uint32_t depth_stencil_mode;
+    uint8_t bytes_per_block;
+    uint8_t block_width;
+    uint8_t block_height;
+    uint8_t dim;
+    uint8_t tile_x;
+    uint8_t tile_y;
+    uint8_t tile_z;
+    uint8_t kind;
+    uint8_t depth_stencil;
+    uint8_t reserved[3];
+} asagiri_texture_desc;
+
+// Payload of ASAGIRI_OBJECT_POOL. size is sizeof(asagiri_pool_desc).
+typedef struct asagiri_pool_desc {
+    uint32_t size;
+    uint32_t version;
+    uint32_t pool_kind;
+    uint32_t flags;
+    uint64_t gpu_address;
+    uint64_t block_linear_address;
+    uint64_t storage_address;
+    uint64_t byte_size;
+    uint64_t memory_pool;
+    uint32_t memory_pool_generation;
+    uint32_t entry_count;
+} asagiri_pool_desc;
+
+// Payload of ASAGIRI_OBJECT_PROGRAM. size is sizeof(asagiri_program_desc).
+typedef struct asagiri_program_desc {
+    uint32_t size;
+    uint32_t version;
+    uint64_t device;
+    uint64_t set_ns;
+    uint32_t device_generation;
+    uint32_t stage_mask;
+    uint64_t shader_base;
+    uint32_t stage_code_offset[6];
+    uint32_t stage_cb_offset[6];
+    uint32_t compute_block[3];
+    uint32_t compute_shared_bytes;
+} asagiri_program_desc;
+
+// Payload of ASAGIRI_OBJECT_EVENT. size is sizeof(asagiri_event_desc).
+typedef struct asagiri_event_desc {
+    uint32_t size;
+    uint32_t version;
+    uint64_t pool;
+    uint64_t offset;
+    uint64_t gpu_address;
+    uint64_t cpu_address;
+} asagiri_event_desc;
+
+// Payload of ASAGIRI_OBJECT_SYNC. size is sizeof(asagiri_sync_desc).
+typedef struct asagiri_sync_desc {
+    uint32_t size;
+    uint32_t version;
+    uint64_t device;
+    uint32_t state;
+    uint32_t syncpoint;
+    uint32_t value;
+    uint32_t serial;
+} asagiri_sync_desc;
+
+// Header of asagiri_shader.binding_layout, followed by entry_count asagiri_binding_entry records.
+typedef struct asagiri_binding_layout {
+    uint32_t size;
+    uint32_t version;
+    uint32_t stage;
+    uint32_t descriptor_set;
+    uint32_t entry_count;
+    uint32_t entry_size;
+    uint32_t in_mask;
+    uint32_t out_mask;
+} asagiri_binding_layout;
+
+// One binding of asagiri_binding_layout.
+typedef struct asagiri_binding_entry {
+    uint32_t binding;
+    uint32_t descriptor_type;
+    uint32_t descriptor_count;
+    uint32_t kind;
+    uint32_t source_bank;
+    uint32_t source_offset;
+    uint32_t aux_bank;
+    uint32_t aux_flags;
+} asagiri_binding_entry;
+
 // Guest GPU address and length in bytes of a memory range.
 typedef struct asagiri_range {
     uint32_t size;

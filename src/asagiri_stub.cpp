@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <new>
@@ -39,6 +40,11 @@ struct Snapshot {
     std::vector<asagiri_vulkan_handle> command_buffers;
 };
 
+struct StoredObjectEvent {
+    asagiri_object_event event{};
+    bool removed = false;
+};
+
 struct asagiri {
     asagiri_callbacks callbacks{};
     void* user_data = nullptr;
@@ -47,6 +53,9 @@ struct asagiri {
     VkCommandPool command_pool = VK_NULL_HANDLE;
     std::mutex retire_mutex;
     std::vector<VkCommandBuffer> retire_queue;
+
+    std::mutex object_event_mutex;
+    std::vector<StoredObjectEvent> object_events;
 
     std::mutex submit_mutex;
     std::condition_variable submit_cv;
@@ -66,8 +75,32 @@ namespace {
 
 constexpr size_t kSnapshotQueueBound = 16;
 
-constexpr const char* kObjectChangedUnsupported = "asagiri_object_changed: unsupported";
-constexpr const char* kObjectRemovedUnsupported = "asagiri_object_removed: unsupported";
+constexpr size_t kTextureDescSize = sizeof(asagiri_texture_desc);
+constexpr size_t kPoolDescSize = sizeof(asagiri_pool_desc);
+constexpr size_t kProgramDescSize = sizeof(asagiri_program_desc);
+constexpr size_t kEventDescSize = sizeof(asagiri_event_desc);
+constexpr size_t kSyncDescSize = sizeof(asagiri_sync_desc);
+constexpr size_t kBindingLayoutHeaderSize = sizeof(asagiri_binding_layout);
+constexpr size_t kBindingEntrySize = sizeof(asagiri_binding_entry);
+
+constexpr const char* kObjectChangedCall = "asagiri_object_changed";
+constexpr const char* kObjectRemovedCall = "asagiri_object_removed";
+constexpr const char* kObjectEventNull = "object is NULL";
+constexpr const char* kObjectEventHeader = "invalid object header";
+constexpr const char* kObjectEventKind = "invalid object kind";
+constexpr const char* kObjectEventOutOfMemory = "out of memory";
+constexpr const char* kObjectDescNull = "object desc is NULL";
+constexpr const char* kObjectDescHeader = "invalid object desc header";
+constexpr const char* kObjectDescKind = "invalid object desc kind";
+constexpr const char* kObjectDescDataNull = "object data is NULL";
+constexpr const char* kObjectDescDataSize = "object data_size mismatch";
+constexpr const char* kObjectDescPayloadHeader = "invalid object payload header";
+constexpr const char* kBindingLayoutNull = "binding_layout is NULL";
+constexpr const char* kBindingLayoutSmall = "binding_layout_size is too small";
+constexpr const char* kBindingLayoutHeader = "invalid binding_layout header";
+constexpr const char* kBindingLayoutOverflow = "binding_layout entry_count overflow";
+constexpr const char* kBindingLayoutMismatch = "binding_layout_size mismatch";
+
 constexpr const char* kRangeReadUnsupported = "asagiri_range_need_read: unsupported";
 constexpr const char* kRangeWriteUnsupported = "asagiri_range_need_write: unsupported";
 constexpr const char* kTargetAcquireUnsupported = "asagiri_target_acquire: unsupported";
@@ -113,6 +146,112 @@ asagiri_result reject_submission(asagiri* instance, const char* reason, const ch
         instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, reason);
     }
     return result;
+}
+
+const char* validate_object_event(const asagiri_object_event* object) {
+    if (object == nullptr) { return kObjectEventNull; }
+    if (!header_ok(object->size, object->version, sizeof(*object))) { return kObjectEventHeader; }
+    switch (object->kind) {
+    case ASAGIRI_OBJECT_TEXTURE:
+    case ASAGIRI_OBJECT_POOL:
+    case ASAGIRI_OBJECT_PROGRAM:
+    case ASAGIRI_OBJECT_EVENT:
+    case ASAGIRI_OBJECT_SYNC:
+        return nullptr;
+    }
+    return kObjectEventKind;
+}
+
+const char* validate_object_desc(const asagiri_object_desc* desc) {
+    if (desc == nullptr) { return kObjectDescNull; }
+    if (!header_ok(desc->size, desc->version, sizeof(*desc))) { return kObjectDescHeader; }
+    size_t expected_size = 0;
+    switch (desc->kind) {
+    case ASAGIRI_OBJECT_TEXTURE:
+        expected_size = kTextureDescSize;
+        break;
+    case ASAGIRI_OBJECT_POOL:
+        expected_size = kPoolDescSize;
+        break;
+    case ASAGIRI_OBJECT_PROGRAM:
+        expected_size = kProgramDescSize;
+        break;
+    case ASAGIRI_OBJECT_EVENT:
+        expected_size = kEventDescSize;
+        break;
+    case ASAGIRI_OBJECT_SYNC:
+        expected_size = kSyncDescSize;
+        break;
+    default:
+        return kObjectDescKind;
+    }
+    if (desc->data == nullptr) { return kObjectDescDataNull; }
+    if (desc->data_size != expected_size) { return kObjectDescDataSize; }
+    uint32_t inner_size = 0;
+    uint32_t inner_version = 0;
+    const uint8_t* bytes = static_cast<const uint8_t*>(desc->data);
+    std::memcpy(&inner_size, bytes, sizeof(inner_size));
+    std::memcpy(&inner_version, bytes + sizeof(inner_size), sizeof(inner_version));
+    if (!header_ok(inner_size, inner_version, expected_size)) { return kObjectDescPayloadHeader; }
+    return nullptr;
+}
+
+const char* validate_binding_layout(const void* layout, size_t layout_size) {
+    if (layout == nullptr) { return kBindingLayoutNull; }
+    if (layout_size < kBindingLayoutHeaderSize) { return kBindingLayoutSmall; }
+    asagiri_binding_layout header{};
+    std::memcpy(&header, layout, sizeof(header));
+    if (!header_ok(header.size, header.version, kBindingLayoutHeaderSize) ||
+        header.entry_size != kBindingEntrySize) {
+        return kBindingLayoutHeader;
+    }
+    if (static_cast<size_t>(header.entry_count) > (SIZE_MAX - kBindingLayoutHeaderSize) / kBindingEntrySize) {
+        return kBindingLayoutOverflow;
+    }
+    const size_t expected_size =
+        kBindingLayoutHeaderSize + static_cast<size_t>(header.entry_count) * kBindingEntrySize;
+    if (layout_size != expected_size) { return kBindingLayoutMismatch; }
+    return nullptr;
+}
+
+asagiri_result reject_object_event(asagiri* instance, const char* call_name, const char* detail,
+                                   asagiri_result result) {
+    if (instance->callbacks.log != nullptr) {
+        char message[128];
+        std::snprintf(message, sizeof(message), "%s: %s", call_name, detail);
+        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, message);
+    }
+    return result;
+}
+
+asagiri_result accept_object_event(asagiri* instance, const asagiri_object_event* object, bool removed,
+                                   const char* call_name) {
+    if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
+    if (object == nullptr) {
+        return reject_object_event(instance, call_name, kObjectEventNull, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
+    const asagiri_object_event copy = *object;
+    const char* reason = validate_object_event(&copy);
+    if (reason != nullptr) {
+        return reject_object_event(instance, call_name, reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
+    try {
+        std::lock_guard<std::mutex> lock(instance->object_event_mutex);
+        StoredObjectEvent stored;
+        stored.event = copy;
+        stored.removed = removed;
+        instance->object_events.push_back(stored);
+    } catch (const std::bad_alloc&) {
+        return reject_object_event(instance, call_name, kObjectEventOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
+    }
+    if (instance->callbacks.log != nullptr) {
+        char message[160];
+        std::snprintf(message, sizeof(message), "%s: accepted kind %u address %llu generation %llu", call_name,
+                      static_cast<unsigned>(copy.kind), static_cast<unsigned long long>(copy.address),
+                      static_cast<unsigned long long>(copy.generation));
+        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_INFO, message);
+    }
+    return ASAGIRI_RESULT_OK;
 }
 
 template <typename Handle> Handle to_vulkan_handle(asagiri_vulkan_handle value) {
@@ -301,6 +440,19 @@ void completion_thread_main(asagiri* instance) {
 
 } // namespace
 
+// Internal validation entry points used by the host tests until submission_submit decodes objects.
+extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object) {
+    return validate_object_event(object);
+}
+
+extern "C" const char* asagiri_validate_object_desc(const asagiri_object_desc* desc) {
+    return validate_object_desc(desc);
+}
+
+extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_t layout_size) {
+    return validate_binding_layout(layout, layout_size);
+}
+
 extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance) {
     if (info == nullptr || out_instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     if (!header_ok(info->size, info->version, sizeof(*info))) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
@@ -422,13 +574,11 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
 }
 
 extern "C" asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
-    (void)object;
-    return refuse(instance, kObjectChangedUnsupported, nullptr);
+    return accept_object_event(instance, object, false, kObjectChangedCall);
 }
 
 extern "C" asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
-    (void)object;
-    return refuse(instance, kObjectRemovedUnsupported, nullptr);
+    return accept_object_event(instance, object, true, kObjectRemovedCall);
 }
 
 extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {

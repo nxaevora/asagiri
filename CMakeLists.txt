@@ -59,6 +59,11 @@ if(ASAGIRI_BUILD_TESTS)
     target_compile_options(asagiri_test_stub PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_stub COMMAND asagiri_test_stub)
 
+    add_executable(asagiri_test_object_decode tests/test_object_decode.cpp)
+    target_link_libraries(asagiri_test_object_decode PRIVATE asagiri)
+    target_compile_options(asagiri_test_object_decode PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_object_decode COMMAND asagiri_test_object_decode)
+
     add_executable(asagiri_test_submission_loop tests/test_submission_loop.cpp)
     target_link_libraries(asagiri_test_submission_loop PRIVATE asagiri Vulkan::Headers)
     target_compile_definitions(asagiri_test_submission_loop PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
