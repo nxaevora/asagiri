@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 // Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
-#define ASAGIRI_INTERFACE_VERSION 2u
+#define ASAGIRI_INTERFACE_VERSION 3u
 
 // Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
 typedef uint64_t asagiri_vulkan_handle;
@@ -218,6 +218,10 @@ typedef struct asagiri_binding_entry {
     uint32_t aux_flags;
 } asagiri_binding_entry;
 
+// Sentinel range: range_need_read flushes all GPU writes and range_need_write clears all ranges.
+#define ASAGIRI_RANGE_ALL_ADDRESS 0ull
+#define ASAGIRI_RANGE_ALL_LENGTH UINT64_MAX
+
 // Guest GPU address and length in bytes of a memory range.
 typedef struct asagiri_range {
     uint32_t size;
@@ -259,6 +263,12 @@ typedef void (*asagiri_command_buffers_ready_fn)(void* user_data, uint64_t sync_
                                                  const asagiri_vulkan_handle* command_buffers,
                                                  uint32_t command_buffer_count);
 
+// Submits command_buffer with fence for a read-back copy. Runs on the thread that calls range_need_read.
+typedef asagiri_result (*asagiri_submit_readback_fn)(void* user_data, asagiri_vulkan_handle command_buffer,
+                                                     asagiri_vulkan_handle fence);
+// Reports that range [address, address + length) became GPU_WRITTEN. Runs on the submission_submit thread.
+typedef void (*asagiri_range_gpu_written_fn)(void* user_data, uint64_t address, uint64_t length);
+
 typedef struct asagiri_callbacks {
     uint32_t size;
     uint32_t version;
@@ -270,6 +280,8 @@ typedef struct asagiri_callbacks {
     asagiri_effect_point_fn effect_point;
     asagiri_log_fn log;
     asagiri_command_buffers_ready_fn command_buffers_ready;
+    asagiri_submit_readback_fn submit_readback;
+    asagiri_range_gpu_written_fn range_gpu_written;
 } asagiri_callbacks;
 
 // Engine-owned device, queue, callbacks and settings used by create.
@@ -279,6 +291,9 @@ typedef struct asagiri_create_info {
     asagiri_vulkan_handle device;
     asagiri_vulkan_handle queue;
     uint32_t queue_family_index;
+    // Vulkan memory type index for host-visible readback memory, and 1 when that type is coherent, else 0.
+    uint32_t host_memory_type_index;
+    uint32_t host_memory_coherent;
     asagiri_settings settings;
     asagiri_callbacks callbacks;
     void* user_data;
@@ -322,7 +337,7 @@ typedef struct asagiri_submission {
     uint32_t is_frame_last;
 } asagiri_submission;
 
-// Creates one Asagiri instance. Validates info, out_instance, the nested headers, all 8 callbacks and the handles.
+// Creates one Asagiri instance. Validates info, out_instance, the nested headers, all callbacks and the handles.
 asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance);
 
 // Destroys the instance. A NULL instance is an invalid argument.

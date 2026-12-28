@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "asagiri/asagiri.h"
+
+#include <cstdint>
+#include <vector>
+
+// State of one interval [start, end) in the range table.
+enum class RangeState : uint8_t {
+    CLEAN = 0,
+    GPU_WRITTEN = 1,
+    INVALIDATED = 2,
+};
+
+// One sorted, non-overlapping interval of guest GPU memory.
+struct RangeEntry {
+    uint64_t start = 0;
+    uint64_t end = 0;
+    RangeState state = RangeState::CLEAN;
+    uint64_t writer_sync_token = 0;
+    asagiri_vulkan_handle writer_fence = 0;
+};
+
+// Sorted, non-overlapping intervals [start, end) with sub-range split and adjacent merge.
+class RangeTable {
+public:
+    // Sets [address, address + length) to GPU_WRITTEN with the writer token and fence.
+    void mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
+                          asagiri_vulkan_handle writer_fence);
+    // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
+    void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
+    // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
+    void mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token);
+    // Sets [address, address + length) to INVALIDATED and clears its writer metadata.
+    void invalidate(uint64_t address, uint64_t length);
+    void clear();
+    const std::vector<RangeEntry>& entries() const { return entries_; }
+
+private:
+    std::vector<RangeEntry> entries_;
+};
