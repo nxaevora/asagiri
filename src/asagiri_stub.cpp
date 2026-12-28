@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
 
+#include "range_table.h"
 #include "vulkan_loader.h"
 
 #include <atomic>
@@ -51,11 +52,16 @@ struct asagiri {
     VkDevice device = VK_NULL_HANDLE;
     VulkanLoader loader;
     VkCommandPool command_pool = VK_NULL_HANDLE;
+    uint32_t host_memory_type_index = 0;
+    bool host_memory_coherent = false;
     std::mutex retire_mutex;
     std::vector<VkCommandBuffer> retire_queue;
 
     std::mutex object_event_mutex;
     std::vector<StoredObjectEvent> object_events;
+
+    std::mutex range_mutex;
+    RangeTable range_table;
 
     std::mutex submit_mutex;
     std::condition_variable submit_cv;
@@ -101,8 +107,15 @@ constexpr const char* kBindingLayoutHeader = "invalid binding_layout header";
 constexpr const char* kBindingLayoutOverflow = "binding_layout entry_count overflow";
 constexpr const char* kBindingLayoutMismatch = "binding_layout_size mismatch";
 
-constexpr const char* kRangeReadUnsupported = "asagiri_range_need_read: unsupported";
-constexpr const char* kRangeWriteUnsupported = "asagiri_range_need_write: unsupported";
+constexpr const char* kRangeReadCall = "asagiri_range_need_read";
+constexpr const char* kRangeWriteCall = "asagiri_range_need_write";
+constexpr const char* kRangeNull = "range is NULL";
+constexpr const char* kRangeHeader = "invalid range header";
+constexpr const char* kRangeLengthZero = "range length is 0";
+constexpr const char* kRangeOverflow = "range address + length overflow";
+constexpr const char* kRangeOutOfMemory = "out of memory";
+constexpr const char* kRangeHostNull = "memory_find returned NULL";
+constexpr size_t kRangeLogSize = 192;
 constexpr const char* kTargetAcquireUnsupported = "asagiri_target_acquire: unsupported";
 constexpr const char* kTargetReleaseUnsupported = "asagiri_target_release: unsupported";
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
@@ -196,6 +209,14 @@ const char* validate_object_desc(const asagiri_object_desc* desc) {
     return nullptr;
 }
 
+const char* validate_range(const asagiri_range* range) {
+    if (range == nullptr) { return kRangeNull; }
+    if (!header_ok(range->size, range->version, sizeof(*range))) { return kRangeHeader; }
+    if (range->length == 0) { return kRangeLengthZero; }
+    if (range->address > UINT64_MAX - range->length) { return kRangeOverflow; }
+    return nullptr;
+}
+
 const char* validate_binding_layout(const void* layout, size_t layout_size) {
     if (layout == nullptr) { return kBindingLayoutNull; }
     if (layout_size < kBindingLayoutHeaderSize) { return kBindingLayoutSmall; }
@@ -254,12 +275,35 @@ asagiri_result accept_object_event(asagiri* instance, const asagiri_object_event
     return ASAGIRI_RESULT_OK;
 }
 
+asagiri_result validate_range_call(asagiri* instance, const asagiri_range* range, const char* call_name,
+                                   asagiri_range* out) {
+    if (instance == nullptr || out == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
+    if (range == nullptr) {
+        return reject_object_event(instance, call_name, kRangeNull, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
+    *out = *range;
+    const char* reason = validate_range(out);
+    if (reason != nullptr) {
+        return reject_object_event(instance, call_name, reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
+    return ASAGIRI_RESULT_OK;
+}
+
 template <typename Handle> Handle to_vulkan_handle(asagiri_vulkan_handle value) {
     return reinterpret_cast<Handle>(static_cast<uintptr_t>(value));
 }
 
 template <typename Handle> asagiri_vulkan_handle from_vulkan_handle(Handle value) {
     return static_cast<asagiri_vulkan_handle>(reinterpret_cast<uintptr_t>(value));
+}
+
+void log_range_warning(asagiri* instance, const char* call_name, const char* detail, uint64_t address,
+                       uint64_t length) {
+    if (instance->callbacks.log == nullptr) { return; }
+    char message[kRangeLogSize];
+    std::snprintf(message, sizeof(message), "%s: %s address %llu length %llu", call_name, detail,
+                  static_cast<unsigned long long>(address), static_cast<unsigned long long>(length));
+    instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, message);
 }
 
 void log_vulkan_error(asagiri* instance, const char* prefix, VkResult result) {
@@ -453,6 +497,47 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
     return validate_binding_layout(layout, layout_size);
 }
 
+extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
+
+// Internal range table entry points used by host tests until submission_submit marks GPU-written ranges.
+extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
+                                                             uint64_t writer_sync_token,
+                                                             asagiri_vulkan_handle writer_fence) {
+    if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
+    if (length == 0 || address > UINT64_MAX - length) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
+    try {
+        std::lock_guard<std::mutex> lock(instance->range_mutex);
+        instance->range_table.mark_gpu_written(address, length, writer_sync_token, writer_fence);
+    } catch (const std::bad_alloc&) {
+        return ASAGIRI_RESULT_OUT_OF_MEMORY;
+    }
+    return ASAGIRI_RESULT_OK;
+}
+
+extern "C" size_t asagiri_test_range_count(asagiri* instance) {
+    if (instance == nullptr) { return 0; }
+    std::lock_guard<std::mutex> lock(instance->range_mutex);
+    return instance->range_table.entries().size();
+}
+
+extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
+                                       uint32_t* state, uint64_t* writer_sync_token,
+                                       asagiri_vulkan_handle* writer_fence) {
+    if (instance == nullptr || start == nullptr || end == nullptr || state == nullptr ||
+        writer_sync_token == nullptr || writer_fence == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(instance->range_mutex);
+    if (index >= instance->range_table.entries().size()) { return false; }
+    const RangeEntry& entry = instance->range_table.entries()[index];
+    *start = entry.start;
+    *end = entry.end;
+    *state = static_cast<uint32_t>(entry.state);
+    *writer_sync_token = entry.writer_sync_token;
+    *writer_fence = entry.writer_fence;
+    return true;
+}
+
 extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagiri** out_instance) {
     if (info == nullptr || out_instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     if (!header_ok(info->size, info->version, sizeof(*info))) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
@@ -465,8 +550,13 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     if (!callbacks_ok || info->callbacks.memory_find == nullptr || info->callbacks.object_find == nullptr ||
         info->callbacks.shader_get == nullptr || info->callbacks.submission_done == nullptr ||
         info->callbacks.frame_done == nullptr || info->callbacks.effect_point == nullptr ||
-        info->callbacks.log == nullptr || info->callbacks.command_buffers_ready == nullptr) {
+        info->callbacks.log == nullptr || info->callbacks.command_buffers_ready == nullptr ||
+        info->callbacks.submit_readback == nullptr || info->callbacks.range_gpu_written == nullptr) {
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
+        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    }
+    if (info->host_memory_coherent > 1u) {
+        log_refusal(&info->callbacks, info->user_data, true, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
     if (info->device == 0 || info->queue == 0) {
@@ -482,6 +572,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     instance->callbacks = info->callbacks;
     instance->user_data = info->user_data;
     instance->device = to_vulkan_handle<VkDevice>(info->device);
+    instance->host_memory_type_index = info->host_memory_type_index;
+    instance->host_memory_coherent = info->host_memory_coherent != 0;
 
     std::string error;
     if (!instance->loader.loadLibrary(error) || !instance->loader.loadDevice(instance->device, error)) {
@@ -582,13 +674,80 @@ extern "C" asagiri_result asagiri_object_removed(asagiri* instance, const asagir
 }
 
 extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
-    (void)range;
-    return refuse(instance, kRangeReadUnsupported, nullptr);
+    asagiri_range copy{};
+    const asagiri_result check = validate_range_call(instance, range, kRangeReadCall, &copy);
+    if (check != ASAGIRI_RESULT_OK) { return check; }
+    std::vector<RangeEntry> written;
+    std::vector<asagiri_vulkan_handle> fences;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(instance->range_mutex);
+            instance->range_table.query_gpu_written(copy.address, copy.length, written);
+        }
+        for (const RangeEntry& entry : written) {
+            if (entry.writer_fence == 0) { continue; }
+            bool seen = false;
+            for (asagiri_vulkan_handle fence : fences) {
+                if (fence == entry.writer_fence) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) { fences.push_back(entry.writer_fence); }
+        }
+    } catch (const std::bad_alloc&) {
+        return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
+    }
+    for (asagiri_vulkan_handle fence_handle : fences) {
+        const VkFence fence = to_vulkan_handle<VkFence>(fence_handle);
+        const VkResult wait_result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (wait_result != VK_SUCCESS) {
+            log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait_result);
+            return ASAGIRI_RESULT_UNSUPPORTED;
+        }
+    }
+    std::vector<RangeEntry> read_back;
+    try {
+        read_back.reserve(written.size());
+        for (const RangeEntry& entry : written) {
+            const uint64_t length = entry.end - entry.start;
+            void* host = instance->callbacks.memory_find(instance->user_data, entry.start, length);
+            if (host == nullptr) {
+                log_range_warning(instance, kRangeReadCall, kRangeHostNull, entry.start, length);
+                continue;
+            }
+            // The device-to-host copy into host is added by the Vulkan readback task.
+            (void)host;
+            read_back.push_back(entry);
+        }
+        if (!read_back.empty()) {
+            std::lock_guard<std::mutex> lock(instance->range_mutex);
+            for (const RangeEntry& entry : read_back) {
+                instance->range_table.mark_read_back(entry.start, entry.end - entry.start, entry.writer_sync_token);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
+    }
+    return ASAGIRI_RESULT_OK;
 }
 
 extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
-    (void)range;
-    return refuse(instance, kRangeWriteUnsupported, nullptr);
+    asagiri_range copy{};
+    const asagiri_result check = validate_range_call(instance, range, kRangeWriteCall, &copy);
+    if (check != ASAGIRI_RESULT_OK) { return check; }
+    const bool clear_all = copy.address == ASAGIRI_RANGE_ALL_ADDRESS && copy.length == ASAGIRI_RANGE_ALL_LENGTH;
+    try {
+        std::lock_guard<std::mutex> lock(instance->range_mutex);
+        if (clear_all) {
+            instance->range_table.clear();
+        } else {
+            instance->range_table.invalidate(copy.address, copy.length);
+        }
+    } catch (const std::bad_alloc&) {
+        return reject_object_event(instance, kRangeWriteCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
+    }
+    return ASAGIRI_RESULT_OK;
 }
 
 extern "C" asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {

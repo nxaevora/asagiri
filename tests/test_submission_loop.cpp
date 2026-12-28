@@ -393,6 +393,10 @@ void onFrameDone(void* user_data, uint64_t frame_number) {
     state->cv.notify_all();
 }
 
+asagiri_result onSubmitReadback(void*, asagiri_vulkan_handle, asagiri_vulkan_handle) { return ASAGIRI_RESULT_OK; }
+
+void onRangeGpuWritten(void*, uint64_t, uint64_t) {}
+
 asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     asagiri_create_info info{};
     info.size = sizeof(info);
@@ -400,6 +404,8 @@ asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     info.device = handle_to_u64(ctx.device);
     info.queue = handle_to_u64(ctx.queue);
     info.queue_family_index = ctx.queueFamily;
+    info.host_memory_type_index = 0;
+    info.host_memory_coherent = 1;
     info.settings.size = sizeof(info.settings);
     info.settings.version = ASAGIRI_INTERFACE_VERSION;
     info.settings.flags = 0;
@@ -413,6 +419,8 @@ asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     info.callbacks.effect_point = onEffectPoint;
     info.callbacks.log = onLog;
     info.callbacks.command_buffers_ready = onCommandBuffersReady;
+    info.callbacks.submit_readback = onSubmitReadback;
+    info.callbacks.range_gpu_written = onRangeGpuWritten;
     info.user_data = &state;
     return info;
 }
@@ -471,11 +479,20 @@ void testUnsupportedCalls(TestContext& ctx) {
         state.log_count = 0;
     }
 
+    auto expectInvalidRange = [&state](const char* what, asagiri_result result) {
+        expect_result(what, result, ASAGIRI_RESULT_INVALID_ARGUMENT);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("invalid range call logs once", state.log_count == 1);
+        expect_true("invalid range call logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
+        state.log_count = 0;
+        state.last_log_level = ASAGIRI_LOG_INFO;
+    };
+
     asagiri_range range{};
     range.size = sizeof(range);
     range.version = ASAGIRI_INTERFACE_VERSION;
-    expectUnsupported("range_need_read", asagiri_range_need_read(instance, &range));
-    expectUnsupported("range_need_write", asagiri_range_need_write(instance, &range));
+    expectInvalidRange("range_need_read", asagiri_range_need_read(instance, &range));
+    expectInvalidRange("range_need_write", asagiri_range_need_write(instance, &range));
 
     asagiri_target target{};
     target.size = sizeof(target);

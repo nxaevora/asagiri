@@ -27,8 +27,8 @@ static void check_size(const char* name, size_t size, size_t expected) {
 }
 
 static void check_interface_version(void) {
-    if (ASAGIRI_INTERFACE_VERSION != 2u) {
-        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 2\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+    if (ASAGIRI_INTERFACE_VERSION != 3u) {
+        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 3\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
         failures++;
     }
 }

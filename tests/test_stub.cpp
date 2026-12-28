@@ -38,6 +38,12 @@ void dummy_log(void* user_data, asagiri_log_level level, const char*) {
 
 void dummy_command_buffers_ready(void*, uint64_t, const asagiri_vulkan_handle*, uint32_t) {}
 
+asagiri_result dummy_submit_readback(void*, asagiri_vulkan_handle, asagiri_vulkan_handle) {
+    return ASAGIRI_RESULT_OK;
+}
+
+void dummy_range_gpu_written(void*, uint64_t, uint64_t) {}
+
 asagiri_create_info make_valid_info(LogState* state) {
     asagiri_create_info info{};
     info.size = sizeof(info);
@@ -45,6 +51,8 @@ asagiri_create_info make_valid_info(LogState* state) {
     info.device = 1;
     info.queue = 1;
     info.queue_family_index = 0;
+    info.host_memory_type_index = 0;
+    info.host_memory_coherent = 1;
     info.settings.size = sizeof(info.settings);
     info.settings.version = ASAGIRI_INTERFACE_VERSION;
     info.settings.flags = 0;
@@ -58,6 +66,8 @@ asagiri_create_info make_valid_info(LogState* state) {
     info.callbacks.effect_point = dummy_effect_point;
     info.callbacks.log = dummy_log;
     info.callbacks.command_buffers_ready = dummy_command_buffers_ready;
+    info.callbacks.submit_readback = dummy_submit_readback;
+    info.callbacks.range_gpu_written = dummy_range_gpu_written;
     info.user_data = state;
     return info;
 }
@@ -173,6 +183,25 @@ void test_create_rejects_each_null_callback() {
     info = make_valid_info(&state);
     info.callbacks.command_buffers_ready = nullptr;
     expect_create_rejected("create(command_buffers_ready NULL)", info);
+
+    info = make_valid_info(&state);
+    info.callbacks.submit_readback = nullptr;
+    expect_create_rejected("create(submit_readback NULL)", info);
+
+    info = make_valid_info(&state);
+    info.callbacks.range_gpu_written = nullptr;
+    expect_create_rejected("create(range_gpu_written NULL)", info);
+}
+
+void test_create_rejects_bad_host_memory_coherent() {
+    LogState state;
+    asagiri_create_info info = make_valid_info(&state);
+    info.host_memory_coherent = 2u;
+    expect_create_rejected("create(host_memory_coherent 2)", info);
+
+    info = make_valid_info(&state);
+    info.host_memory_coherent = UINT32_MAX;
+    expect_create_rejected("create(host_memory_coherent UINT32_MAX)", info);
 }
 
 void test_create_rejects_zero_handles() {
@@ -224,6 +253,22 @@ void test_object_events_reject_null_instance() {
                   ASAGIRI_RESULT_INVALID_ARGUMENT);
 }
 
+void test_range_events_reject_null_instance() {
+    asagiri_range range{};
+    range.size = sizeof(range);
+    range.version = ASAGIRI_INTERFACE_VERSION;
+    range.address = 0x1000;
+    range.length = 0x100;
+    expect_result("range_need_read(NULL instance)", asagiri_range_need_read(nullptr, &range),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("range_need_read(NULL instance, NULL range)", asagiri_range_need_read(nullptr, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("range_need_write(NULL instance)", asagiri_range_need_write(nullptr, &range),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_result("range_need_write(NULL instance, NULL range)", asagiri_range_need_write(nullptr, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+}
+
 void test_submission_submit_rejects_null_instance() {
     asagiri_submission submission{};
     submission.size = sizeof(submission);
@@ -247,9 +292,11 @@ int main() {
     test_create_rejects_wrong_version();
     test_create_rejects_bad_headers_and_flags();
     test_create_rejects_each_null_callback();
+    test_create_rejects_bad_host_memory_coherent();
     test_create_rejects_zero_handles();
     test_object_event_validation();
     test_object_events_reject_null_instance();
+    test_range_events_reject_null_instance();
     test_submission_submit_rejects_null_instance();
     return failures == 0 ? 0 : 1;
 }
