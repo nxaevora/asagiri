@@ -46,5 +46,20 @@ bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
     ok = ok && loadDeviceProc(getProc, device, "vkBeginCommandBuffer", beginCommandBuffer, error);
     ok = ok && loadDeviceProc(getProc, device, "vkEndCommandBuffer", endCommandBuffer, error);
     ok = ok && loadDeviceProc(getProc, device, "vkWaitForFences", waitForFences, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkResetCommandPool", resetCommandPool, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCreateBuffer", createBuffer, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkDestroyBuffer", destroyBuffer, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkGetBufferMemoryRequirements", getBufferMemoryRequirements, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkAllocateMemory", allocateMemory, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkFreeMemory", freeMemory, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkBindBufferMemory", bindBufferMemory, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkMapMemory", mapMemory, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkUnmapMemory", unmapMemory, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkInvalidateMappedMemoryRanges", invalidateMappedMemoryRanges, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdCopyBuffer", cmdCopyBuffer, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdPipelineBarrier", cmdPipelineBarrier, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCreateFence", createFence, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkDestroyFence", destroyFence, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkResetFences", resetFences, error);
     return ok;
 }
