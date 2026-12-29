@@ -52,6 +52,7 @@ struct asagiri {
     VkDevice device = VK_NULL_HANDLE;
     VulkanLoader loader;
     VkCommandPool command_pool = VK_NULL_HANDLE;
+    uint32_t queue_family_index = 0;
     uint32_t host_memory_type_index = 0;
     bool host_memory_coherent = false;
     std::mutex retire_mutex;
@@ -62,6 +63,15 @@ struct asagiri {
 
     std::mutex range_mutex;
     RangeTable range_table;
+
+    std::mutex readback_mutex;
+    VkCommandPool readback_pool = VK_NULL_HANDLE;
+    VkCommandBuffer readback_cb = VK_NULL_HANDLE;
+    VkFence readback_fence = VK_NULL_HANDLE;
+    VkBuffer staging_buf = VK_NULL_HANDLE;
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    void* staging_ptr = nullptr;
+    VkDeviceSize staging_cap = 0;
 
     std::mutex submit_mutex;
     std::condition_variable submit_cv;
@@ -116,6 +126,20 @@ constexpr const char* kRangeOverflow = "range address + length overflow";
 constexpr const char* kRangeOutOfMemory = "out of memory";
 constexpr const char* kRangeHostNull = "memory_find returned NULL";
 constexpr size_t kRangeLogSize = 192;
+constexpr VkDeviceSize kReadbackChunkBytes = 16u * 1024u * 1024u;
+constexpr const char* kReadbackCreatePoolError = "asagiri_range_need_read: vkCreateCommandPool failed";
+constexpr const char* kReadbackAllocateBuffersError = "asagiri_range_need_read: vkAllocateCommandBuffers failed";
+constexpr const char* kReadbackCreateFenceError = "asagiri_range_need_read: vkCreateFence failed";
+constexpr const char* kReadbackCreateBufferError = "asagiri_range_need_read: vkCreateBuffer failed";
+constexpr const char* kReadbackAllocateMemoryError = "asagiri_range_need_read: vkAllocateMemory failed";
+constexpr const char* kReadbackBindMemoryError = "asagiri_range_need_read: vkBindBufferMemory failed";
+constexpr const char* kReadbackMapMemoryError = "asagiri_range_need_read: vkMapMemory failed";
+constexpr const char* kReadbackResetPoolError = "asagiri_range_need_read: vkResetCommandPool failed";
+constexpr const char* kReadbackBeginError = "asagiri_range_need_read: vkBeginCommandBuffer failed";
+constexpr const char* kReadbackEndError = "asagiri_range_need_read: vkEndCommandBuffer failed";
+constexpr const char* kReadbackResetFenceError = "asagiri_range_need_read: vkResetFences failed";
+constexpr const char* kReadbackSubmitError = "asagiri_range_need_read: submit_readback failed";
+constexpr const char* kReadbackWaitError = "asagiri_range_need_read: readback vkWaitForFences failed";
 constexpr const char* kTargetAcquireUnsupported = "asagiri_target_acquire: unsupported";
 constexpr const char* kTargetReleaseUnsupported = "asagiri_target_release: unsupported";
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
@@ -313,6 +337,216 @@ void log_vulkan_error(asagiri* instance, const char* prefix, VkResult result) {
     instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, message);
 }
 
+struct ReadbackError {
+    asagiri_result result = ASAGIRI_RESULT_OK;
+    bool is_vulkan = true;
+    const char* prefix = nullptr;
+    int code = 0;
+};
+
+void set_readback_error(ReadbackError& error, asagiri_result result, bool is_vulkan, const char* prefix, int code) {
+    error.result = result;
+    error.is_vulkan = is_vulkan;
+    error.prefix = prefix;
+    error.code = code;
+}
+
+void log_readback_error(asagiri* instance, const ReadbackError& error) {
+    if (error.result == ASAGIRI_RESULT_OK) { return; }
+    if (error.is_vulkan) {
+        log_vulkan_error(instance, error.prefix, static_cast<VkResult>(error.code));
+        return;
+    }
+    if (instance->callbacks.log == nullptr) { return; }
+    char message[160];
+    std::snprintf(message, sizeof(message), "%s (asagiri_result %d)", error.prefix, error.code);
+    instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, message);
+}
+
+void destroy_staging_resources(asagiri* instance, VkBuffer buffer, VkDeviceMemory memory, void* mapped) {
+    if (mapped != nullptr && memory != VK_NULL_HANDLE) {
+        instance->loader.unmapMemory(instance->device, memory);
+    }
+    if (buffer != VK_NULL_HANDLE) { instance->loader.destroyBuffer(instance->device, buffer, nullptr); }
+    if (memory != VK_NULL_HANDLE) { instance->loader.freeMemory(instance->device, memory, nullptr); }
+}
+
+ReadbackError ensure_readback_objects(asagiri* instance) {
+    ReadbackError error;
+    if (instance->readback_pool != VK_NULL_HANDLE) { return error; }
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandPoolCreateInfo pool_info{};
+    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_info.queueFamilyIndex = instance->queue_family_index;
+    VkResult result = instance->loader.createCommandPool(instance->device, &pool_info, nullptr, &pool);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackCreatePoolError, result);
+        return error;
+    }
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkCommandBufferAllocateInfo cb_info{};
+    cb_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_info.commandPool = pool;
+    cb_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_info.commandBufferCount = 1;
+    result = instance->loader.allocateCommandBuffers(instance->device, &cb_info, &cb);
+    if (result != VK_SUCCESS) {
+        instance->loader.destroyCommandPool(instance->device, pool, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackAllocateBuffersError, result);
+        return error;
+    }
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    result = instance->loader.createFence(instance->device, &fence_info, nullptr, &fence);
+    if (result != VK_SUCCESS) {
+        instance->loader.freeCommandBuffers(instance->device, pool, 1, &cb);
+        instance->loader.destroyCommandPool(instance->device, pool, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackCreateFenceError, result);
+        return error;
+    }
+    instance->readback_pool = pool;
+    instance->readback_cb = cb;
+    instance->readback_fence = fence;
+    return error;
+}
+
+ReadbackError grow_staging_buffer(asagiri* instance, VkDeviceSize required) {
+    ReadbackError error;
+    if (instance->staging_cap >= required && instance->staging_ptr != nullptr) { return error; }
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkBufferCreateInfo buffer_info{};
+    buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer_info.size = required;
+    buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkResult result = instance->loader.createBuffer(instance->device, &buffer_info, nullptr, &buffer);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackCreateBufferError, result);
+        return error;
+    }
+    VkMemoryRequirements requirements{};
+    instance->loader.getBufferMemoryRequirements(instance->device, buffer, &requirements);
+    VkMemoryAllocateInfo alloc_info{};
+    alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_info.allocationSize = requirements.size;
+    alloc_info.memoryTypeIndex = instance->host_memory_type_index;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    result = instance->loader.allocateMemory(instance->device, &alloc_info, nullptr, &memory);
+    if (result != VK_SUCCESS) {
+        destroy_staging_resources(instance, buffer, VK_NULL_HANDLE, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackAllocateMemoryError, result);
+        return error;
+    }
+    result = instance->loader.bindBufferMemory(instance->device, buffer, memory, 0);
+    if (result != VK_SUCCESS) {
+        destroy_staging_resources(instance, buffer, memory, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackBindMemoryError, result);
+        return error;
+    }
+    void* mapped = nullptr;
+    result = instance->loader.mapMemory(instance->device, memory, 0, VK_WHOLE_SIZE, 0, &mapped);
+    if (result != VK_SUCCESS || mapped == nullptr) {
+        const VkResult map_result = result != VK_SUCCESS ? result : VK_ERROR_MEMORY_MAP_FAILED;
+        destroy_staging_resources(instance, buffer, memory, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError, map_result);
+        return error;
+    }
+    destroy_staging_resources(instance, instance->staging_buf, instance->staging_mem, instance->staging_ptr);
+    instance->staging_buf = buffer;
+    instance->staging_mem = memory;
+    instance->staging_ptr = mapped;
+    instance->staging_cap = required;
+    return error;
+}
+
+ReadbackError copy_entry_to_host(asagiri* instance, const RangeEntry& entry, void* host) {
+    ReadbackError error;
+    const VkDevice device = instance->device;
+    const uint64_t total = entry.end - entry.start;
+    std::lock_guard<std::mutex> lock(instance->readback_mutex);
+    error = ensure_readback_objects(instance);
+    if (error.result != ASAGIRI_RESULT_OK) { return error; }
+    uint64_t offset = 0;
+    while (offset < total) {
+        const uint64_t remaining = total - offset;
+        const VkDeviceSize chunk =
+            remaining < kReadbackChunkBytes ? static_cast<VkDeviceSize>(remaining) : kReadbackChunkBytes;
+        error = grow_staging_buffer(instance, chunk);
+        if (error.result != ASAGIRI_RESULT_OK) { return error; }
+        VkResult result = instance->loader.resetCommandPool(device, instance->readback_pool, 0);
+        if (result != VK_SUCCESS) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetPoolError, result);
+            return error;
+        }
+        VkCommandBufferBeginInfo begin_info{};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        result = instance->loader.beginCommandBuffer(instance->readback_cb, &begin_info);
+        if (result != VK_SUCCESS) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackBeginError, result);
+            return error;
+        }
+        VkMemoryBarrier to_transfer{};
+        to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        to_transfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
+        VkBufferCopy region{};
+        region.srcOffset = entry.device_offset + offset;
+        region.dstOffset = 0;
+        region.size = chunk;
+        instance->loader.cmdCopyBuffer(instance->readback_cb, to_vulkan_handle<VkBuffer>(entry.device_buffer),
+                                       instance->staging_buf, 1, &region);
+        VkMemoryBarrier to_host{};
+        to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
+        result = instance->loader.endCommandBuffer(instance->readback_cb);
+        if (result != VK_SUCCESS) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackEndError, result);
+            return error;
+        }
+        result = instance->loader.resetFences(device, 1, &instance->readback_fence);
+        if (result != VK_SUCCESS) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetFenceError, result);
+            return error;
+        }
+        const asagiri_result submit_result = instance->callbacks.submit_readback(
+            instance->user_data, from_vulkan_handle(instance->readback_cb),
+            from_vulkan_handle(instance->readback_fence));
+        if (submit_result != ASAGIRI_RESULT_OK) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackSubmitError,
+                               static_cast<int>(submit_result));
+            return error;
+        }
+        result = instance->loader.waitForFences(device, 1, &instance->readback_fence, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS) {
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackWaitError, result);
+            return error;
+        }
+        if (!instance->host_memory_coherent) {
+            VkMappedMemoryRange invalidate{};
+            invalidate.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            invalidate.memory = instance->staging_mem;
+            invalidate.offset = 0;
+            invalidate.size = VK_WHOLE_SIZE;
+            instance->loader.invalidateMappedMemoryRanges(device, 1, &invalidate);
+        }
+        if (instance->staging_ptr == nullptr) {
+            set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError,
+                               VK_ERROR_MEMORY_MAP_FAILED);
+            return error;
+        }
+        std::memcpy(static_cast<uint8_t*>(host) + offset, instance->staging_ptr, static_cast<size_t>(chunk));
+        offset += chunk;
+    }
+    return error;
+}
+
 const char* validate_submission(const asagiri_submission* submission) {
     if (submission == nullptr) { return kSubmissionNull; }
     if (!header_ok(submission->size, submission->version, sizeof(*submission))) { return kSubmissionHeader; }
@@ -502,12 +736,15 @@ extern "C" const char* asagiri_validate_range(const asagiri_range* range) { retu
 // Internal range table entry points used by host tests until submission_submit marks GPU-written ranges.
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
                                                              uint64_t writer_sync_token,
-                                                             asagiri_vulkan_handle writer_fence) {
+                                                             asagiri_vulkan_handle writer_fence,
+                                                             asagiri_vulkan_handle device_buffer,
+                                                             uint64_t device_offset) {
     if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     if (length == 0 || address > UINT64_MAX - length) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     try {
         std::lock_guard<std::mutex> lock(instance->range_mutex);
-        instance->range_table.mark_gpu_written(address, length, writer_sync_token, writer_fence);
+        instance->range_table.mark_gpu_written(address, length, writer_sync_token, writer_fence, device_buffer,
+                                               device_offset);
     } catch (const std::bad_alloc&) {
         return ASAGIRI_RESULT_OUT_OF_MEMORY;
     }
@@ -522,9 +759,11 @@ extern "C" size_t asagiri_test_range_count(asagiri* instance) {
 
 extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
                                        uint32_t* state, uint64_t* writer_sync_token,
-                                       asagiri_vulkan_handle* writer_fence) {
+                                       asagiri_vulkan_handle* writer_fence, asagiri_vulkan_handle* device_buffer,
+                                       uint64_t* device_offset) {
     if (instance == nullptr || start == nullptr || end == nullptr || state == nullptr ||
-        writer_sync_token == nullptr || writer_fence == nullptr) {
+        writer_sync_token == nullptr || writer_fence == nullptr || device_buffer == nullptr ||
+        device_offset == nullptr) {
         return false;
     }
     std::lock_guard<std::mutex> lock(instance->range_mutex);
@@ -535,6 +774,8 @@ extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t
     *state = static_cast<uint32_t>(entry.state);
     *writer_sync_token = entry.writer_sync_token;
     *writer_fence = entry.writer_fence;
+    *device_buffer = entry.device_buffer;
+    *device_offset = entry.device_offset;
     return true;
 }
 
@@ -572,6 +813,7 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     instance->callbacks = info->callbacks;
     instance->user_data = info->user_data;
     instance->device = to_vulkan_handle<VkDevice>(info->device);
+    instance->queue_family_index = info->queue_family_index;
     instance->host_memory_type_index = info->host_memory_type_index;
     instance->host_memory_coherent = info->host_memory_coherent != 0;
 
@@ -636,6 +878,23 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
     }
     if (instance->asagiri_thread.joinable()) { instance->asagiri_thread.join(); }
     if (instance->completion_thread.joinable()) { instance->completion_thread.join(); }
+    destroy_staging_resources(instance, instance->staging_buf, instance->staging_mem, instance->staging_ptr);
+    instance->staging_buf = VK_NULL_HANDLE;
+    instance->staging_mem = VK_NULL_HANDLE;
+    instance->staging_ptr = nullptr;
+    instance->staging_cap = 0;
+    if (instance->readback_fence != VK_NULL_HANDLE) {
+        instance->loader.destroyFence(instance->device, instance->readback_fence, nullptr);
+        instance->readback_fence = VK_NULL_HANDLE;
+    }
+    if (instance->readback_cb != VK_NULL_HANDLE && instance->readback_pool != VK_NULL_HANDLE) {
+        instance->loader.freeCommandBuffers(instance->device, instance->readback_pool, 1, &instance->readback_cb);
+        instance->readback_cb = VK_NULL_HANDLE;
+    }
+    if (instance->readback_pool != VK_NULL_HANDLE) {
+        instance->loader.destroyCommandPool(instance->device, instance->readback_pool, nullptr);
+        instance->readback_pool = VK_NULL_HANDLE;
+    }
     if (instance->command_pool != VK_NULL_HANDLE) {
         instance->loader.destroyCommandPool(instance->device, instance->command_pool, nullptr);
         instance->command_pool = VK_NULL_HANDLE;
@@ -716,8 +975,13 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
                 log_range_warning(instance, kRangeReadCall, kRangeHostNull, entry.start, length);
                 continue;
             }
-            // The device-to-host copy into host is added by the Vulkan readback task.
-            (void)host;
+            if (entry.device_buffer != 0) {
+                const ReadbackError error = copy_entry_to_host(instance, entry, host);
+                if (error.result != ASAGIRI_RESULT_OK) {
+                    log_readback_error(instance, error);
+                    return error.result;
+                }
+            }
             read_back.push_back(entry);
         }
         if (!read_back.empty()) {

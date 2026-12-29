@@ -8,19 +8,25 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" const char* asagiri_validate_range(const asagiri_range* range);
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
                                                              uint64_t writer_sync_token,
-                                                             asagiri_vulkan_handle writer_fence);
+                                                             asagiri_vulkan_handle writer_fence,
+                                                             asagiri_vulkan_handle device_buffer = 0,
+                                                             uint64_t device_offset = 0);
 extern "C" size_t asagiri_test_range_count(asagiri* instance);
 extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
                                        uint32_t* state, uint64_t* writer_sync_token,
-                                       asagiri_vulkan_handle* writer_fence);
+                                       asagiri_vulkan_handle* writer_fence, asagiri_vulkan_handle* device_buffer,
+                                       uint64_t* device_offset);
 
 namespace {
 
@@ -32,6 +38,10 @@ constexpr uint64_t kHalfRange = kRangeSize / 2;
 constexpr asagiri_vulkan_handle kFenceA = 0x101;
 constexpr asagiri_vulkan_handle kFenceB = 0x102;
 constexpr asagiri_vulkan_handle kFenceOther = 0x55;
+constexpr uint32_t kHostMemoryTypeIndex = 7;
+constexpr uint64_t kDesignReadbackChunkBytes = 16ull * 1024ull * 1024ull;
+constexpr asagiri_vulkan_handle kDeviceBufferA = 0x9001;
+constexpr uint64_t kDeviceOffset = 4096;
 
 int failures = 0;
 
@@ -57,33 +67,124 @@ template <typename Handle> Handle u64_to_handle(asagiri_vulkan_handle value) {
     return reinterpret_cast<Handle>(static_cast<uintptr_t>(value));
 }
 
+struct RecordedCopy {
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    asagiri_vulkan_handle source = 0;
+    asagiri_vulkan_handle destination = 0;
+    VkDeviceSize source_offset = 0;
+    VkDeviceSize destination_offset = 0;
+    VkDeviceSize size = 0;
+};
+
+struct RecordedBarrier {
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    VkPipelineStageFlags src_stage_mask = 0;
+    VkPipelineStageFlags dst_stage_mask = 0;
+    VkAccessFlags src_access_mask = 0;
+    VkAccessFlags dst_access_mask = 0;
+};
+
+struct RecordedMemoryRange {
+    asagiri_vulkan_handle memory = 0;
+    VkDeviceSize offset = 0;
+    VkDeviceSize size = 0;
+};
+
+struct RecordedSubmit {
+    asagiri_vulkan_handle command_buffer = 0;
+    asagiri_vulkan_handle fence = 0;
+    std::thread::id thread;
+};
+
+struct RecordedBufferCreate {
+    asagiri_vulkan_handle buffer = 0;
+    VkDeviceSize size = 0;
+    VkBufferUsageFlags usage = 0;
+};
+
+struct RecordedMemoryAllocate {
+    asagiri_vulkan_handle memory = 0;
+    VkDeviceSize size = 0;
+    uint32_t memory_type_index = 0;
+};
+
 struct LoaderRecorder {
     std::mutex mutex;
     std::vector<asagiri_vulkan_handle> waited_fences;
     VkResult wait_result = VK_SUCCESS;
+    VkResult create_pool_result = VK_SUCCESS;
+    VkResult allocate_buffers_result = VK_SUCCESS;
+    VkResult create_fence_result = VK_SUCCESS;
+    VkResult create_buffer_result = VK_SUCCESS;
+    VkResult allocate_memory_result = VK_SUCCESS;
+    VkResult bind_buffer_memory_result = VK_SUCCESS;
+    VkResult map_memory_result = VK_SUCCESS;
+    VkResult reset_command_pool_result = VK_SUCCESS;
+    VkResult begin_result = VK_SUCCESS;
+    VkResult end_result = VK_SUCCESS;
+    VkResult reset_fences_result = VK_SUCCESS;
+    VkResult invalidate_result = VK_SUCCESS;
+    uint64_t next_pool = 1;
+    uint64_t next_command_buffer = 1;
+    uint64_t next_fence = 1;
+    uint64_t next_buffer = 1;
+    uint64_t next_memory = 1;
+    std::vector<RecordedCopy> copies;
+    std::vector<RecordedBarrier> barriers;
+    std::vector<RecordedMemoryRange> invalidates;
+    std::vector<asagiri_vulkan_handle> command_pool_resets;
+    std::vector<asagiri_vulkan_handle> fence_resets;
+    std::vector<asagiri_vulkan_handle> created_fences;
+    std::vector<asagiri_vulkan_handle> destroyed_fences;
+    std::vector<asagiri_vulkan_handle> destroyed_buffers;
+    std::vector<asagiri_vulkan_handle> freed_memories;
+    std::vector<asagiri_vulkan_handle> unmapped_memories;
+    std::vector<VkCommandBufferUsageFlags> begin_flags;
+    std::vector<RecordedBufferCreate> created_buffers;
+    std::vector<RecordedMemoryAllocate> allocated_memories;
+    std::map<uint64_t, std::vector<uint8_t>> device_buffers;
+    std::map<uint64_t, std::vector<uint8_t>> host_memories;
+    std::map<uint64_t, uint64_t> buffer_memory;
+    std::map<uint64_t, VkDeviceSize> buffer_sizes;
 };
 
 LoaderRecorder g_loader_state;
 
 VkResult VKAPI_CALL fake_create_command_pool(VkDevice, const VkCommandPoolCreateInfo*, const VkAllocationCallbacks*,
                                              VkCommandPool* out_pool) {
-    if (out_pool != nullptr) { *out_pool = u64_to_handle<VkCommandPool>(1); }
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.create_pool_result != VK_SUCCESS) { return g_loader_state.create_pool_result; }
+    if (out_pool != nullptr) { *out_pool = u64_to_handle<VkCommandPool>(g_loader_state.next_pool++); }
     return VK_SUCCESS;
 }
 
 void VKAPI_CALL fake_destroy_command_pool(VkDevice, VkCommandPool, const VkAllocationCallbacks*) {}
 
-VkResult VKAPI_CALL fake_allocate_command_buffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*) {
+VkResult VKAPI_CALL fake_allocate_command_buffers(VkDevice, const VkCommandBufferAllocateInfo* info,
+                                                  VkCommandBuffer* buffers) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.allocate_buffers_result != VK_SUCCESS) { return g_loader_state.allocate_buffers_result; }
+    if (info != nullptr && buffers != nullptr) {
+        for (uint32_t i = 0; i < info->commandBufferCount; ++i) {
+            buffers[i] = u64_to_handle<VkCommandBuffer>(g_loader_state.next_command_buffer++);
+        }
+    }
     return VK_SUCCESS;
 }
 
 void VKAPI_CALL fake_free_command_buffers(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {}
 
-VkResult VKAPI_CALL fake_begin_command_buffer(VkCommandBuffer, const VkCommandBufferBeginInfo*) {
+VkResult VKAPI_CALL fake_begin_command_buffer(VkCommandBuffer, const VkCommandBufferBeginInfo* info) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.begin_result != VK_SUCCESS) { return g_loader_state.begin_result; }
+    g_loader_state.begin_flags.push_back(info != nullptr ? info->flags : 0);
     return VK_SUCCESS;
 }
 
-VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer) { return VK_SUCCESS; }
+VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.end_result;
+}
 
 VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t fence_count, const VkFence* fences, VkBool32, uint64_t) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
@@ -95,15 +196,313 @@ VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t fence_count, const V
     return g_loader_state.wait_result;
 }
 
+VkResult VKAPI_CALL fake_create_fence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                                      VkFence* out_fence) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.create_fence_result != VK_SUCCESS) { return g_loader_state.create_fence_result; }
+    if (out_fence != nullptr) {
+        const uint64_t handle = g_loader_state.next_fence++;
+        *out_fence = u64_to_handle<VkFence>(handle);
+        g_loader_state.created_fences.push_back(handle);
+    }
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_fence(VkDevice, VkFence fence, const VkAllocationCallbacks*) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.destroyed_fences.push_back(handle_to_u64(fence));
+}
+
+VkResult VKAPI_CALL fake_reset_fences(VkDevice, uint32_t fence_count, const VkFence* fences) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.reset_fences_result != VK_SUCCESS) { return g_loader_state.reset_fences_result; }
+    if (fences != nullptr) {
+        for (uint32_t i = 0; i < fence_count; ++i) { g_loader_state.fence_resets.push_back(handle_to_u64(fences[i])); }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL fake_reset_command_pool(VkDevice, VkCommandPool pool, VkCommandPoolResetFlags) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.reset_command_pool_result != VK_SUCCESS) {
+        return g_loader_state.reset_command_pool_result;
+    }
+    g_loader_state.command_pool_resets.push_back(handle_to_u64(pool));
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL fake_create_buffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*,
+                                       VkBuffer* out_buffer) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.create_buffer_result != VK_SUCCESS) { return g_loader_state.create_buffer_result; }
+    if (info == nullptr || out_buffer == nullptr) { return VK_ERROR_INITIALIZATION_FAILED; }
+    const uint64_t handle = g_loader_state.next_buffer++;
+    *out_buffer = u64_to_handle<VkBuffer>(handle);
+    g_loader_state.buffer_sizes[handle] = info->size;
+    RecordedBufferCreate record;
+    record.buffer = handle;
+    record.size = info->size;
+    record.usage = info->usage;
+    g_loader_state.created_buffers.push_back(record);
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_buffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    const uint64_t handle = handle_to_u64(buffer);
+    g_loader_state.destroyed_buffers.push_back(handle);
+    g_loader_state.buffer_sizes.erase(handle);
+    g_loader_state.buffer_memory.erase(handle);
+}
+
+void VKAPI_CALL fake_get_buffer_memory_requirements(VkDevice, VkBuffer buffer,
+                                                    VkMemoryRequirements* out_requirements) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (out_requirements == nullptr) { return; }
+    VkDeviceSize size = 0;
+    const auto it = g_loader_state.buffer_sizes.find(handle_to_u64(buffer));
+    if (it != g_loader_state.buffer_sizes.end()) { size = it->second; }
+    out_requirements->size = size;
+    out_requirements->alignment = 1;
+    out_requirements->memoryTypeBits = 0xFFFFFFFFu;
+}
+
+VkResult VKAPI_CALL fake_allocate_memory(VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*,
+                                         VkDeviceMemory* out_memory) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.allocate_memory_result != VK_SUCCESS) { return g_loader_state.allocate_memory_result; }
+    if (info == nullptr || out_memory == nullptr) { return VK_ERROR_INITIALIZATION_FAILED; }
+    const uint64_t handle = g_loader_state.next_memory++;
+    *out_memory = u64_to_handle<VkDeviceMemory>(handle);
+    g_loader_state.host_memories[handle] = std::vector<uint8_t>(static_cast<size_t>(info->allocationSize), 0);
+    RecordedMemoryAllocate record;
+    record.memory = handle;
+    record.size = info->allocationSize;
+    record.memory_type_index = info->memoryTypeIndex;
+    g_loader_state.allocated_memories.push_back(record);
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_free_memory(VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    const uint64_t handle = handle_to_u64(memory);
+    g_loader_state.freed_memories.push_back(handle);
+    g_loader_state.host_memories.erase(handle);
+}
+
+VkResult VKAPI_CALL fake_bind_buffer_memory(VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.bind_buffer_memory_result != VK_SUCCESS) {
+        return g_loader_state.bind_buffer_memory_result;
+    }
+    g_loader_state.buffer_memory[handle_to_u64(buffer)] = handle_to_u64(memory);
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL fake_map_memory(VkDevice, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize, VkMemoryMapFlags,
+                                    void** out_data) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.map_memory_result != VK_SUCCESS) { return g_loader_state.map_memory_result; }
+    if (out_data == nullptr) { return VK_ERROR_INITIALIZATION_FAILED; }
+    const auto it = g_loader_state.host_memories.find(handle_to_u64(memory));
+    if (it == g_loader_state.host_memories.end() || offset > it->second.size()) {
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    *out_data = it->second.data() + offset;
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_unmap_memory(VkDevice, VkDeviceMemory memory) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.unmapped_memories.push_back(handle_to_u64(memory));
+}
+
+VkResult VKAPI_CALL fake_invalidate_mapped_memory_ranges(VkDevice, uint32_t range_count,
+                                                         const VkMappedMemoryRange* ranges) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (g_loader_state.invalidate_result != VK_SUCCESS) { return g_loader_state.invalidate_result; }
+    if (ranges != nullptr) {
+        for (uint32_t i = 0; i < range_count; ++i) {
+            RecordedMemoryRange record;
+            record.memory = handle_to_u64(ranges[i].memory);
+            record.offset = ranges[i].offset;
+            record.size = ranges[i].size;
+            g_loader_state.invalidates.push_back(record);
+        }
+    }
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_cmd_pipeline_barrier(VkCommandBuffer command_buffer, VkPipelineStageFlags src_stage_mask,
+                                          VkPipelineStageFlags dst_stage_mask, VkDependencyFlags, uint32_t memory_count,
+                                          const VkMemoryBarrier* memory_barriers, uint32_t,
+                                          const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    RecordedBarrier record;
+    record.command_buffer = command_buffer;
+    record.src_stage_mask = src_stage_mask;
+    record.dst_stage_mask = dst_stage_mask;
+    if (memory_count != 0 && memory_barriers != nullptr) {
+        record.src_access_mask = memory_barriers[0].srcAccessMask;
+        record.dst_access_mask = memory_barriers[0].dstAccessMask;
+    }
+    g_loader_state.barriers.push_back(record);
+}
+
+void VKAPI_CALL fake_cmd_copy_buffer(VkCommandBuffer command_buffer, VkBuffer source, VkBuffer destination,
+                                     uint32_t region_count, const VkBufferCopy* regions) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    if (regions == nullptr) { return; }
+    for (uint32_t i = 0; i < region_count; ++i) {
+        const VkBufferCopy& region = regions[i];
+        RecordedCopy record;
+        record.command_buffer = command_buffer;
+        record.source = handle_to_u64(source);
+        record.destination = handle_to_u64(destination);
+        record.source_offset = region.srcOffset;
+        record.destination_offset = region.dstOffset;
+        record.size = region.size;
+        g_loader_state.copies.push_back(record);
+        const auto binding = g_loader_state.buffer_memory.find(record.destination);
+        const auto source_bytes = g_loader_state.device_buffers.find(record.source);
+        if (binding == g_loader_state.buffer_memory.end() || source_bytes == g_loader_state.device_buffers.end()) {
+            continue;
+        }
+        const auto destination_bytes = g_loader_state.host_memories.find(binding->second);
+        if (destination_bytes == g_loader_state.host_memories.end()) { continue; }
+        const std::vector<uint8_t>& from = source_bytes->second;
+        std::vector<uint8_t>& to = destination_bytes->second;
+        if (record.source_offset <= from.size() && record.size <= from.size() - record.source_offset &&
+            record.destination_offset <= to.size() && record.size <= to.size() - record.destination_offset) {
+            std::memcpy(to.data() + record.destination_offset, from.data() + record.source_offset,
+                        static_cast<size_t>(record.size));
+        }
+    }
+}
+
 void reset_loader(VkResult wait_result = VK_SUCCESS) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
     g_loader_state.waited_fences.clear();
     g_loader_state.wait_result = wait_result;
+    g_loader_state.create_pool_result = VK_SUCCESS;
+    g_loader_state.allocate_buffers_result = VK_SUCCESS;
+    g_loader_state.create_fence_result = VK_SUCCESS;
+    g_loader_state.create_buffer_result = VK_SUCCESS;
+    g_loader_state.allocate_memory_result = VK_SUCCESS;
+    g_loader_state.bind_buffer_memory_result = VK_SUCCESS;
+    g_loader_state.map_memory_result = VK_SUCCESS;
+    g_loader_state.reset_command_pool_result = VK_SUCCESS;
+    g_loader_state.begin_result = VK_SUCCESS;
+    g_loader_state.end_result = VK_SUCCESS;
+    g_loader_state.reset_fences_result = VK_SUCCESS;
+    g_loader_state.invalidate_result = VK_SUCCESS;
+    g_loader_state.copies.clear();
+    g_loader_state.barriers.clear();
+    g_loader_state.invalidates.clear();
+    g_loader_state.command_pool_resets.clear();
+    g_loader_state.fence_resets.clear();
+    g_loader_state.created_fences.clear();
+    g_loader_state.destroyed_fences.clear();
+    g_loader_state.destroyed_buffers.clear();
+    g_loader_state.freed_memories.clear();
+    g_loader_state.unmapped_memories.clear();
+    g_loader_state.begin_flags.clear();
+    g_loader_state.created_buffers.clear();
+    g_loader_state.allocated_memories.clear();
+    g_loader_state.device_buffers.clear();
+    g_loader_state.host_memories.clear();
+    g_loader_state.buffer_memory.clear();
+    g_loader_state.buffer_sizes.clear();
 }
 
 std::vector<asagiri_vulkan_handle> waited_fences() {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
     return g_loader_state.waited_fences;
+}
+
+std::vector<RecordedCopy> recorded_copies() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.copies;
+}
+
+std::vector<RecordedBarrier> recorded_barriers() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.barriers;
+}
+
+std::vector<RecordedMemoryRange> recorded_invalidates() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.invalidates;
+}
+
+std::vector<asagiri_vulkan_handle> command_pool_resets() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.command_pool_resets;
+}
+
+std::vector<asagiri_vulkan_handle> reset_fences() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.fence_resets;
+}
+
+std::vector<asagiri_vulkan_handle> created_fences() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.created_fences;
+}
+
+std::vector<asagiri_vulkan_handle> destroyed_fences() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.destroyed_fences;
+}
+
+std::vector<asagiri_vulkan_handle> destroyed_buffers() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.destroyed_buffers;
+}
+
+std::vector<asagiri_vulkan_handle> freed_memories() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.freed_memories;
+}
+
+std::vector<asagiri_vulkan_handle> unmapped_memories() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.unmapped_memories;
+}
+
+std::vector<RecordedBufferCreate> created_buffers() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.created_buffers;
+}
+
+std::vector<RecordedMemoryAllocate> allocated_memories() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.allocated_memories;
+}
+
+void set_device_buffer(asagiri_vulkan_handle handle, std::vector<uint8_t> bytes) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.device_buffers[handle] = std::move(bytes);
+}
+
+void set_allocate_memory_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.allocate_memory_result = result;
+}
+
+void set_create_buffer_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.create_buffer_result = result;
+}
+
+void set_map_memory_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.map_memory_result = result;
+}
+
+void set_begin_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.begin_result = result;
 }
 
 struct MemoryFindCall {
@@ -121,6 +520,8 @@ struct TestState {
     std::vector<MemoryFindCall> finds;
     bool find_null = false;
     std::vector<uint8_t> host_buffer = std::vector<uint8_t>(kRangeSize);
+    asagiri_result submit_result = ASAGIRI_RESULT_OK;
+    std::vector<RecordedSubmit> submits;
 };
 
 void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
@@ -149,8 +550,16 @@ void dummy_effect_point(void*, const char*, asagiri_vulkan_handle, const asagiri
 
 void dummy_command_buffers_ready(void*, uint64_t, const asagiri_vulkan_handle*, uint32_t) {}
 
-asagiri_result dummy_submit_readback(void*, asagiri_vulkan_handle, asagiri_vulkan_handle) {
-    return ASAGIRI_RESULT_OK;
+asagiri_result on_submit_readback(void* user_data, asagiri_vulkan_handle command_buffer,
+                                  asagiri_vulkan_handle fence) {
+    TestState* state = static_cast<TestState*>(user_data);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    RecordedSubmit submit;
+    submit.command_buffer = command_buffer;
+    submit.fence = fence;
+    submit.thread = std::this_thread::get_id();
+    state->submits.push_back(submit);
+    return state->submit_result;
 }
 
 void dummy_range_gpu_written(void*, uint64_t, uint64_t) {}
@@ -186,7 +595,7 @@ asagiri_create_info make_create_info(TestState* state) {
     info.callbacks.effect_point = dummy_effect_point;
     info.callbacks.log = on_log;
     info.callbacks.command_buffers_ready = dummy_command_buffers_ready;
-    info.callbacks.submit_readback = dummy_submit_readback;
+    info.callbacks.submit_readback = on_submit_readback;
     info.callbacks.range_gpu_written = dummy_range_gpu_written;
     info.user_data = state;
     return info;
@@ -201,9 +610,11 @@ asagiri_range make_range(uint64_t address, uint64_t length) {
     return range;
 }
 
-asagiri* create_instance(TestState& state) {
+asagiri* create_instance(TestState& state, uint32_t host_memory_coherent = 1u) {
     reset_loader();
     asagiri_create_info info = make_create_info(&state);
+    info.host_memory_type_index = kHostMemoryTypeIndex;
+    info.host_memory_coherent = host_memory_coherent;
     asagiri* instance = nullptr;
     expect_result("create(valid)", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
     expect_true("create(valid) sets instance", instance != nullptr);
@@ -211,26 +622,34 @@ asagiri* create_instance(TestState& state) {
 }
 
 void expect_fields(const char* what, uint64_t got_start, uint64_t got_end, uint32_t got_state, uint64_t got_token,
-                   uint64_t got_fence, uint64_t start, uint64_t end, RangeState state, uint64_t token,
-                   uint64_t fence) {
+                   uint64_t got_fence, asagiri_vulkan_handle got_device_buffer, uint64_t got_device_offset,
+                   uint64_t start, uint64_t end, RangeState state, uint64_t token, uint64_t fence,
+                   asagiri_vulkan_handle device_buffer = 0, uint64_t device_offset = 0) {
     if (got_start != start || got_end != end || got_state != static_cast<uint32_t>(state) ||
-        got_token != token || got_fence != fence) {
+        got_token != token || got_fence != fence || got_device_buffer != device_buffer ||
+        got_device_offset != device_offset) {
         std::fprintf(stderr,
-                     "%s: entry [%llu, %llu) state %u token %llu fence %llu differs from [%llu, %llu) state %u "
-                     "token %llu fence %llu\n",
+                     "%s: entry [%llu, %llu) state %u token %llu fence %llu device buffer %llu offset %llu differs "
+                     "from [%llu, %llu) state %u token %llu fence %llu device buffer %llu offset %llu\n",
                      what, static_cast<unsigned long long>(got_start), static_cast<unsigned long long>(got_end),
                      static_cast<unsigned>(got_state), static_cast<unsigned long long>(got_token),
-                     static_cast<unsigned long long>(got_fence), static_cast<unsigned long long>(start),
+                     static_cast<unsigned long long>(got_fence),
+                     static_cast<unsigned long long>(got_device_buffer),
+                     static_cast<unsigned long long>(got_device_offset), static_cast<unsigned long long>(start),
                      static_cast<unsigned long long>(end), static_cast<unsigned>(state),
-                     static_cast<unsigned long long>(token), static_cast<unsigned long long>(fence));
+                     static_cast<unsigned long long>(token), static_cast<unsigned long long>(fence),
+                     static_cast<unsigned long long>(device_buffer),
+                     static_cast<unsigned long long>(device_offset));
         failures++;
     }
 }
 
 void expect_table_entry(const char* what, const RangeEntry& got, uint64_t start, uint64_t end, RangeState state,
-                        uint64_t token, asagiri_vulkan_handle fence) {
+                        uint64_t token, asagiri_vulkan_handle fence, asagiri_vulkan_handle device_buffer = 0,
+                        uint64_t device_offset = 0) {
     expect_fields(what, got.start, got.end, static_cast<uint32_t>(got.state), got.writer_sync_token, got.writer_fence,
-                  start, end, state, token, fence);
+                  got.device_buffer, got.device_offset, start, end, state, token, fence, device_buffer,
+                  device_offset);
 }
 
 struct EntryView {
@@ -239,6 +658,8 @@ struct EntryView {
     uint32_t state = 0;
     uint64_t writer_sync_token = 0;
     asagiri_vulkan_handle writer_fence = 0;
+    asagiri_vulkan_handle device_buffer = 0;
+    uint64_t device_offset = 0;
 };
 
 std::vector<EntryView> read_entries(asagiri* instance) {
@@ -248,7 +669,7 @@ std::vector<EntryView> read_entries(asagiri* instance) {
     for (size_t i = 0; i < count; ++i) {
         EntryView entry;
         if (!asagiri_test_range_get(instance, i, &entry.start, &entry.end, &entry.state, &entry.writer_sync_token,
-                                    &entry.writer_fence)) {
+                                    &entry.writer_fence, &entry.device_buffer, &entry.device_offset)) {
             expect_true("range entry get", false);
         }
         entries.push_back(entry);
@@ -257,9 +678,10 @@ std::vector<EntryView> read_entries(asagiri* instance) {
 }
 
 void expect_view_entry(const char* what, const EntryView& got, uint64_t start, uint64_t end, RangeState state,
-                       uint64_t token, asagiri_vulkan_handle fence) {
-    expect_fields(what, got.start, got.end, got.state, got.writer_sync_token, got.writer_fence, start, end, state,
-                  token, fence);
+                       uint64_t token, asagiri_vulkan_handle fence, asagiri_vulkan_handle device_buffer = 0,
+                       uint64_t device_offset = 0) {
+    expect_fields(what, got.start, got.end, got.state, got.writer_sync_token, got.writer_fence, got.device_buffer,
+                  got.device_offset, start, end, state, token, fence, device_buffer, device_offset);
 }
 
 void test_interface_contract() {
@@ -300,7 +722,7 @@ void test_interface_contract() {
 
 void test_range_table_split_and_merge() {
     RangeTable table;
-    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA);
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA, 0, 0);
     expect_true("mark_gpu_written makes one entry", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("mark_gpu_written entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
@@ -328,7 +750,7 @@ void test_range_table_split_and_merge() {
                            kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kFenceA);
     }
 
-    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kFenceA);
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kFenceA, 0, 0);
     expect_true("adjacent entries merge back", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("merged entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
@@ -336,8 +758,8 @@ void test_range_table_split_and_merge() {
     }
 
     RangeTable adjacent;
-    adjacent.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB);
-    adjacent.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 2, kFenceB);
+    adjacent.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB, 0, 0);
+    adjacent.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 2, kFenceB, 0, 0);
     expect_true("adjacent same metadata merge", adjacent.entries().size() == 1);
     if (adjacent.entries().size() == 1) {
         expect_table_entry("adjacent merged entry", adjacent.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
@@ -345,14 +767,14 @@ void test_range_table_split_and_merge() {
     }
 
     RangeTable different;
-    different.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB);
-    different.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 3, kFenceA);
+    different.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB, 0, 0);
+    different.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 3, kFenceA, 0, 0);
     expect_true("adjacent different metadata stay split", different.entries().size() == 2);
 }
 
 void test_range_table_read_back_guard() {
     RangeTable table;
-    table.mark_gpu_written(kBaseAddress, kRangeSize, 5, kFenceA);
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 5, kFenceA, 0, 0);
     table.mark_read_back(kBaseAddress, kRangeSize, 4);
     expect_true("older token does not clear",
                 table.entries().size() == 1 && table.entries()[0].state == RangeState::GPU_WRITTEN);
@@ -363,7 +785,7 @@ void test_range_table_read_back_guard() {
                                              table.entries()[0].writer_sync_token == 0 &&
                                              table.entries()[0].writer_fence == 0);
 
-    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 6, kFenceB);
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 6, kFenceB, 0, 0);
     table.mark_read_back(kBaseAddress, kRangeSize, 5);
     const std::vector<RangeEntry>& entries = table.entries();
     expect_true("newer write survives older read-back", entries.size() == 3);
@@ -687,6 +1109,436 @@ void test_concurrent_range_calls() {
     expect_result("destroy after concurrent calls", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+std::vector<uint8_t> make_pattern(size_t size, uint8_t seed) {
+    std::vector<uint8_t> bytes(size);
+    for (size_t i = 0; i < size; ++i) {
+        bytes[i] = static_cast<uint8_t>((i * 131u + static_cast<size_t>(seed) * 17u + 29u) & 0xFFu);
+    }
+    return bytes;
+}
+
+bool bytes_equal(const uint8_t* data, const std::vector<uint8_t>& source, size_t source_offset, size_t length) {
+    if (data == nullptr || source_offset > source.size() || length > source.size() - source_offset) { return false; }
+    for (size_t i = 0; i < length; ++i) {
+        if (data[i] != source[source_offset + i]) { return false; }
+    }
+    return true;
+}
+
+bool all_bytes_equal(const std::vector<uint8_t>& bytes, uint8_t value) {
+    for (uint8_t byte : bytes) {
+        if (byte != value) { return false; }
+    }
+    return true;
+}
+
+void test_range_table_device_buffer_metadata() {
+    RangeTable table;
+    constexpr uint64_t kBufferBase = 0x4000;
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA, kDeviceBufferA, kBufferBase);
+    expect_true("device entry count", table.entries().size() == 1);
+    if (table.entries().size() == 1) {
+        expect_table_entry("device entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
+                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+    }
+    std::vector<RangeEntry> written;
+    table.query_gpu_written(kBaseAddress + kSubOffset, kSubLength, written);
+    expect_true("device query count", written.size() == 1);
+    if (written.size() == 1) {
+        expect_table_entry("device query", written[0], kBaseAddress + kSubOffset,
+                           kBaseAddress + kSubOffset + kSubLength, RangeState::GPU_WRITTEN, 1, kFenceA,
+                           kDeviceBufferA, kBufferBase + kSubOffset);
+    }
+    table.invalidate(kBaseAddress + kSubOffset, kSubLength);
+    expect_true("device invalidate count", table.entries().size() == 3);
+    if (table.entries().size() == 3) {
+        expect_table_entry("device invalidate left", table.entries()[0], kBaseAddress, kBaseAddress + kSubOffset,
+                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+        expect_table_entry("device invalidate middle", table.entries()[1], kBaseAddress + kSubOffset,
+                           kBaseAddress + kSubOffset + kSubLength, RangeState::INVALIDATED, 0, 0, 0, 0);
+        expect_table_entry("device invalidate right", table.entries()[2], kBaseAddress + kSubOffset + kSubLength,
+                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA,
+                           kBufferBase + kSubOffset + kSubLength);
+    }
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kFenceA, kDeviceBufferA,
+                           kBufferBase + kSubOffset);
+    expect_true("device contiguous merge count", table.entries().size() == 1);
+    if (table.entries().size() == 1) {
+        expect_table_entry("device contiguous merge", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
+                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+    }
+    table.mark_read_back(kBaseAddress, kRangeSize, 1);
+    expect_true("device read-back count", table.entries().size() == 1);
+    if (table.entries().size() == 1) {
+        expect_table_entry("device read-back keeps buffer", table.entries()[0], kBaseAddress,
+                           kBaseAddress + kRangeSize, RangeState::CLEAN, 0, 0, kDeviceBufferA, kBufferBase);
+    }
+    RangeTable gap;
+    gap.mark_gpu_written(kBaseAddress, kHalfRange, 1, kFenceA, kDeviceBufferA, kBufferBase);
+    gap.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 1, kFenceA, kDeviceBufferA,
+                         kBufferBase + kHalfRange + 64);
+    expect_true("device non-contiguous stays split", gap.entries().size() == 2);
+}
+
+void test_range_need_read_device_buffer_coherent() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kDeviceOffset + kRangeSize), 3);
+    expect_result("seed coherent device range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 30, kFenceA,
+                                                      kDeviceBufferA, kDeviceOffset),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0);
+    const std::thread::id caller_thread = std::this_thread::get_id();
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("coherent readback", asagiri_range_need_read(instance, &read_range), ASAGIRI_RESULT_OK);
+    expect_true("coherent readback copies exact bytes",
+                bytes_equal(state.host_buffer.data(), source, kDeviceOffset, kRangeSize));
+    const std::vector<RecordedBufferCreate> created = created_buffers();
+    expect_true("coherent creates one staging buffer", created.size() == 1);
+    if (created.size() == 1) {
+        expect_true("staging buffer usage is TRANSFER_DST", created[0].usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        expect_true("staging buffer size is range size", created[0].size == kRangeSize);
+    }
+    const std::vector<RecordedMemoryAllocate> allocations = allocated_memories();
+    expect_true("coherent allocates one staging memory", allocations.size() == 1);
+    if (allocations.size() == 1) {
+        expect_true("staging memory uses create_info type index",
+                    allocations[0].memory_type_index == kHostMemoryTypeIndex);
+    }
+    const std::vector<RecordedCopy> copies = recorded_copies();
+    expect_true("coherent makes one copy", copies.size() == 1);
+    if (copies.size() == 1 && created.size() == 1) {
+        expect_true("copy source is entry device buffer", copies[0].source == kDeviceBufferA);
+        expect_true("copy destination is staging buffer", copies[0].destination == created[0].buffer);
+        expect_true("copy source offset is device_offset", copies[0].source_offset == kDeviceOffset);
+        expect_true("copy destination offset is 0", copies[0].destination_offset == 0);
+        expect_true("copy size is range size", copies[0].size == kRangeSize);
+    }
+    const std::vector<RecordedBarrier> barriers = recorded_barriers();
+    expect_true("coherent makes two barriers", barriers.size() == 2);
+    if (barriers.size() == 2) {
+        expect_true("barrier 0 stage mask",
+                    barriers[0].src_stage_mask == VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+                        barriers[0].dst_stage_mask == VK_PIPELINE_STAGE_TRANSFER_BIT);
+        expect_true("barrier 0 access mask", barriers[0].src_access_mask == VK_ACCESS_MEMORY_WRITE_BIT &&
+                                                 barriers[0].dst_access_mask == VK_ACCESS_TRANSFER_READ_BIT);
+        expect_true("barrier 1 stage mask", barriers[1].src_stage_mask == VK_PIPELINE_STAGE_TRANSFER_BIT &&
+                                                barriers[1].dst_stage_mask == VK_PIPELINE_STAGE_HOST_BIT);
+        expect_true("barrier 1 access mask", barriers[1].src_access_mask == VK_ACCESS_TRANSFER_WRITE_BIT &&
+                                                 barriers[1].dst_access_mask == VK_ACCESS_HOST_READ_BIT);
+    }
+    expect_true("coherent resets command pool once", command_pool_resets().size() == 1);
+    const std::vector<asagiri_vulkan_handle> created_readback_fences = created_fences();
+    expect_true("coherent creates one fence", created_readback_fences.size() == 1);
+    const std::vector<asagiri_vulkan_handle> fence_resets = reset_fences();
+    expect_true("coherent resets readback fence once",
+                created_readback_fences.size() == 1 && fence_resets.size() == 1 &&
+                    fence_resets[0] == created_readback_fences[0]);
+    const std::vector<RecordedSubmit> submits = state.submits;
+    expect_true("coherent calls submit_readback once", submits.size() == 1);
+    if (submits.size() == 1 && created_readback_fences.size() == 1) {
+        expect_true("submit uses readback fence", submits[0].fence == created_readback_fences[0]);
+        expect_true("submit runs on caller thread", submits[0].thread == caller_thread);
+    }
+    const std::vector<asagiri_vulkan_handle> fence_waits = waited_fences();
+    expect_true("coherent waits writer fence and readback fence",
+                fence_waits.size() == 2 && created_readback_fences.size() == 1 && fence_waits[0] == kFenceA &&
+                    fence_waits[1] == created_readback_fences[0]);
+    expect_true("coherent does not invalidate mapped ranges", recorded_invalidates().empty());
+    expect_true("coherent logs no warning", state.warning_count == 0 && state.error_count == 0);
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("coherent marks entry CLEAN", entries.size() == 1 &&
+                                                  entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_result("destroy coherent instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("destroy destroys readback fence",
+                created_readback_fences.size() == 1 && destroyed_fences().size() == 1 &&
+                    destroyed_fences()[0] == created_readback_fences[0]);
+    expect_true("destroy destroys staging resources",
+                destroyed_buffers().size() == 1 && freed_memories().size() == 1 && unmapped_memories().size() == 1);
+}
+
+void test_range_need_read_non_coherent_invalidates() {
+    TestState state;
+    asagiri* instance = create_instance(state, 0u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 4);
+    expect_result("seed non-coherent device range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 31, kFenceB,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("non-coherent readback", asagiri_range_need_read(instance, &read_range), ASAGIRI_RESULT_OK);
+    expect_true("non-coherent readback copies exact bytes", bytes_equal(state.host_buffer.data(), source, 0, kRangeSize));
+    const std::vector<RecordedMemoryRange> invalidates = recorded_invalidates();
+    const std::vector<RecordedMemoryAllocate> allocations = allocated_memories();
+    expect_true("non-coherent invalidates once", invalidates.size() == 1 && allocations.size() == 1);
+    if (invalidates.size() == 1 && allocations.size() == 1) {
+        expect_true("invalidate memory is staging memory", invalidates[0].memory == allocations[0].memory);
+        expect_true("invalidate offset is 0", invalidates[0].offset == 0);
+        expect_true("invalidate size is VK_WHOLE_SIZE", invalidates[0].size == VK_WHOLE_SIZE);
+    }
+    expect_result("destroy non-coherent instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_chunked_copy() {
+    constexpr uint64_t kLargeLength = kDesignReadbackChunkBytes + kSubLength;
+    constexpr uint64_t kPayloadOffset = 64;
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kPayloadOffset + kLargeLength), 5);
+    expect_result("seed chunked device range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kLargeLength, 32, kFenceA,
+                                                      kDeviceBufferA, kPayloadOffset),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(static_cast<size_t>(kLargeLength), 0);
+    asagiri_range read_range = make_range(kBaseAddress, kLargeLength);
+    expect_result("chunked readback", asagiri_range_need_read(instance, &read_range), ASAGIRI_RESULT_OK);
+    const std::vector<RecordedCopy> copies = recorded_copies();
+    expect_true("chunked read makes two copies", copies.size() == 2);
+    if (copies.size() == 2) {
+        expect_true("first chunk size is 16 MiB", copies[0].size == kDesignReadbackChunkBytes);
+        expect_true("first chunk source offset", copies[0].source_offset == kPayloadOffset);
+        expect_true("first chunk destination offset is 0", copies[0].destination_offset == 0);
+        expect_true("second chunk size is remaining bytes", copies[1].size == kSubLength);
+        expect_true("second chunk source offset",
+                    copies[1].source_offset == kPayloadOffset + kDesignReadbackChunkBytes);
+        expect_true("second chunk destination offset is 0", copies[1].destination_offset == 0);
+    }
+    const std::vector<RecordedBufferCreate> created = created_buffers();
+    expect_true("chunked read creates one staging buffer capped at 16 MiB",
+                created.size() == 1 && created[0].size == kDesignReadbackChunkBytes);
+    expect_true("chunked read makes two barrier pairs", recorded_barriers().size() == 4);
+    expect_true("chunked read resets pool twice", command_pool_resets().size() == 2);
+    expect_true("chunked read resets fence twice", reset_fences().size() == 2);
+    expect_true("chunked read submits twice", state.submits.size() == 2);
+    expect_true("chunked read copies exact bytes",
+                bytes_equal(state.host_buffer.data(), source, kPayloadOffset, kLargeLength));
+    expect_result("destroy chunked instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_staging_allocation_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 6);
+    expect_result("seed allocation failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 33, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xFF);
+    set_allocate_memory_result(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("staging allocation failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OUT_OF_MEMORY);
+    expect_true("staging allocation failure logs one error", state.error_count == 1);
+    expect_true("staging allocation failure log names the call",
+                state.last_message.find("vkAllocateMemory") != std::string::npos &&
+                    state.last_message.find("VkResult") != std::string::npos);
+    expect_true("staging allocation failure submits nothing", state.submits.empty());
+    expect_true("staging allocation failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xFF));
+    std::vector<EntryView> entries = read_entries(instance);
+    expect_true("staging allocation failure leaves entry GPU_WRITTEN", entries.size() == 1);
+    if (entries.size() == 1) {
+        expect_view_entry("staging allocation failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
+                          RangeState::GPU_WRITTEN, 33, kFenceA, kDeviceBufferA, 0);
+    }
+    expect_true("staging allocation failure frees partial buffer", destroyed_buffers().size() == 1);
+
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    expect_result("readback after staging allocation failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OK);
+    expect_true("retry after allocation failure copies exact bytes",
+                bytes_equal(state.host_buffer.data(), source, 0, kRangeSize));
+    entries = read_entries(instance);
+    expect_true("retry marks entry CLEAN", entries.size() == 1 &&
+                                               entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_result("destroy allocation failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_map_memory_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 7);
+    expect_result("seed map failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 34, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xEE);
+    set_map_memory_result(VK_ERROR_OUT_OF_HOST_MEMORY);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("staging map failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OUT_OF_MEMORY);
+    expect_true("staging map failure logs one error",
+                state.error_count == 1 && state.last_message.find("vkMapMemory") != std::string::npos);
+    expect_true("staging map failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xEE));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("staging map failure leaves entry GPU_WRITTEN",
+                entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::GPU_WRITTEN));
+    expect_result("destroy map failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_create_buffer_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 11);
+    expect_result("seed create buffer failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 39, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xDD);
+    set_create_buffer_result(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("staging create buffer failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OUT_OF_MEMORY);
+    expect_true("staging create buffer failure logs one error",
+                state.error_count == 1 &&
+                    state.last_message.find("asagiri_range_need_read: vkCreateBuffer failed") != std::string::npos);
+    const std::string expected_vk_result =
+        "VkResult " + std::to_string(static_cast<int>(VK_ERROR_OUT_OF_DEVICE_MEMORY));
+    expect_true("staging create buffer failure logs VkResult",
+                state.last_message.find(expected_vk_result) != std::string::npos);
+    expect_true("staging create buffer failure creates no staging buffer", created_buffers().empty());
+    expect_true("staging create buffer failure allocates no memory", allocated_memories().empty());
+    expect_true("staging create buffer failure submits nothing", state.submits.empty());
+    expect_true("staging create buffer failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xDD));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("staging create buffer failure leaves entry GPU_WRITTEN", entries.size() == 1);
+    if (entries.size() == 1) {
+        expect_view_entry("staging create buffer failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
+                          RangeState::GPU_WRITTEN, 39, kFenceA, kDeviceBufferA, 0);
+    }
+    expect_result("destroy create buffer failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_submit_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 8);
+    expect_result("seed submit failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 35, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xAA);
+    state.submit_result = ASAGIRI_RESULT_UNSUPPORTED;
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("submit_readback failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("submit_readback failure calls callback once", state.submits.size() == 1);
+    expect_true("submit_readback failure logs one error",
+                state.error_count == 1 && state.last_message.find("submit_readback") != std::string::npos);
+    expect_true("submit_readback failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xAA));
+    expect_true("submit_readback failure does not wait on readback fence", waited_fences().size() == 1);
+    expect_true("submit_readback failure does not invalidate", recorded_invalidates().empty());
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("submit_readback failure leaves entry GPU_WRITTEN", entries.size() == 1);
+    if (entries.size() == 1) {
+        expect_view_entry("submit_readback failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
+                          RangeState::GPU_WRITTEN, 35, kFenceA, kDeviceBufferA, 0);
+    }
+    state.submit_result = ASAGIRI_RESULT_OK;
+    expect_result("destroy submit failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_begin_command_buffer_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 9);
+    expect_result("seed begin failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 36, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xCC);
+    set_begin_result(VK_ERROR_DEVICE_LOST);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("vkBeginCommandBuffer failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("vkBeginCommandBuffer failure logs one error",
+                state.error_count == 1 && state.last_message.find("vkBeginCommandBuffer") != std::string::npos);
+    expect_true("vkBeginCommandBuffer failure submits nothing", state.submits.empty());
+    expect_true("vkBeginCommandBuffer failure records no copy", recorded_copies().empty());
+    expect_true("vkBeginCommandBuffer failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xCC));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("vkBeginCommandBuffer failure leaves entry GPU_WRITTEN",
+                entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::GPU_WRITTEN));
+    expect_result("destroy begin failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_null_device_buffer_skips_copy() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    expect_result("seed null device buffer range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 37, kFenceA, 0, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    state.host_buffer.assign(kRangeSize, 0x5A);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("null device buffer read", asagiri_range_need_read(instance, &read_range), ASAGIRI_RESULT_OK);
+    expect_true("null device buffer makes no copy", recorded_copies().empty());
+    expect_true("null device buffer creates no staging buffer", created_buffers().empty());
+    expect_true("null device buffer allocates no memory", allocated_memories().empty());
+    expect_true("null device buffer submits nothing", state.submits.empty());
+    expect_true("null device buffer resets no command pool", command_pool_resets().empty());
+    expect_true("null device buffer invalidates nothing", recorded_invalidates().empty());
+    expect_true("null device buffer leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0x5A));
+    const std::vector<asagiri_vulkan_handle> fence_waits = waited_fences();
+    expect_true("null device buffer waits writer fence only", fence_waits.size() == 1 && fence_waits[0] == kFenceA);
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("null device buffer marks entry CLEAN", entries.size() == 1 &&
+                                                           entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_result("destroy null device buffer instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_flush_all_copies_device_buffer() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 10);
+    expect_result("seed flush-all device range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 38, kFenceB,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0);
+    asagiri_range all = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+    expect_result("flush-all device readback", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
+    const std::vector<RecordedCopy> copies = recorded_copies();
+    expect_true("flush-all makes one device copy",
+                copies.size() == 1 && copies[0].source == kDeviceBufferA && copies[0].size == kRangeSize);
+    expect_true("flush-all calls submit_readback", state.submits.size() == 1);
+    expect_true("flush-all copies exact bytes", bytes_equal(state.host_buffer.data(), source, 0, kRangeSize));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("flush-all marks device entry CLEAN",
+                entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_result("destroy flush-all device instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 } // namespace
 
 VulkanLoader::~VulkanLoader() {}
@@ -701,6 +1553,21 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
     beginCommandBuffer = fake_begin_command_buffer;
     endCommandBuffer = fake_end_command_buffer;
     waitForFences = fake_wait_for_fences;
+    resetCommandPool = fake_reset_command_pool;
+    createBuffer = fake_create_buffer;
+    destroyBuffer = fake_destroy_buffer;
+    getBufferMemoryRequirements = fake_get_buffer_memory_requirements;
+    allocateMemory = fake_allocate_memory;
+    freeMemory = fake_free_memory;
+    bindBufferMemory = fake_bind_buffer_memory;
+    mapMemory = fake_map_memory;
+    unmapMemory = fake_unmap_memory;
+    invalidateMappedMemoryRanges = fake_invalidate_mapped_memory_ranges;
+    cmdCopyBuffer = fake_cmd_copy_buffer;
+    cmdPipelineBarrier = fake_cmd_pipeline_barrier;
+    createFence = fake_create_fence;
+    destroyFence = fake_destroy_fence;
+    resetFences = fake_reset_fences;
     return true;
 }
 
@@ -717,5 +1584,16 @@ int main() {
     test_range_need_write_flush_all_sentinel();
     test_range_need_read_wait_failure_keeps_range();
     test_concurrent_range_calls();
+    test_range_table_device_buffer_metadata();
+    test_range_need_read_device_buffer_coherent();
+    test_range_need_read_non_coherent_invalidates();
+    test_range_need_read_chunked_copy();
+    test_range_need_read_staging_allocation_failure();
+    test_range_need_read_map_memory_failure();
+    test_range_need_read_create_buffer_failure();
+    test_range_need_read_submit_failure();
+    test_range_need_read_begin_command_buffer_failure();
+    test_range_need_read_null_device_buffer_skips_copy();
+    test_range_need_read_flush_all_copies_device_buffer();
     return failures == 0 ? 0 : 1;
 }
