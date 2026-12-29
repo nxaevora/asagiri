@@ -490,6 +490,11 @@ void set_allocate_memory_result(VkResult result) {
     g_loader_state.allocate_memory_result = result;
 }
 
+void set_create_buffer_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.create_buffer_result = result;
+}
+
 void set_map_memory_result(VkResult result) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
     g_loader_state.map_memory_result = result;
@@ -1388,6 +1393,42 @@ void test_range_need_read_map_memory_failure() {
     expect_result("destroy map failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_range_need_read_create_buffer_failure() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(kRangeSize, 11);
+    expect_result("seed create buffer failure range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 39, kFenceA,
+                                                      kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xDD);
+    set_create_buffer_result(VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("staging create buffer failure", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OUT_OF_MEMORY);
+    expect_true("staging create buffer failure logs one error",
+                state.error_count == 1 &&
+                    state.last_message.find("asagiri_range_need_read: vkCreateBuffer failed") != std::string::npos);
+    const std::string expected_vk_result =
+        "VkResult " + std::to_string(static_cast<int>(VK_ERROR_OUT_OF_DEVICE_MEMORY));
+    expect_true("staging create buffer failure logs VkResult",
+                state.last_message.find(expected_vk_result) != std::string::npos);
+    expect_true("staging create buffer failure creates no staging buffer", created_buffers().empty());
+    expect_true("staging create buffer failure allocates no memory", allocated_memories().empty());
+    expect_true("staging create buffer failure submits nothing", state.submits.empty());
+    expect_true("staging create buffer failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xDD));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("staging create buffer failure leaves entry GPU_WRITTEN", entries.size() == 1);
+    if (entries.size() == 1) {
+        expect_view_entry("staging create buffer failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
+                          RangeState::GPU_WRITTEN, 39, kFenceA, kDeviceBufferA, 0);
+    }
+    expect_result("destroy create buffer failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 void test_range_need_read_submit_failure() {
     TestState state;
     asagiri* instance = create_instance(state, 1u);
@@ -1549,6 +1590,7 @@ int main() {
     test_range_need_read_chunked_copy();
     test_range_need_read_staging_allocation_failure();
     test_range_need_read_map_memory_failure();
+    test_range_need_read_create_buffer_failure();
     test_range_need_read_submit_failure();
     test_range_need_read_begin_command_buffer_failure();
     test_range_need_read_null_device_buffer_skips_copy();
