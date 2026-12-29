@@ -16,14 +16,19 @@ endif()
 
 option(ASAGIRI_BUILD_TESTS "Build the Asagiri host tests" ON)
 
-include(FetchContent)
-FetchContent_Declare(
-    vulkan_headers
-    URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.365.tar.gz
-    URL_HASH SHA256=ed832b3292cce324ebba6522fd2d3004bf1b797fa49bfbcad0b302ff23d56abc
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
-FetchContent_MakeAvailable(vulkan_headers)
+# Vulkan-Headers is fetched only when the parent project does not already
+# provide the Vulkan::Headers target (for example the NXAevora engine, which
+# adds Vulkan-Headers through CPM before add_subdirectory).
+if(NOT TARGET Vulkan::Headers)
+    include(FetchContent)
+    FetchContent_Declare(
+        vulkan_headers
+        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.365.tar.gz
+        URL_HASH SHA256=ed832b3292cce324ebba6522fd2d3004bf1b797fa49bfbcad0b302ff23d56abc
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(vulkan_headers)
+endif()
 
 find_package(Threads REQUIRED)
 
