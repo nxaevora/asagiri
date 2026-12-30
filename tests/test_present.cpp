@@ -4,6 +4,8 @@
 #include "record_counts.h"
 
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 
@@ -20,6 +22,53 @@ Words clear(uint32_t color) {
             color & 4 ? one : 0, one};
 }
 
+constexpr auto name = "present:00000000000abcde:00000001";
+asagiri_target early{};
+
+void ready(void* data, uint64_t token, const asagiri_vulkan_handle* buffers, uint32_t count) {
+    auto& f = *static_cast<Fixture*>(data);
+    if (early.name) {
+        // Acquire before even queuing the producer, when its fence cannot have signaled yet.
+        const auto result = asagiri_target_acquire(f.instance, &early);
+        if (count ? result != ASAGIRI_RESULT_OK || !early.image || early.semaphore != render_test::handle_to_u64(f.signal)
+                  : result != ASAGIRI_RESULT_UNSUPPORTED) {
+            std::fprintf(stderr, "unexpected present lease at command handoff\n");
+            std::abort();
+        }
+    }
+    Fixture::ready(data, token, buffers, count);
+}
+
+bool early_present(Fixture& f, bool fail) {
+    auto& vk = asagiri_test_loader(f.instance);
+    if (fail) { vk.endCommandBuffer = [](VkCommandBuffer) { return VK_ERROR_OUT_OF_HOST_MEMORY; }; }
+    if (vk.resetFences(f.ctx.device, 1, &f.fence) != VK_SUCCESS) { return false; }
+    f.ctx.vk.destroySemaphore(f.ctx.device, f.signal, nullptr);
+    f.signal = VK_NULL_HANDLE;
+    VkSemaphoreCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    if (f.ctx.vk.createSemaphore(f.ctx.device, &info, nullptr, &f.signal) != VK_SUCCESS) { return false; }
+    early = {};
+    early.size = sizeof(early);
+    early.version = ASAGIRI_INTERFACE_VERSION;
+    early.name = name;
+    const auto signal = render_test::handle_to_u64(f.signal);
+    const asagiri_submission_target target{sizeof(target), early.version, name, VK_IMAGE_LAYOUT_UNDEFINED,
+                                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    asagiri_submission submit{};
+    submit.size = sizeof(submit);
+    submit.version = early.version;
+    submit.sync_token = submit.frame_number = ++f.serial;
+    submit.completion_fence = render_test::handle_to_u64(f.fence);
+    submit.signal_semaphores = &signal;
+    submit.targets = &target;
+    submit.signal_semaphore_count = submit.target_count = submit.is_frame_last = 1;
+    if (asagiri_submission_submit(f.instance, &submit, nullptr) != ASAGIRI_RESULT_OK) { return false; }
+    asagiri_test_wait_retired(f.instance);
+    if (f.frame != f.serial || f.done != f.serial || f.ready_count != unsigned(!fail)) { return false; }
+    return fail || asagiri_target_release(f.instance, &early) == ASAGIRI_RESULT_OK;
+}
+
 bool matches(const Fixture& f, uint32_t color) {
     if (f.pixels.size() != kWidth * kHeight * 4) { return false; }
     for (size_t i = 0; i < f.pixels.size(); ++i) {
@@ -31,7 +80,7 @@ bool matches(const Fixture& f, uint32_t color) {
 
 int main() {
     Fixture f;
-    if (!f.init()) { return 1; }
+    if (!f.init(nullptr, ready)) { return 1; }
     auto& rt = f.textures[kAddress];
     rt.size = sizeof(rt);
     rt.version = ASAGIRI_INTERFACE_VERSION;
@@ -93,8 +142,13 @@ int main() {
     asagiri_target target{};
     target.size = sizeof(target);
     target.version = ASAGIRI_INTERFACE_VERSION;
-    target.name = "present:00000000000abcde:00000001";
+    target.name = name;
     if (asagiri_target_acquire(f.instance, &target) != ASAGIRI_RESULT_UNSUPPORTED ||
         asagiri_target_release(f.instance, &target) != ASAGIRI_RESULT_UNSUPPORTED) { return 8; }
+    render_test::count<&render_test::RecordCounts::images>(asagiri_test_loader(f.instance).createImage);
+    for (unsigned i = 0; i < 6; ++i) {
+        if (!early_present(f, false) || render_test::counts.images) { return 14; }
+    }
+    if (!early_present(f, true)) { return 15; }
     return 0;
 }

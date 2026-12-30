@@ -930,6 +930,7 @@ void asagiri_thread_main(asagiri* instance) {
                 instance->stream_pool[instance->pooled++] = std::move(stream);
             }
         }
+        if (recorded && snapshot.command_buffer) { instance->backend.publish(*snapshot.batch); }
         // An empty handoff still signals the engine fence on a recording failure.
         instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token,
             snapshot.command_buffer ? &snapshot.command_buffer : nullptr, snapshot.command_buffer ? 1 : 0);
@@ -972,7 +973,6 @@ void completion_thread_main(asagiri* instance) {
         }
         instance->backend.staging.reclaim(snapshot.batch->plan.serial, wait_result == VK_SUCCESS);
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
-        if (wait_result == VK_SUCCESS && snapshot.command_buffer) { instance->backend.publish(*snapshot.batch); }
         const bool pooled = snapshot.slot_id != kNoSlot;
         // An unconfirmed command buffer must keep every resource it references.
         if (pooled && wait_result != VK_SUCCESS) {
