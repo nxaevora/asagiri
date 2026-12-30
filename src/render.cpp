@@ -58,7 +58,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         const auto& d = std::get<asagiri_op::Dispatch>(op.value);
         if (!d.x || !d.y || !d.z) { return true; }
         VkPipeline pipeline{};
-        auto& stage = work.stages.front();
+        auto& stage = work.stages.view(batch.stages).front();
         if (!shaders_.specialize(stage.shader, stage.interface_key, error) ||
             !shaders_.compute_pipeline(stage.shader, layout, pipeline, error)) { return false; }
         bool read_only = false;
@@ -118,7 +118,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     if (draw) {
         // ABI v3 shader_get has no draw state. Match the interface to the consumed
         // attributes and the actual attachment slots, including holes in the MRT.
-        for (auto& stage : work.stages) {
+        for (auto& stage : work.stages.view(batch.stages)) {
             auto& shader = stage.shader;
             auto key = stage.interface_key;
             auto classify = [&](uint32_t slot, VkFormat format) {
@@ -167,8 +167,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             VkBuffer vertex = batch.zero.buffer;
             VkDeviceSize offset = batch.zero.offset + 65504;
             if (slot != 16) {
-                for (const auto& b : state.bindings.buffers) {
-                    if (b.kind != 2 || b.slot != bindings.source[slot] || !b.size) { continue; }
+                if (const auto* binding = state.bindings.find_buffer(2, 0, bindings.source[slot])) {
+                    const auto& b = *binding;
                     const auto buffer = buffers.resolve({b.addr, b.size});
                     if (!buffer) { error = "missing vertex stream"; return false; }
                     vertex = buffer->buffer;
@@ -177,7 +177,6 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                         !scale_vertex(batch, cb, bindings.scale[slot], b.size, vertex, offset, error)) {
                         return false;
                     }
-                    break;
                 }
             }
             vk_->cmdBindVertexBuffers(cb, slot, 1, &vertex, &offset);

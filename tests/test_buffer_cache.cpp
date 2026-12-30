@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "render_fixture.h"
+#include "buffer_cache.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -149,6 +150,129 @@ void sparse_copy() {
     }
 }
 
+void subpages(Fixture& f) {
+    constexpr uint32_t page = 0x100000, dst = 0x110000;
+    auto& src = f.memory[page];
+    src.assign(4096, 0x29);
+    f.memory[dst].resize(4096);
+    auto run = [&](unsigned offset) {
+        List list;
+        copy(list, page + offset, dst, 256);
+        check(f.submit(list), "subpage copy");
+        read(f, dst, 256);
+        check(std::equal(src.begin() + offset, src.begin() + offset + 256, f.memory[dst].begin()), "page contents");
+    };
+    run(0);
+    run(256);
+    src[300] ^= 0xff;
+    run(256);
+
+    List list;
+    append(list, kNvnOpClearBuffer, {page, 0, 64, 0, 0x76543210, 0});
+    check(f.submit(list), "publish neighboring GPU write");
+    run(256);
+    read(f, page, 64);
+    check(get<uint32_t>(f, page) == 0x76543210, "subpage staging preserved GPU neighbor");
+
+    f.split = true;
+    src.resize(2048);
+    list.clear();
+    copy(list, page + 2048, dst, 256);
+    check(f.submit(list), "sparse upper half");
+    read(f, dst, 256);
+    check(std::all_of(f.memory[dst].begin(), f.memory[dst].begin() + 256, [](auto v) { return !v; }), "hole");
+    f.split = false;
+}
+
+// Count recorded copy regions and transfer dependencies independently of the driver.
+void staging(Fixture& f) {
+    using namespace asagiri_res;
+    auto& vk = f.ctx.vk.loader;
+    DeviceMemoryAllocator mem;
+    mem.init(f.ctx.device, &vk, f.host_type, false);
+    StagingRing ring;
+    ring.init(f.ctx.device, &vk, &mem);
+    BufferCache cache;
+    cache.init(f.ctx.device, &vk, &mem, &ring);
+    asagiri_callbacks callbacks{};
+    callbacks.memory_find = Fixture::find;
+    constexpr uint32_t base = 0x200000;
+    auto& src = f.memory[base];
+    src.assign(4096 * 64, 7);
+    std::string error;
+    auto stage = [&](BufferPlan& plan, unsigned offset) {
+        check(cache.stage(plan, {base + offset, 256}, "UBO", callbacks, &f, error), "stage UBO");
+    };
+    static unsigned transfers = 0, barriers = 0, regions = 0;
+    static const auto copy = vk.cmdCopyBuffer;
+    static const auto barrier = vk.cmdPipelineBarrier;
+    vk.cmdCopyBuffer = [](VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t count, const VkBufferCopy* list) {
+        ++transfers;
+        regions += count;
+        copy(cb, src, dst, count, list);
+    };
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags from, VkPipelineStageFlags to,
+                               VkDependencyFlags flags, uint32_t count, const VkMemoryBarrier* b, uint32_t nb,
+                               const VkBufferMemoryBarrier* buffers, uint32_t ni, const VkImageMemoryBarrier* images) {
+        if (from == VK_PIPELINE_STAGE_TRANSFER_BIT && (to & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) && count == 1 &&
+            b->srcAccessMask == VK_ACCESS_TRANSFER_WRITE_BIT && (b->dstAccessMask & VK_ACCESS_SHADER_READ_BIT)) {
+            ++barriers;
+        }
+        barrier(cb, from, to, flags, count, b, nb, buffers, ni, images);
+    };
+    VkCommandPoolCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    info.queueFamilyIndex = f.ctx.queueFamily;
+    VkCommandPool pool{};
+    check(vk.createCommandPool(f.ctx.device, &info, nullptr, &pool) == VK_SUCCESS, "upload pool");
+    VkCommandBufferAllocateInfo alloc{};
+    alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    alloc.commandPool = pool;
+    alloc.commandBufferCount = 1;
+    VkCommandBuffer cb{};
+    check(vk.allocateCommandBuffers(f.ctx.device, &alloc, &cb) == VK_SUCCESS, "upload command buffer");
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    check(vk.beginCommandBuffer(cb, &begin) == VK_SUCCESS, "begin uploads");
+    BufferPlan first;
+    first.serial = 1;
+    for (unsigned i = 0; i < 64; ++i) { stage(first, i * 4096); }
+    check(first.uploads.size() == 64 && ring.flush_submission(first.serial, error) &&
+          cache.upload(first, cb, error), "64 dirty pages");
+    vk.cmdCopyBuffer = copy;
+    vk.cmdPipelineBarrier = barrier;
+    // The immediate transfer read makes a missing upload dependency visible to sync validation.
+    auto dst = cache.scratch(first, 4096, error);
+    auto uploaded = cache.resolve({base, 4096});
+    check(dst && uploaded, "upload buffers");
+    const VkBufferCopy read{0, 0, 4096};
+    copy(cb, uploaded->buffer, dst->buffer, 1, &read);
+    check(vk.endCommandBuffer(cb) == VK_SUCCESS, "end uploads");
+    VkSubmitInfo submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &cb;
+    check(f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+          f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "submit uploads");
+    vk.destroyCommandPool(f.ctx.device, pool, nullptr);
+    check(transfers == 4 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
+    cache.finish(first, true);
+    cache.commit(first);
+    BufferPlan second;
+    second.serial = 2;
+    stage(second, 256);
+    check(second.uploads.empty(), "sibling reuses full page");
+    src[300]++;
+    BufferPlan third;
+    third.serial = 3;
+    stage(third, 256);
+    stage(third, 512);
+    check(third.uploads.size() == 1 && third.uploads[0].source.size == 4096, "changed page staged once");
+    check(third.write({base, 64}, error), "mark partial GPU write");
+    stage(third, 768);
+    check(third.uploads.size() == 2 && third.uploads.back().source.size == 256, "write invalidates staged page");
+}
+
 void counters(Fixture& f) {
     constexpr uint32_t base = 0x50000;
     constexpr uint32_t value = 0x60004;
@@ -239,4 +363,6 @@ int main() {
     transfers(f);
     counters(f);
     events(f);
+    subpages(f);
+    staging(f);
 }

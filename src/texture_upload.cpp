@@ -65,7 +65,7 @@ struct GuestImage {
 };
 
 bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user, StagingRing& ring,
-                 uint64_t serial, std::vector<UploadLevel>& out, std::string& error) {
+                 uint64_t serial, auto&& append, std::string& error) {
     using namespace asagiri_bl;
     const auto& f = src.format;
     const auto max_dim = std::max({src.width, src.height, src.depth});
@@ -147,7 +147,7 @@ bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user,
                     }
                 }
             }
-            out.push_back({slice, {level.width, level.height, level.depth}, mip, layer});
+            append(UploadLevel{slice, {level.width, level.height, level.depth}, mip, layer});
         }
     }
     return true;
@@ -155,11 +155,11 @@ bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user,
 
 } // namespace
 
-bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, std::vector<UploadLevel>& out,
+bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out,
                              std::string& error) {
     if (!pin(batch, id, error)) { return false; }
     const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
-    if (batch.rendered.contains(desc.address) || textures_.initialized(desc, id.generation)) { return true; }
+    if (batch.was_rendered(desc.address) || textures_.initialized(desc, id.generation)) { return true; }
     const bool volume = desc.target == 2;
     const bool cube = desc.target == 8 || desc.target == 9;
     const uint32_t layers = volume ? 1 : std::max(cube ? 6u : 1u, desc.depth);
@@ -167,7 +167,8 @@ bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, std::ve
                          desc.target == 0 || desc.target == 3 ? 1 : desc.height, volume ? desc.depth : 1,
                          std::max(1u, desc.levels), layers, desc.linear_stride, desc.tile_y, desc.tile_z,
                          map_nvn_format(desc.format, true)};
-    return stage_image(src, callbacks_, user_, staging, batch.plan.serial, out, error);
+    return stage_image(src, callbacks_, user_, staging, batch.plan.serial,
+                       [&](UploadLevel level) { out.append(batch.upload_levels) = level; }, error);
 }
 
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
@@ -210,7 +211,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     sample.srgb = t.srgb && srgb_convert(tsc.data());
     sample.sampler = decode_tsc(tsc.data(), sample.raw || t.reads_stencil ? FormatKind::Uint : format.kind,
                                 sample.shadow);
-    if (batch.rendered.contains(t.gva) || textures_.initialized(t)) { return true; }
+    if (batch.was_rendered(t.gva) || textures_.initialized(t)) { return true; }
     if (auto it = batch.uploads.find(tic); it != batch.uploads.end()) {
         sample.upload = it->second;
         return true;
@@ -219,7 +220,8 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     const GuestImage src{t.gva, 0, 0, t.width, t.height, volume ? t.depth : 1, t.levels, volume ? 1 : t.depth,
                          t.pitch, t.tile_y, t.tile_z, format};
     auto upload = std::make_shared<std::vector<UploadLevel>>();
-    if (!stage_image(src, callbacks_, user_, staging, batch.plan.serial, *upload, error)) { return false; }
+    if (!stage_image(src, callbacks_, user_, staging, batch.plan.serial,
+                     [&](UploadLevel level) { upload->push_back(level); }, error)) { return false; }
     sample.upload = upload;
     batch.uploads.emplace(tic, std::move(upload));
     return true;
@@ -229,7 +231,7 @@ namespace {
 
 template <typename Transition>
 bool record_upload(const VulkanLoader& vk, VkCommandBuffer cb, const Image& image,
-                   const std::vector<UploadLevel>& upload, uint32_t base_layer, Transition transition,
+                   std::span<const UploadLevel> upload, uint32_t base_layer, Transition transition,
                    std::string& error) {
     constexpr auto layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     for (const auto& level : upload) {
@@ -268,7 +270,7 @@ bool record_upload(const VulkanLoader& vk, VkCommandBuffer cb, const Image& imag
 } // namespace
 
 bool Backend::upload_image(Batch& batch, VkCommandBuffer cb, const Image& image,
-                           const std::vector<UploadLevel>& upload, std::string& error) {
+                           std::span<const UploadLevel> upload, std::string& error) {
     if (!image) { return fail(error, "missing upload destination"); }
     if (upload.empty()) { return true; }
     batch.images.push_back(image);

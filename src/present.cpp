@@ -13,7 +13,7 @@ bool Backend::display(Batch& batch, VkCommandBuffer cb, std::string& error) {
         error = "invalid display surface";
         return false;
     }
-    if (!upload_image(batch, cb, source, batch.display_upload, error)) { return false; }
+    if (!upload_image(batch, cb, source, batch.display_upload.view(batch.upload_levels), error)) { return false; }
     if (source->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
         error = "uninitialized display surface";
         return false;

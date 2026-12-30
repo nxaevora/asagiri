@@ -33,6 +33,15 @@ inline constexpr uint32_t kDrawKindArraysInstanced = 1;
 inline constexpr uint32_t kDrawKindIndexed = 2;
 inline constexpr uint32_t kDrawKindBaseVertex = 3;
 inline constexpr uint32_t kDrawKindIndexedInstanced = 4;
+inline constexpr uint32_t kDirtyProgram = 1u << 0;
+inline constexpr uint32_t kDirtyTargets = 1u << 1;
+inline constexpr uint32_t kDirtyVertexLayout = 1u << 2;
+inline constexpr uint32_t kDirtyFixedState = 1u << 3;
+inline constexpr uint32_t kDirtyDynamicState = 1u << 4;
+inline constexpr uint32_t kDirtyBuffers = 1u << 5;
+inline constexpr uint32_t kDirtyDescriptors = 1u << 6;
+inline constexpr uint32_t kDirtyAll = kDirtyProgram | kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState |
+                                      kDirtyDynamicState | kDirtyBuffers | kDirtyDescriptors;
 
 inline bool instanced(const asagiri_op::Draw& d) {
     return d.kind == kDrawKindArraysInstanced || d.kind == kDrawKindIndexedInstanced;
@@ -110,14 +119,36 @@ struct ProgramBinding {
     uint32_t generation = 0;
 };
 
+struct HotBufferSlot {
+    uint64_t addr = 0;
+    uint64_t size = 0;
+};
+
 struct BindingTable {
     asagiri_op::Pool texture_pool;
     asagiri_op::Pool sampler_pool;
-    std::vector<ImageBinding> images;
-    std::vector<BufferBinding> buffers;
-    std::vector<TextureBinding> textures;
+    HotBufferSlot ubo[asagiri_op::kMaxProgramStages][16]{};
+    HotBufferSlot ssbo[asagiri_op::kMaxProgramStages][16]{};
+    HotBufferSlot vb[asagiri_op::kMaxVertexStreams]{};
+    HotBufferSlot xfb[asagiri_op::kMaxXfbStreams]{};
+    uint16_t ubo_mask[asagiri_op::kMaxProgramStages]{};
+    uint16_t ssbo_mask[asagiri_op::kMaxProgramStages]{};
+    uint16_t vb_mask = 0;
+    uint8_t xfb_mask = 0;
+    uint32_t image_bound_mask[asagiri_op::kMaxProgramStages]{};
+    uint32_t image_bound_high[asagiri_op::kMaxProgramStages][3]{};
     ProgramBinding active_program[asagiri_op::kMaxProgramStages] = {};
     uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
+
+    void set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size);
+    void set_buffer(const BufferBinding& b) { set_buffer(b.kind, b.stage, b.slot, b.addr, b.size); }
+    const HotBufferSlot* find_buffer(uint32_t kind, uint32_t stage, uint32_t slot) const;
+    bool image_bound(uint32_t stage, uint32_t slot) const;
+
+    // Only the legacy list recorder retains the original native binding metadata.
+    std::vector<BufferBinding> extra_buffers;
+    std::vector<TextureBinding> textures;
+    std::vector<ImageBinding> images;
 };
 
 struct ClearColorIntent {
@@ -146,6 +177,7 @@ struct ViewportState {
 
 // Host-owned recording state. The recorder never writes to game memory.
 struct VkRecordState {
+    uint32_t dirty_mask = kDirtyAll;
     PipelineKey pipeline;
     FramebufferKey framebuffer;
     BindingTable bindings;
@@ -218,6 +250,6 @@ VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagi
 // Records decoded ops into context.command_buffer. On error, logs one line and leaves state and the command buffer
 // unchanged (the whole list is validated before any op is applied).
 VkRecordResult record_command_list(const VkRecordContext& context, VkRecordState& state,
-                                   const asagiri_op::DecodedOp* ops, size_t op_count);
+                                   const asagiri_op::DecodedOp* ops, size_t op_count, bool legacy = true);
 
 } // namespace asagiri_vk

@@ -201,8 +201,7 @@ bool copy_region(const VulkanLoader& vk, VkCommandBuffer cb, const TextureImage&
 
 } // namespace
 
-bool Backend::transfer(Batch& batch, VkCommandBuffer cb, const Op& op, std::string& error) {
-    auto& work = batch.work.at(&op);
+bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error) {
     auto desc = [&](const Target& t) -> const asagiri_texture_desc& {
         return std::get<asagiri_texture_desc>(*batch.objects.at(identity(t)));
     };
@@ -219,7 +218,7 @@ bool Backend::transfer(Batch& batch, VkCommandBuffer cb, const Op& op, std::stri
         const bool color = aspects == VK_IMAGE_ASPECT_COLOR_BIT;
         const bool complete = color ? (clear.mask & 15) == 15 : aspects == img->format.aspect;
         if (!r.full() || !complete || img->samples != VK_SAMPLE_COUNT_1_BIT) {
-            if (!work.dst_upload.empty() && !upload_image(batch, cb, img, work.dst_upload, error)) { return false; }
+            if (!work.dst_upload.empty() && !upload_image(batch, cb, img, work.dst_upload.view(batch.upload_levels), error)) { return false; }
             const auto layout = color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
             if (!move(batch, cb, img, r.view, layout, error)) { return false; }
@@ -249,9 +248,9 @@ bool Backend::transfer(Batch& batch, VkCommandBuffer cb, const Op& op, std::stri
     if (!region(*src, copy.src, desc(copy.src).target, copy.src_region, from, error) ||
         !region(*dst, copy.dst, desc(copy.dst).target, copy.dst_region, to, error)) { return false; }
     if (from.empty() || to.empty()) { return true; }
-    if (!upload_image(batch, cb, src, work.upload, error)) { return false; }
+    if (!upload_image(batch, cb, src, work.upload.view(batch.upload_levels), error)) { return false; }
     if (!to.full() && !work.dst_upload.empty() &&
-        !upload_image(batch, cb, dst, work.dst_upload, error)) { return false; }
+        !upload_image(batch, cb, dst, work.dst_upload.view(batch.upload_levels), error)) { return false; }
     if (!move(batch, cb, src, from.view, kSrc, error)) { return false; }
     if (src == dst) {
         // GENERAL alone cannot legalize overlapping copy regions. Pin a snapshot through the batch fence.

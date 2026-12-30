@@ -2,6 +2,8 @@
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
 
+#include <bit>
+
 #include <algorithm>
 #include <cstring>
 
@@ -93,12 +95,19 @@ bool Backend::pin(Batch& batch, asagiri_objects::Identity id, std::string& error
     return true;
 }
 
-bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::string& error) {
+bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
+                      const DecodedStream& stream, std::string& error) {
+    Op op;
+    compact.expand(stream, op);
+    auto add_work = [&]() -> Work& {
+        compact.work_index = uint32_t(batch.work.size());
+        return batch.work.emplace_back();
+    };
     auto& state = candidate.state;
     if (no_work(state, op)) { return true; }
     if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
     if (op.code == kNvnOpTransformFeedback) {
-        return prepare_feedback(batch, candidate, batch.work[&op], std::get<TransformFeedback>(op.value), error);
+        return prepare_feedback(batch, candidate, add_work(), std::get<TransformFeedback>(op.value), error);
     }
     if (op.code == kNvnOpBindBuffer) {
         const auto& binding = std::get<BindBuffer>(op.value);
@@ -111,11 +120,11 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         if (program.stage_mask & 1) { candidate.feedback_stride = feedback_stride(program); }
     }
     if (buffer_op(op.code)) {
-        return prepare_buffer_op(op, candidate.counters, batch.work[&op].buffer, buffers, batch.plan,
+        return prepare_buffer_op(op, candidate.counters, add_work().buffer, buffers, batch.plan,
                                  batch.objects, callbacks_, user_, error);
     }
     if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
-        auto& work = batch.work[&op];
+        auto& work = add_work();
         const auto* copy = std::get_if<CopyTexture>(&op.value);
         const auto& dest = copy ? copy->dst : std::get<ClearTexture>(op.value).target;
         const auto* region = copy ? copy->dst_region : std::get<ClearTexture>(op.value).region;
@@ -128,11 +137,11 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
              region[5] != std::max(1u, desc.depth)) && !prepare_upload(batch, id, work.dst_upload, error)) {
             return false;
         }
-        batch.rendered.insert(desc.address);
+        batch.mark_rendered(desc.address);
         return true;
     }
     if (op.code == kNvnOpDispatch) {
-        auto& work = batch.work[&op];
+        auto& work = add_work();
         const auto& d = std::get<Dispatch>(op.value);
         if (d.x > 65535 || d.y > 65535 || d.z > 65535) { return fail(error, "oversized dispatch"); }
         return prepare_stage(batch, work, state, 5, nullptr, error);
@@ -143,7 +152,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         update_queue_state(state, op);
         return true;
     }
-    auto& work = batch.work[&op];
+    auto& work = add_work();
     if (op.code == kNvnOpDraw) {
         const auto& draw = std::get<Draw>(op.value);
         if (draw.kind > kDrawKindIndexedInstanced || (draw.kind >= kDrawKindIndexed && draw.type > 2)) {
@@ -158,7 +167,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         any = true;
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation};
         if (!pin(batch, id, error)) { return false; }
-        batch.rendered.insert(std::get<asagiri_texture_desc>(*batch.objects.at(id)).address);
+        batch.mark_rendered(std::get<asagiri_texture_desc>(*batch.objects.at(id)).address);
         return true;
     };
     const bool discard = op.code == kNvnOpDraw && state.pipeline.raster.discard;
@@ -180,9 +189,9 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     }
     if (draw.kind >= kDrawKindIndexed) {
         if (!draw.type) {
-            std::vector<RangeEntry> written;
-            batch.plan.owned.query_gpu_written(draw.address, draw.count, written);
-            if (!written.empty()) { return fail(error, "GPU-written 8-bit indices require conversion"); }
+            if (batch.plan.owned.overlaps_gpu_written(draw.address, draw.count)) {
+                return fail(error, "GPU-written 8-bit indices require conversion");
+            }
             std::vector<uint8_t> indices(draw.count);
             bool mapped;
             if (!asagiri_mem::copy_from_guest(callbacks_, user_, draw.address, indices.data(), draw.count, &mapped)) {
@@ -207,11 +216,15 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         if (i > 1) { return fail(error, "geometry and tessellation stages are unsupported"); }
         if (!prepare_stage(batch, work, state, i, &draw, error)) { return false; }
     }
-    const auto mask = work.stages.front().shader->bindings.header.in_mask;
-    for (const auto& b : state.bindings.buffers) {
-        if (b.kind == 2 && b.size && !prepare_vertex(batch, state.pipeline.vertex_layout, mask, b, error)) {
-            return false;
-        }
+    const auto mask = work.stages.view(batch.stages).front().shader->bindings.header.in_mask;
+    for (unsigned bits = state.bindings.vb_mask; bits; bits &= bits - 1) {
+        const uint32_t slot = std::countr_zero(bits);
+        const auto& b = state.bindings.vb[slot];
+        BufferBinding binding{};
+        binding.slot = slot;
+        binding.addr = b.addr;
+        binding.size = b.size;
+        if (!prepare_vertex(batch, state.pipeline.vertex_layout, mask, binding, error)) { return false; }
     }
     if (candidate.capturing && !prepare_capture(batch, work, state, error)) { return false; }
     ++candidate.counters.draws;
@@ -225,13 +238,15 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     return allocate_pool(batch, error) && buffers.upload(batch.plan, cb, error);
 }
 
-bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const std::vector<Op>& ops, std::string& error) {
+bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const DecodedStream& stream,
+                     DecodedListRange list, std::string& error) {
     PushState push;
     const VkRecordContext context{cb, vk_->commands};
-    for (const auto& op : ops) {
+    Op op;
+    for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
+        compact.expand(stream, op);
         if (no_work(state, op)) { continue; }
-        auto it = batch.work.find(&op);
-        if (it == batch.work.end()) {
+        if (compact.work_index == kNoWorkIndex) {
             // The pipeline re-emits all draw state for viewport zero. Avoid multiViewport state on single-view devices.
             if ((op.code == kNvnOpSetViewport && std::get<Viewport>(op.value).index) ||
                 (op.code == kNvnOpSetDepthRange && std::get<DepthRange>(op.value).index) ||
@@ -239,17 +254,20 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const std::
                 update_queue_state(state, op);
                 continue;
             }
-            const auto result = record_command_list(context, state, &op, 1);
+            const auto result = record_command_list(context, state, &op, 1, false);
             if (result.code == VkRecordResultCode::Ok) { continue; }
             error = result.error;
-        } else if (op.code == kNvnOpTransformFeedback) {
-            if (record_feedback(batch, cb, it->second, std::get<TransformFeedback>(op.value), error)) { continue; }
-        } else if (buffer_op(op.code)) {
-            if (record_buffer_op(op, it->second.buffer, buffers, batch.plan, *vk_, cb, error)) { continue; }
-        } else if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
-            if (transfer(batch, cb, op, error)) { continue; }
-        } else if (render(batch, it->second, cb, state, op, push, error)) {
-            continue;
+        } else {
+            auto& work = batch.work[compact.work_index];
+            if (op.code == kNvnOpTransformFeedback) {
+                if (record_feedback(batch, cb, work, std::get<TransformFeedback>(op.value), error)) { continue; }
+            } else if (buffer_op(op.code)) {
+                if (record_buffer_op(op, work.buffer, buffers, batch.plan, *vk_, cb, error)) { continue; }
+            } else if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
+                if (transfer(batch, work, cb, op, error)) { continue; }
+            } else if (render(batch, work, cb, state, op, push, error)) {
+                continue;
+            }
         }
         error = "offset " + std::to_string(op.offset) + ": " + op_code_name(op.code) + " (code " +
                 std::to_string(op.code) + "): " + error;

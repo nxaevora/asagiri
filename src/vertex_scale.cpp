@@ -75,8 +75,8 @@ bool Backend::prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& la
         }
         const auto chunks = static_cast<uint32_t>(1 + (binding.size - 1) / kScaleChunk);
         batch.sets += chunks;
-        batch.counts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] += chunks;
-        batch.counts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] += chunks;
+        batch.count(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) += chunks;
+        batch.count(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) += chunks;
     }
     return true;
 }

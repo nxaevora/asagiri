@@ -31,6 +31,21 @@ struct Span {
     bool valid() const { return address && size && size <= UINT64_MAX - address; }
 };
 
+// Linear probing with backward-shift deletion. Page addresses are always aligned.
+class PageSet {
+public:
+    bool contains(uint64_t page) const;
+    void insert(uint64_t page);
+    void erase(uint64_t page);
+    void clear();
+
+private:
+    std::vector<uint64_t> slots_;
+    size_t count_ = 0;
+    size_t home(uint64_t page) const;
+    size_t find(uint64_t page) const;
+};
+
 struct BufferPlan {
     struct Upload {
         uint64_t address;
@@ -41,10 +56,12 @@ struct BufferPlan {
     RangeTable owned;
     std::map<uint64_t, uint64_t> requests;
     std::map<uint64_t, asagiri_mem::Digest128> digests;
+    PageSet staged_pages;
     std::vector<Upload> uploads;
+    bool has_fallback = false;
     std::vector<Span> writes;
     std::vector<Buffer> pins;
-    std::map<uint64_t, Buffer> original;
+    std::vector<Buffer> original;
     bool migrated = false;
 
     bool request(Span span, std::string& error);
@@ -75,10 +92,22 @@ private:
     DeviceMemoryAllocator* allocator_ = nullptr;
     StagingRing* staging_ = nullptr;
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
-    std::map<uint64_t, Buffer> regions_;
+    std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
     std::map<uint64_t, asagiri_mem::Digest128> digests_;
 
+    // Recorder only. Keep the last region index valid across vector reallocations.
+    struct PendingCopy {
+        VkBuffer src, dst;
+        VkBufferCopy copy;
+    };
+    std::vector<Buffer> regions_;
+    mutable size_t last_resolved_ = SIZE_MAX;
+    std::vector<PendingCopy> pending_;
+    std::vector<VkBufferCopy> upload_regions_;
+    std::vector<Span> destinations_;
+
+    void flush_uploads(VkCommandBuffer cb);
     Buffer create(uint64_t start, uint64_t end, std::string& error);
 };
 

@@ -34,12 +34,8 @@ uint64_t bank_bytes(const Batch& batch, const Stage& stage, const State& state, 
     }
     if (bank == 2) { return sizeof(state.bindings.cb2_words[0]); }
     if (bank < 3 || bank > 17) { return 0; }
-    for (const auto& b : state.bindings.buffers) {
-        if (b.kind == 0 && b.stage == key.stage && b.slot == bank - 3) {
-            return b.addr ? std::min<uint64_t>(b.size, 65536) : 0;
-        }
-    }
-    return 0;
+    const auto* b = state.bindings.find_buffer(0, key.stage, bank - 3);
+    return b && b->addr ? std::min<uint64_t>(b->size, 65536) : 0;
 }
 
 bool active_attachment(const Batch& batch, const State& state, uint64_t address) {
@@ -73,10 +69,10 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     std::array<uint32_t, kMaxTables * kTableSize> map{};
     std::array<uint32_t, kTableSize> funcs;
     funcs.fill(VK_COMPARE_OP_LESS_OR_EQUAL | 8u);
-    stage.table.resize(kTableSize);
-    if (shadow) { stage.shadows.resize(kTableSize); }
-    for (auto& sample : stage.table) { sample.type = type; }
-    for (auto& sample : stage.shadows) {
+    stage.table.append(batch.indexed_samples, kTableSize);
+    if (shadow) { stage.shadows.append(batch.indexed_samples, kTableSize); }
+    for (auto& sample : stage.table.view(batch.indexed_samples)) { sample.type = type; }
+    for (auto& sample : stage.shadows.view(batch.indexed_samples)) {
         sample.type = type;
         sample.shadow = true;
     }
@@ -120,11 +116,11 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
                 funcs[id] = sample.sampler.compare_op | (depth ? 8u : 0u);
             }
             if (shadow && depth) {
-                stage.shadows[id] = std::move(sample);
+                stage.shadows.view(batch.indexed_samples)[id] = std::move(sample);
             } else {
                 sample.shadow = false;
                 sample.sampler.compare_enable = 0;
-                stage.table[id] = std::move(sample);
+                stage.table.view(batch.indexed_samples)[id] = std::move(sample);
             }
         }
     }
@@ -139,7 +135,7 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
 bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const Image& depth, bool& read_only,
                            std::vector<VkDescriptorImageInfo>& colors, std::vector<VkDescriptorImageInfo>& shadows,
                            std::string& error) {
-    auto bind = [&](std::vector<Sample>& table, std::vector<VkDescriptorImageInfo>& infos) {
+    auto bind = [&](std::span<Sample> table, std::vector<VkDescriptorImageInfo>& infos) {
         infos.resize(table.size());
         VkDescriptorImageInfo fallback{};
         for (size_t i = 0; i < table.size(); ++i) {
@@ -155,7 +151,7 @@ bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const
         }
         return true;
     };
-    return bind(stage.table, colors) && bind(stage.shadows, shadows);
+    return bind(stage.table.view(batch.indexed_samples), colors) && bind(stage.shadows.view(batch.indexed_samples), shadows);
 }
 
 } // namespace asagiri_res

@@ -290,7 +290,7 @@ void pipelines(bool dynamic) {
     buffer.kind = 2;
     buffer.slot = 2;
     buffer.size = 300;
-    state.bindings.buffers.push_back(buffer);
+    state.bindings.set_buffer(buffer);
     p.has_bind_state[0] = p.has_bind_state[1] = p.has_bind_state[3] = p.has_bind_state[5] = true;
     p.bind_state[0].logic_op = 3;
     p.bind_state[0].blend_enable[1] = p.bind_state[0].blend_enable[2] = 1;

@@ -37,7 +37,7 @@ struct Snapshot {
     uint64_t frame_number = 0;
     uint32_t is_frame_last = 0;
     asagiri_vulkan_handle completion_fence = 0;
-    std::vector<std::vector<asagiri_op::DecodedOp>> command_lists;
+    asagiri_op::DecodedStream stream;
     std::shared_ptr<asagiri_res::Batch> batch;
     std::vector<asagiri_vulkan_handle> wait_semaphores;
     std::vector<asagiri_vulkan_handle> signal_semaphores;
@@ -46,7 +46,12 @@ struct Snapshot {
     std::vector<asagiri_vulkan_handle> command_buffers;
 };
 
+constexpr size_t kSnapshotQueueBound = 16;
+
 struct asagiri {
+    std::mutex stream_pool_mutex;
+    asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
+    size_t pooled = 0;
     asagiri_callbacks callbacks{};
     void* user_data = nullptr;
     VkDevice device = VK_NULL_HANDLE;
@@ -90,8 +95,6 @@ struct asagiri {
 };
 
 namespace {
-
-constexpr size_t kSnapshotQueueBound = 16;
 
 constexpr size_t kBindingLayoutHeaderSize = sizeof(asagiri_binding_layout);
 constexpr size_t kBindingEntrySize = sizeof(asagiri_binding_entry);
@@ -605,26 +608,30 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     snapshot.is_frame_last = submission.is_frame_last;
     snapshot.completion_fence = submission.completion_fence;
 
-    snapshot.command_lists.reserve(submission.command_list_count);
+    auto& stream = snapshot.stream;
+    {
+        std::lock_guard lock(instance->stream_pool_mutex);
+        if (instance->pooled) { stream = std::move(instance->stream_pool[--instance->pooled]); }
+    }
+    stream.lists.reserve(submission.command_list_count);
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
-        auto decoded = asagiri_op::decode_command_list(static_cast<const uint8_t*>(source.data), source.length);
-        if (decoded.code == asagiri_op::DecodeResultCode::OutOfMemory) {
-            return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
+        std::string error;
+        if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
+                                                       stream, error)) {
+            if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
+                return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
+            }
+            return reject_list(instance, i, error, out_reason);
         }
-        if (decoded.code != asagiri_op::DecodeResultCode::Ok) {
-            return reject_list(instance, i, decoded.error, out_reason);
-        }
-        for (const auto& op : decoded.ops) {
-            std::string error;
-            if (!instance->backend.prepare(*snapshot.batch, candidate, op, error)) {
+        for (auto& op : std::span(stream.ops).subspan(stream.lists.back().op_begin)) {
+            if (!instance->backend.prepare(*snapshot.batch, candidate, op, stream, error)) {
                 const std::string location = "offset " + std::to_string(op.offset) + ": " +
                                              asagiri_op::op_code_name(op.code) + " (code " +
                                              std::to_string(op.code) + "): ";
                 return reject_list(instance, i, location + error, out_reason);
             }
         }
-        snapshot.command_lists.push_back(std::move(decoded.ops));
     }
     snapshot.buffers.resize(submission.command_list_count);
     snapshot.command_buffers.reserve(submission.command_list_count);
@@ -656,8 +663,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                 return reject_list(instance, submission.command_list_count, "present: " + error, out_reason);
             }
             snapshot.batch->present.push_back({copy.name, snapshot.signal_semaphores.front(), copy.texture, {}});
-            if (snapshot.command_lists.empty()) {
-                snapshot.command_lists.emplace_back();
+            if (snapshot.stream.lists.empty()) {
+                snapshot.stream.lists.emplace_back();
                 snapshot.buffers.resize(1);
                 snapshot.command_buffers.reserve(1);
             }
@@ -668,7 +675,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
 }
 
 void record_snapshot(asagiri* instance, Snapshot& snapshot) {
-    const uint32_t count = static_cast<uint32_t>(snapshot.command_lists.size());
+    const uint32_t count = static_cast<uint32_t>(snapshot.stream.lists.size());
     if (count == 0) { return; }
     auto& buffers = snapshot.buffers;
     VkCommandBufferAllocateInfo allocate_info{};
@@ -697,7 +704,7 @@ void record_snapshot(asagiri* instance, Snapshot& snapshot) {
                 break;
             }
             if (i == 0 && batch.resources() && !instance->backend.begin(batch, buffer, batch.error)) { break; }
-            if (!instance->backend.record(batch, buffer, state, snapshot.command_lists[i], batch.error)) {
+            if (!instance->backend.record(batch, buffer, state, snapshot.stream, snapshot.stream.lists[i], batch.error)) {
                 batch.error = "list " + std::to_string(i) + ": " + batch.error;
                 break;
             }
@@ -712,14 +719,15 @@ void record_snapshot(asagiri* instance, Snapshot& snapshot) {
             snapshot.command_buffers.push_back(from_vulkan_handle(buffer));
         }
         if (snapshot.command_buffers.size() == count && !batch.plan.writes.empty()) {
-            std::lock_guard lock(instance->range_mutex);
-            auto written = instance->range_table;
+            std::vector<RangeWrite> writes;
+            writes.reserve(batch.plan.writes.size());
             for (auto span : batch.plan.writes) {
                 auto owner = instance->backend.buffers.resolve(span);
-                written.mark_gpu_written(span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
-                                         from_vulkan_handle(owner->buffer), span.address - owner->start, owner);
+                writes.push_back({span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
+                                  from_vulkan_handle(owner->buffer), span.address - owner->start, owner});
             }
-            instance->range_table = std::move(written);
+            std::lock_guard lock(instance->range_mutex);
+            instance->range_table.mark_gpu_written_batch(writes);
         }
     } catch (const std::bad_alloc&) {
         snapshot.command_buffers.clear();
@@ -762,6 +770,17 @@ void asagiri_thread_main(asagiri* instance) {
         auto& batch = *snapshot.batch;
         const bool resources = batch.resources();
         record_snapshot(instance, snapshot);
+        auto& stream = snapshot.stream;
+        const auto bytes = stream.ops.capacity() * sizeof(asagiri_op::CompactOp) +
+                           stream.arena.capacity() * sizeof(uint64_t) +
+                           stream.lists.capacity() * sizeof(asagiri_op::DecodedListRange);
+        stream.clear();
+        if (bytes <= 16 * 1024 * 1024) {
+            std::lock_guard lock(instance->stream_pool_mutex);
+            if (instance->pooled < kSnapshotQueueBound) {
+                instance->stream_pool[instance->pooled++] = std::move(stream);
+            }
+        }
         if (resources && snapshot.command_buffers.size() != snapshot.buffers.size()) {
             {
                 std::lock_guard lock(batch.mutex);
@@ -776,7 +795,6 @@ void asagiri_thread_main(asagiri* instance) {
             instance->submit_cv.notify_all();
             continue;
         }
-        snapshot.command_lists.clear();
         const asagiri_vulkan_handle* handles =
             snapshot.command_buffers.empty() ? nullptr : snapshot.command_buffers.data();
         instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token, handles,

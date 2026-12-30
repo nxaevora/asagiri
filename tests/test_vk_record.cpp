@@ -657,9 +657,9 @@ void test_bind_buffer() {
     const op::BindBuffer& value = std::get<op::BindBuffer>(decoded.value);
     Fixture fixture;
     if (!record_decoded("bind_buffer record", fixture, decoded)) { return; }
-    expect_value("bind_buffer entries", fixture.state.bindings.buffers.size(), size_t{1});
-    if (fixture.state.bindings.buffers.empty()) { return; }
-    const vkr::BufferBinding& entry = fixture.state.bindings.buffers[0];
+    expect_value("bind_buffer entries", fixture.state.bindings.extra_buffers.size(), size_t{1});
+    if (fixture.state.bindings.extra_buffers.empty()) { return; }
+    const vkr::BufferBinding& entry = fixture.state.bindings.extra_buffers[0];
     expect_value("bind_buffer kind", entry.kind, value.kind);
     expect_value("bind_buffer stage", entry.stage, value.stage);
     expect_value("bind_buffer slot", entry.slot, value.slot);
@@ -673,9 +673,9 @@ void test_bind_buffer() {
 
     const auto rebind = decode_single("legacy buffer", op::kNvnOpBindBuffer, legacy);
     if (!record_decoded("rebind buffer", fixture, rebind)) { return; }
-    expect_value("rebind buffer entries", fixture.state.bindings.buffers.size(), size_t{1});
-    if (fixture.state.bindings.buffers.empty()) { return; }
-    expect_true("rebind buffer clears native", !fixture.state.bindings.buffers[0].has_native);
+    expect_value("rebind buffer entries", fixture.state.bindings.extra_buffers.size(), size_t{1});
+    if (fixture.state.bindings.extra_buffers.empty()) { return; }
+    expect_true("rebind buffer clears native", !fixture.state.bindings.extra_buffers[0].has_native);
 }
 
 void test_bind_texture() {
@@ -1018,7 +1018,7 @@ void test_unsupported_op() {
     log_count = 0;
     const vkr::VkRecordResult list_result = vkr::record_command_list(fixture.context, fixture.state, ops, 2);
     expect_record_error("unsupported list", list_result, vkr::VkRecordResultCode::UnsupportedOp, "REPORT_COUNTER");
-    expect_true("unsupported list state unchanged", fixture.state.bindings.buffers.empty());
+    expect_true("unsupported list state unchanged", fixture.state.bindings.extra_buffers.empty());
     expect_true("unsupported list no Vulkan call", fixture.mock.viewports.empty() && fixture.mock.draws.empty());
 }
 

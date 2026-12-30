@@ -6,6 +6,8 @@
 #include "graphics_pipeline.h"
 #include "texture_cache.h"
 
+#include <algorithm>
+#include <span>
 #include <condition_variable>
 #include <functional>
 #include <list>
@@ -56,19 +58,37 @@ struct Descriptor {
     Sample sample;
 };
 
+// A producer completes each slice before starting the next one in that arena.
+// Reacquire views after growing the vector, including across command lists.
+template<class T>
+struct Slice {
+    uint32_t begin = 0, count = 0;
+
+    bool empty() const { return count == 0; }
+    std::span<T> view(std::vector<T>& arena) const { return std::span(arena).subspan(begin, count); }
+    T& append(std::vector<T>& arena, uint32_t n = 1) {
+        if (arena.size() > UINT32_MAX - n) { throw std::bad_alloc(); }
+        if (!count) { begin = uint32_t(arena.size()); }
+        const auto index = arena.size();
+        arena.resize(index + n);
+        count += n;
+        return arena[index];
+    }
+};
+
 struct Stage {
     asagiri_vk::ShaderRef shader;
     asagiri_vk::InterfaceKey interface_key;
-    std::vector<Descriptor> descriptors;
-    std::vector<Sample> table, shadows;
+    Slice<Descriptor> descriptors;
+    Slice<Sample> table, shadows;
     StagingSlice texmap, funcs;
 };
 
 struct Work {
     BufferOp buffer;
-    std::vector<UploadLevel> upload;
-    std::vector<UploadLevel> dst_upload;
-    std::vector<Stage> stages;
+    Slice<UploadLevel> upload;
+    Slice<UploadLevel> dst_upload;
+    Slice<Stage> stages;
     StagingSlice indices;
     uint32_t feedback_mask = 0;
 };
@@ -78,14 +98,26 @@ struct Batch {
     VkDevice device{};
     const VulkanLoader* vk = nullptr;
     VkDescriptorPool pool{};
-    std::map<VkDescriptorType, uint32_t> counts;
+    static constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+    uint32_t desc_counts[5]{};
+    uint32_t& count(VkDescriptorType type) {
+        for (size_t i = 0; i < std::size(types); ++i) {
+            if (types[i] == type) { return desc_counts[i]; }
+        }
+        std::terminate(); // Shader metadata was validated before allocating descriptors.
+    }
     uint32_t sets = 0;
 
     State initial;
     BufferPlan plan;
     asagiri_objects::Snapshot objects;
     asagiri_vk::ShaderSnapshot shaders;
-    std::map<const Op*, Work> work;
+    std::vector<Work> work;
+    std::vector<Stage> stages;
+    std::vector<Descriptor> descriptors;
+    std::vector<Sample> indexed_samples;
+    std::vector<UploadLevel> upload_levels;
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
     StagingSlice zero, rs, smap;
     StagingSlice scale_modes[2];
@@ -95,8 +127,15 @@ struct Batch {
     std::vector<Sampler> samplers;
     std::map<TextureImage*, ImageLayoutTracker> layouts;
     std::list<Present> present;
-    std::vector<UploadLevel> display_upload;
-    std::set<uint64_t> rendered;
+    Slice<UploadLevel> display_upload;
+    std::vector<uint64_t> rendered;
+    void mark_rendered(uint64_t address) {
+        auto it = std::lower_bound(rendered.begin(), rendered.end(), address);
+        if (it == rendered.end() || *it != address) { rendered.insert(it, address); }
+    }
+    bool was_rendered(uint64_t address) const {
+        return std::binary_search(rendered.begin(), rendered.end(), address);
+    }
 
     bool resources() const { return !work.empty() || !present.empty(); }
     std::mutex mutex;
@@ -118,11 +157,13 @@ public:
     BufferCache buffers;
     uint64_t serial = 0;
 
-    bool prepare(Batch& batch, QueueState& candidate, const Op& op, std::string& error);
+    bool prepare(Batch& batch, QueueState& candidate, asagiri_op::CompactOp& compact,
+                 const asagiri_op::DecodedStream& stream, std::string& error);
     bool begin(Batch& batch, VkCommandBuffer cb, std::string& error);
-    bool record(Batch& batch, VkCommandBuffer cb, State& state, const std::vector<Op>& ops, std::string& error);
-    bool prepare_upload(Batch& batch, asagiri_objects::Identity id, std::vector<UploadLevel>& out, std::string& error);
-    bool upload_image(Batch& batch, VkCommandBuffer cb, const Image& image, const std::vector<UploadLevel>& upload,
+    bool record(Batch& batch, VkCommandBuffer cb, State& state, const asagiri_op::DecodedStream& stream,
+                asagiri_op::DecodedListRange list, std::string& error);
+    bool prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out, std::string& error);
+    bool upload_image(Batch& batch, VkCommandBuffer cb, const Image& image, std::span<const UploadLevel> upload,
                       std::string& error);
     bool display(Batch& batch, VkCommandBuffer cb, std::string& error);
     void finish(Batch& batch, bool submitted);
@@ -176,7 +217,7 @@ private:
                  VkDescriptorImageInfo& out, std::string& error);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
                 asagiri_vk::PushState& push, std::string& error);
-    bool transfer(Batch& batch, VkCommandBuffer cb, const Op& op, std::string& error);
+    bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
     Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error);
     bool move(Batch& batch, VkCommandBuffer cb, const Image& image, const ImageViewKey& view,
               VkImageLayout layout, std::string& error);

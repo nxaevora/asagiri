@@ -4,7 +4,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <string>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -501,6 +503,49 @@ struct DecodedOp {
     DecodedValue value;
     size_t offset = 0; // Byte offset of the entry header in its command list.
 };
+
+inline constexpr uint32_t kNoWorkIndex = UINT32_MAX;
+struct DecodedStream;
+
+// Small values are inline. Larger values use word offsets so growing the arena
+// never invalidates a previously decoded list.
+struct alignas(8) CompactOp {
+    uint64_t offset = 0;
+    uint32_t work_index = kNoWorkIndex;
+    uint16_t code = 0;
+    uint16_t flags = 0;
+    struct Ref { uint32_t word, bytes; };
+    union {
+        Ref arena;
+        std::byte data[48];
+    };
+    CompactOp() noexcept : data{} {}
+    void expand(const DecodedStream& stream, DecodedOp& out) const noexcept;
+};
+static_assert(sizeof(CompactOp) == 64 && alignof(CompactOp) == 8);
+static_assert(std::is_trivially_copyable_v<CompactOp>);
+
+struct DecodedListRange {
+    uint32_t op_begin = 0;
+    uint32_t op_count = 0;
+};
+
+struct DecodedStream {
+    std::vector<CompactOp> ops;
+    std::vector<uint64_t> arena;
+    std::vector<DecodedListRange> lists;
+    DecodeResultCode status = DecodeResultCode::Ok;
+
+    void clear() noexcept {
+        ops.clear();
+        arena.clear();
+        lists.clear();
+        status = DecodeResultCode::Ok;
+    }
+};
+
+// Appends one list atomically. On failure prior lists stay valid and status describes the error.
+bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error);
 
 struct DecodeResult {
     DecodeResultCode code = DecodeResultCode::Ok;

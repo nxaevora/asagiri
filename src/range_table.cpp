@@ -3,6 +3,8 @@
 #include "range_table.h"
 
 #include <algorithm>
+#include <array>
+#include <new>
 
 namespace {
 
@@ -57,6 +59,18 @@ void push_clipped(std::vector<RangeEntry>& out, const RangeEntry& entry, uint64_
                clipped_device_offset(entry, start), entry.owner);
 }
 
+auto first_after(auto& entries, uint64_t address) {
+    return std::lower_bound(entries.begin(), entries.end(), address,
+                            [](const RangeEntry& entry, uint64_t at) { return entry.end <= at; });
+}
+
+RangeEntry clipped(RangeEntry entry, uint64_t start, uint64_t end) {
+    entry.device_offset = clipped_device_offset(entry, start);
+    entry.start = start;
+    entry.end = end;
+    return entry;
+}
+
 } // namespace
 
 void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
@@ -64,29 +78,121 @@ void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t wr
                                   uint64_t device_offset, RangeOwner owner) {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
-    std::vector<RangeEntry> out;
-    out.reserve(entries_.size() + 1);
-    for (const RangeEntry& entry : entries_) {
-        if (entry.start < address) { push_clipped(out, entry, entry.start, std::min(entry.end, address)); }
+    RangeEntry write{address, end, RangeState::GPU_WRITTEN, writer_sync_token, writer_fence, device_buffer,
+                     device_buffer ? device_offset : 0, std::move(owner)};
+    if (entries_.empty() || entries_.back().end <= address) {
+        if (entries_.empty() || !merge_adjacent(entries_.back(), write)) { entries_.push_back(std::move(write)); }
+        return;
     }
-    push_entry(out, address, end, RangeState::GPU_WRITTEN, writer_sync_token, writer_fence, device_buffer,
-               device_offset, std::move(owner));
-    for (const RangeEntry& entry : entries_) {
-        if (entry.end > end) { push_clipped(out, entry, std::max(entry.start, end), entry.end); }
+    auto first = first_after(entries_, address);
+    if (first->start == address && first->end == end) {
+        *first = std::move(write);
+        if (first + 1 != entries_.end() && merge_adjacent(*first, first[1])) { entries_.erase(first + 1); }
+        if (first != entries_.begin() && merge_adjacent(first[-1], *first)) { entries_.erase(first); }
+        return;
     }
-    entries_.swap(out);
+
+    // Only the two boundary intervals can survive a partial overwrite. Move the suffix at most once.
+    auto last = std::lower_bound(first, entries_.end(), end,
+                                 [](const RangeEntry& entry, uint64_t at) { return entry.start < at; });
+    std::array<RangeEntry, 3> parts;
+    size_t n = 0;
+    if (first->start < address) { parts[n++] = clipped(*first, first->start, address); }
+    parts[n++] = std::move(write);
+    if (last != first && last[-1].end > end) { parts[n++] = clipped(last[-1], end, last[-1].end); }
+    const auto index = size_t(first - entries_.begin());
+    const auto removed = size_t(last - first);
+    if (removed < n) { entries_.insert(last, n - removed, RangeEntry{}); }
+    if (removed > n) { entries_.erase(first + n, last); }
+    for (size_t i = 0; i < n; ++i) { entries_[index + i] = std::move(parts[i]); }
+    // Fold adjoining pieces and immediate neighbors without reallocating the table.
+    auto begin = entries_.begin() + (index ? index - 1 : 0);
+    auto stop = entries_.begin() + std::min(entries_.size(), index + n + 1);
+    auto out = begin + 1;
+    for (auto it = out; it != stop; ++it) {
+        if (!merge_adjacent(out[-1], *it)) {
+            if (out != it) { *out = std::move(*it); }
+            ++out;
+        }
+    }
+    entries_.erase(out, stop);
+}
+
+void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
+    if (writes.empty()) { return; }
+    sorted_.clear();
+    sorted_.reserve(writes.size());
+    for (size_t i = 0; i < writes.size(); ++i) {
+        if (range_ok(writes[i].address, writes[i].length)) { sorted_.push_back(i); }
+    }
+    if (sorted_.empty()) { return; }
+    // Each write can split at most one interval into three. Reserve before modifying any live entry.
+    if (sorted_.size() > (merged_.max_size() - entries_.size()) / 2) { throw std::bad_alloc{}; }
+    merged_.reserve(entries_.size() + 2 * sorted_.size());
+    active_.reserve(sorted_.size());
+    std::sort(sorted_.begin(), sorted_.end(), [&](size_t a, size_t b) {
+        return writes[a].address < writes[b].address ||
+               (writes[a].address == writes[b].address && a < b);
+    });
+
+    // Sweep sorted starts with a heap of original ordinals. Expired writers hidden beneath
+    // a newer one are discarded lazily. Each ordinal enters and leaves the heap once.
+    const auto older = [](size_t a, size_t b) { return a < b; };
+    auto prior = entries_.begin();
+    uint64_t consumed = 0;
+    auto keep_until = [&](uint64_t limit) {
+        while (prior != entries_.end() && prior->start < limit) {
+            push_clipped(merged_, *prior, std::max(prior->start, consumed), std::min(prior->end, limit));
+            if (prior->end > limit) { break; }
+            ++prior;
+        }
+    };
+    size_t next = 0;
+    auto cursor = writes[sorted_.front()].address;
+    while (next < sorted_.size() || !active_.empty()) {
+        while (next < sorted_.size() && writes[sorted_[next]].address == cursor) {
+            active_.push_back(sorted_[next++]);
+            std::push_heap(active_.begin(), active_.end(), older);
+        }
+        const uint64_t start = next == sorted_.size() ? UINT64_MAX : writes[sorted_[next]].address;
+        while (!active_.empty()) {
+            const auto& top = writes[active_.front()];
+            if (top.address + top.length > cursor) { break; }
+            std::pop_heap(active_.begin(), active_.end(), older);
+            active_.pop_back();
+        }
+        if (active_.empty()) {
+            cursor = start;
+            continue;
+        }
+        const auto& w = writes[active_.front()];
+        const auto stop = std::min(start, w.address + w.length);
+        keep_until(cursor);
+        push_entry(merged_, cursor, stop, RangeState::GPU_WRITTEN, w.writer_sync_token, w.writer_fence,
+                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner);
+        consumed = cursor = stop;
+    }
+    keep_until(UINT64_MAX);
+    entries_.swap(merged_);
+    merged_.clear();
+    sorted_.clear();
+}
+
+bool RangeTable::overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept {
+    if (!range_ok(address, length)) { return false; }
+    for (auto it = first_after(entries_, address); it != entries_.end() && it->start < address + length; ++it) {
+        if (it->state == RangeState::GPU_WRITTEN) { return true; }
+    }
+    return false;
 }
 
 void RangeTable::query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
-    for (const RangeEntry& entry : entries_) {
-        if (entry.end <= address) { continue; }
-        if (entry.start >= end) { break; }
-        if (entry.state != RangeState::GPU_WRITTEN) { continue; }
-        const uint64_t start = std::max(entry.start, address);
-        const uint64_t stop = std::min(entry.end, end);
-        if (start < stop) { push_clipped(out, entry, start, stop); }
+    for (auto it = first_after(entries_, address); it != entries_.end() && it->start < end; ++it) {
+        if (it->state == RangeState::GPU_WRITTEN) {
+            push_clipped(out, *it, std::max(it->start, address), std::min(it->end, end));
+        }
     }
 }
 

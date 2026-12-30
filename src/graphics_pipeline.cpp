@@ -17,7 +17,6 @@ constexpr unsigned kMultisample = 4;
 constexpr unsigned kChannelMask = 5;
 constexpr unsigned kPatchSize = 6;
 constexpr unsigned kPrimitiveRestart = 9;
-constexpr unsigned kVertexBuffer = 2;
 constexpr unsigned kConstantBinding = 16;
 constexpr VkShaderStageFlagBits kStages[] = {
     VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
@@ -233,10 +232,6 @@ struct GraphicsPipelineKey {
 bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t mask, VertexBindings& output,
                   std::string& error) {
     const auto& layout = state.pipeline.vertex_layout;
-    bool bound[16]{};
-    for (const auto& buffer : state.bindings.buffers) {
-        if (buffer.kind == kVertexBuffer && buffer.slot < 16) { bound[buffer.slot] = buffer.size != 0; }
-    }
     for (uint32_t i = 0; i < 32; ++i) {
         if (!(mask & (1u << i))) { continue; }
         auto& attrib = key.attribs[key.attrib_count++];
@@ -250,7 +245,7 @@ bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t
                 error = "unsupported NVN vertex format " + std::to_string(input.format_index);
                 return false;
             }
-            if (bound[slot]) {
+            if (state.bindings.vb_mask & (1u << slot)) {
                 attrib = {i, slot, input.relative_offset, format};
                 if (vertex_scale(input.format_index) != VertexScale::None) { continue; }
                 output.source[slot] = slot;

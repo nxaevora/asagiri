@@ -118,5 +118,25 @@ int main() {
             return 1;
         }
     }
+    // Read and transform 64 disjoint input pages in one command buffer.
+    constexpr uint32_t base = 0x400000;
+    Words batch;
+    for (unsigned i = 0; i < 64; ++i) {
+        const uint32_t address = base + 4096 * i;
+        f.memory[address].assign(4096, uint8_t(i));
+        batch.insert(batch.end(), {kNvnOpBindBuffer, 32, 32, 0, 1, kCompute, 0, 0, address, 0, kBytes, 0,
+                                   kNvnOpDispatch, 16, 16, 0, kGroups, 1, 1, 0});
+    }
+    if (!f.submit(batch)) { return 1; }
+    for (unsigned i = 0; i < 64; ++i) {
+        const uint32_t address = base + 4096 * i;
+        asagiri_range range{sizeof(range), kVersion, address, kBytes};
+        if (asagiri_range_need_read(f.instance, &range) != ASAGIRI_RESULT_OK) { return 1; }
+        for (unsigned j = 0; j < kCount; ++j) {
+            uint32_t value;
+            std::memcpy(&value, f.memory[address].data() + j * 4, 4);
+            if (value != 0x01010101u * i * 3 + j + 17) { return 1; }
+        }
+    }
     return 0;
 }

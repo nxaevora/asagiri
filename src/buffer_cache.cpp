@@ -3,8 +3,10 @@
 #include "buffer_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 
 namespace asagiri_res {
 namespace {
@@ -12,6 +14,55 @@ constexpr uint64_t kRegionSize = 65536;
 constexpr uint64_t kPage = asagiri_mem::kGuestPageBytes;
 constexpr uint64_t kMask = kRegionSize - 1;
 constexpr uint64_t kUploadBatch = 1024 * 1024;
+constexpr uint64_t kEmpty = UINT64_MAX;
+}
+
+size_t PageSet::home(uint64_t page) const {
+    const uint64_t hash = (page / kPage) * 0x9e3779b97f4a7c15ull;
+    return hash >> (64 - std::countr_zero(slots_.size()));
+}
+
+size_t PageSet::find(uint64_t page) const {
+    size_t i = home(page);
+    while (slots_[i] != kEmpty && slots_[i] != page) { i = (i + 1) & (slots_.size() - 1); }
+    return i;
+}
+
+bool PageSet::contains(uint64_t page) const {
+    return !slots_.empty() && slots_[find(page)] != kEmpty;
+}
+
+void PageSet::insert(uint64_t page) {
+    if (count_ * 2 >= slots_.size()) {
+        std::vector<uint64_t> old(std::max<size_t>(16, 2 * slots_.size()), kEmpty);
+        slots_.swap(old);
+        for (uint64_t key : old) {
+            if (key != kEmpty) { slots_[find(key)] = key; }
+        }
+    }
+    auto& slot = slots_[find(page)];
+    if (slot == kEmpty) { slot = page; ++count_; }
+}
+
+void PageSet::erase(uint64_t page) {
+    if (slots_.empty()) { return; }
+    auto hole = find(page);
+    if (slots_[hole] == kEmpty) { return; }
+    --count_;
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = (hole + 1) & mask; slots_[i] != kEmpty; i = (i + 1) & mask) {
+        const size_t start = home(slots_[i]);
+        if (((hole - start) & mask) < ((i - start) & mask)) {
+            slots_[hole] = slots_[i];
+            hole = i;
+        }
+    }
+    slots_[hole] = kEmpty;
+}
+
+void PageSet::clear() {
+    std::fill(slots_.begin(), slots_.end(), kEmpty);
+    count_ = 0;
 }
 
 DeviceBuffer::~DeviceBuffer() {
@@ -37,6 +88,7 @@ bool BufferPlan::request(Span span, std::string& error) {
     uint64_t end = (span.address + span.size + kMask) & ~kMask;
     auto it = requests.lower_bound(start);
     if (it != requests.begin() && std::prev(it)->second > start) { --it; }
+    if (it != requests.end() && it->first <= start && it->second >= end) { return true; }
     while (it != requests.end() && it->first < end) {
         start = std::min(start, it->first);
         end = std::max(end, it->second);
@@ -48,6 +100,12 @@ bool BufferPlan::request(Span span, std::string& error) {
 
 bool BufferPlan::write(Span span, std::string& error) {
     if (!request(span, error)) { return false; }
+    // Iterate only previously verified pages, even when a write spans a large virtual buffer.
+    auto page = digests.lower_bound(span.address & ~(kPage - 1));
+    while (page != digests.end() && page->first < span.address + span.size) {
+        staged_pages.erase(page->first);
+        page = digests.erase(page);
+    }
     owned.mark_gpu_written(span.address, span.size, sync_token, 0, 0, 0);
     writes.push_back(span);
     return true;
@@ -72,65 +130,115 @@ void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callb
 bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                         std::string& error) {
     if (!plan.request(span, error)) { return false; }
-    std::vector<RangeEntry> skip;
-    plan.owned.query_gpu_written(span.address, span.size, skip);
-    // A span with resident GPU writes is never entirely missing, even if every host read hits a hole.
-    bool has_data = !skip.empty();
+    bool has_data = false;
+    auto upload = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
+        if (!length) { return true; }
+        StagingSlice slice;
+        if (!staging_->allocate(plan.serial, length, 4, slice, error)) { return false; }
+        std::memcpy(slice.mapped, bytes, length);
+        plan.uploads.push_back({address, slice});
+        return true;
+    };
+    // Only a complete contiguous page can establish validity for arbitrary later sub-ranges.
+    auto mapped_pages = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
+        has_data = true;
+        uint64_t run = 0;
+        for (uint64_t off = 0; off < length; off += kPage) {
+            const auto page = address + off;
+            const auto digest = asagiri_mem::hash_bytes_128(bytes + off, kPage);
+            bool same;
+            {
+                std::lock_guard lock(digest_mutex_);
+                const auto it = digests_.find(page);
+                same = it != digests_.end() && it->second == digest;
+            }
+            plan.digests.emplace(page, digest);
+            plan.staged_pages.insert(page);
+            if (same) {
+                if (!upload(address + run, bytes + run, off - run)) { return false; }
+                run = off + kPage;
+            }
+        }
+        return upload(address + run, bytes + run, length - run);
+    };
     uint64_t cursor = span.address;
     auto copy_until = [&](uint64_t end) {
         while (cursor < end) {
-            const uint64_t length = std::min(end - cursor, kUploadBatch);
-            std::vector<uint8_t> bytes(length);
-            bool mapped;
-            if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, bytes.data(), length, &mapped)) {
+            const auto page = cursor & ~(kPage - 1);
+            const auto n = std::min(end - cursor, kPage - (cursor - page));
+            if (plan.staged_pages.contains(page)) {
+                has_data = true;
+                cursor += n;
+                continue;
+            }
+            if (!callbacks.memory_find) {
                 error = "invalid guest buffer read at " + std::to_string(cursor);
                 return false;
             }
-            has_data |= mapped;
-            uint64_t run = 0;
-            auto flush = [&](uint64_t limit) {
-                if (limit <= run) { return true; }
-                StagingSlice slice;
-                if (!staging_->allocate(plan.serial, limit - run, 4, slice, error)) { return false; }
-                std::memcpy(slice.mapped, bytes.data() + run, limit - run);
-                plan.uploads.push_back({cursor + run, slice});
-                return true;
-            };
-            for (uint64_t off = 0; off < length;) {
-                const uint64_t addr = cursor + off;
-                const uint64_t n = std::min(length - off, kPage - addr % kPage);
-                // Only complete pages can establish validity of future subranges.
-                if (n == kPage) {
-                    const auto digest = asagiri_mem::hash_bytes_128(bytes.data() + off, n);
-                    bool same = false;
-                    if (auto p = plan.digests.find(addr); p != plan.digests.end()) {
-                        same = p->second == digest;
-                    } else {
-                        std::lock_guard lock(digest_mutex_);
-                        const auto it = digests_.find(addr);
-                        same = it != digests_.end() && it->second == digest;
-                    }
-                    plan.digests[addr] = digest;
-                    if (same) {
-                        if (!flush(off)) { return false; }
-                        run = off + n;
-                    }
-                } else {
-                    plan.digests.erase(addr - addr % kPage);
-                    invalidate(addr, n);
+            if (n == kPage) {
+                uint64_t length = kPage;
+                while (length < kUploadBatch && length + kPage <= end - cursor &&
+                       !plan.staged_pages.contains(cursor + length)) {
+                    length += kPage;
                 }
-                off += n;
+                const auto* direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, length));
+                if (direct) {
+                    if (!mapped_pages(cursor, direct, length)) { return false; }
+                    cursor += length;
+                    continue;
+                }
+                // A discontiguous range can still contain fully mapped, reusable pages.
+                if (length > kPage) {
+                    direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, kPage));
+                    if (direct) {
+                        if (!mapped_pages(cursor, direct, kPage)) { return false; }
+                        cursor += kPage;
+                        continue;
+                    }
+                }
+            } else if (page && !plan.owned.overlaps_gpu_written(page, kPage)) {
+                const auto* full = static_cast<const uint8_t*>(callbacks.memory_find(user, page, kPage));
+                if (full) {
+                    if (!mapped_pages(page, full, kPage)) { return false; }
+                    cursor += n;
+                    continue;
+                }
             }
-            if (!flush(length)) { return false; }
-            cursor += length;
+            // A sparse mapping or a GPU-owned neighbor forbids widening. Only update the requested bytes.
+            plan.has_fallback = true;
+            plan.digests.erase(page);
+            invalidate(cursor, n);
+            const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, n));
+            if (bytes) {
+                has_data = true;
+            } else {
+                stage_scratch_.resize(n);
+                bool mapped;
+                if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, stage_scratch_.data(), n, &mapped)) {
+                    error = "invalid guest buffer read at " + std::to_string(cursor);
+                    return false;
+                }
+                has_data |= mapped;
+                bytes = stage_scratch_.data();
+            }
+            if (!upload(cursor, bytes, n)) { return false; }
+            cursor += n;
         }
         return true;
     };
-    for (const auto& slice : skip) {
-        if (!copy_until(slice.start)) { return false; }
-        cursor = slice.end;
+    const auto end = span.address + span.size;
+    if (plan.owned.overlaps_gpu_written(span.address, span.size)) {
+        has_data = true;
+        const auto& entries = plan.owned.entries();
+        auto it = std::lower_bound(entries.begin(), entries.end(), cursor,
+                                   [](const RangeEntry& entry, uint64_t addr) { return entry.end <= addr; });
+        for (; it != entries.end() && it->start < end; ++it) {
+            if (it->state != RangeState::GPU_WRITTEN) { continue; }
+            if (!copy_until(it->start)) { return false; }
+            cursor = std::min(end, it->end);
+        }
     }
-    if (!copy_until(span.address + span.size)) { return false; }
+    if (!copy_until(end)) { return false; }
     if (!has_data) { warn_unmapped(span, role, callbacks, user); }
     return true;
 }
@@ -189,54 +297,107 @@ Buffer BufferCache::scratch(BufferPlan& plan, VkDeviceSize bytes, std::string& e
 }
 
 Buffer BufferCache::resolve(Span span) const {
-    auto it = regions_.upper_bound(span.address);
-    if (it == regions_.begin()) { return {}; }
-    const auto& buffer = std::prev(it)->second;
-    return span.valid() && buffer->end >= span.address + span.size ? buffer : Buffer{};
+    if (!span.valid()) { return {}; }
+    const uint64_t end = span.address + span.size;
+    if (last_resolved_ < regions_.size()) {
+        const auto& last = regions_[last_resolved_];
+        if (last->start <= span.address && end <= last->end) { return last; }
+    }
+    auto it = std::upper_bound(regions_.begin(), regions_.end(), span.address,
+                               [](uint64_t address, const Buffer& b) { return address < b->start; });
+    if (it == regions_.begin() || (*--it)->end < end) { return {}; }
+    last_resolved_ = size_t(it - regions_.begin());
+    return *it;
+}
+
+void BufferCache::flush_uploads(VkCommandBuffer cb) {
+    if (pending_.empty()) { return; }
+    // Destinations are disjoint within this group. Source slices belong to the staging ring.
+    std::sort(pending_.begin(), pending_.end(), [](const PendingCopy& a, const PendingCopy& b) {
+        return a.dst == b.dst ? std::less<VkBuffer>{}(a.src, b.src) : std::less<VkBuffer>{}(a.dst, b.dst);
+    });
+    for (size_t i = 0; i < pending_.size();) {
+        const auto& first = pending_[i];
+        upload_regions_.clear();
+        do {
+            upload_regions_.push_back(pending_[i++].copy);
+        } while (i < pending_.size() && pending_[i].src == first.src && pending_[i].dst == first.dst);
+        vk_->cmdCopyBuffer(cb, first.src, first.dst, uint32_t(upload_regions_.size()), upload_regions_.data());
+    }
+    pending_.clear();
+    destinations_.clear();
+    VkMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                            VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
 bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error) {
     if (plan.requests.empty()) { return true; }
-    memory_barrier(*vk_, cb);
+    pending_.clear();
+    destinations_.clear();
+    bool synchronized = !plan.uploads.empty();
+    if (synchronized) { memory_barrier(*vk_, cb); }
     for (const auto& [first, last] : plan.requests) {
         if (auto existing = resolve({first, last - first})) {
             plan.pins.push_back(existing);
             continue;
         }
         uint64_t start = first, end = last;
-        auto begin = regions_.lower_bound(start);
-        if (begin != regions_.begin() && std::prev(begin)->second->end > start) { --begin; }
+        auto begin = std::lower_bound(regions_.begin(), regions_.end(), start,
+                                      [](const Buffer& b, uint64_t at) { return b->start < at; });
+        if (begin != regions_.begin() && (*std::prev(begin))->end > start) { --begin; }
         auto stop = begin;
-        while (stop != regions_.end() && stop->first < end) {
-            start = std::min(start, stop->first);
-            end = std::max(end, stop->second->end);
+        while (stop != regions_.end() && (*stop)->start < end) {
+            start = std::min(start, (*stop)->start);
+            end = std::max(end, (*stop)->end);
             ++stop;
         }
         if (!plan.migrated) { plan.original = regions_; plan.migrated = true; }
         auto buffer = create(start, end, error);
         if (!buffer) { return false; }
+        if (begin != stop && !synchronized) {
+            memory_barrier(*vk_, cb);
+            synchronized = true;
+        }
         for (auto it = begin; it != stop; ++it) {
-            const auto& old = it->second;
+            const auto& old = *it;
             plan.pins.push_back(old);
             const VkBufferCopy copy{0, old->start - start, old->end - old->start};
             vk_->cmdCopyBuffer(cb, old->buffer, buffer->buffer, 1, &copy);
         }
         if (begin != stop) { memory_barrier(*vk_, cb); }
-        regions_.erase(begin, stop);
-        regions_.emplace(start, buffer);
+        last_resolved_ = SIZE_MAX;
+        regions_.insert(regions_.erase(begin, stop), buffer);
         plan.pins.push_back(buffer);
     }
     for (const auto& upload : plan.uploads) {
         const auto dst = resolve({upload.address, upload.source.size});
         if (!dst) { error = "missing upload destination"; return false; }
         const VkBufferCopy copy{upload.source.offset, upload.address - dst->start, upload.source.size};
-        vk_->cmdCopyBuffer(cb, upload.source.buffer, dst->buffer, 1, &copy);
-        memory_barrier(*vk_, cb);
+        if (plan.has_fallback) {
+            const auto end = upload.address + copy.size;
+            auto it = std::lower_bound(destinations_.begin(), destinations_.end(), upload.address,
+                                       [](Span s, uint64_t at) { return s.address + s.size <= at; });
+            if (it != destinations_.end() && it->address < end) {
+                flush_uploads(cb);
+                it = destinations_.end();
+            }
+            destinations_.insert(it, {upload.address, copy.size});
+        }
+        pending_.push_back({upload.source.buffer, dst->buffer, copy});
     }
+    flush_uploads(cb);
     return true;
 }
 
 void BufferCache::finish(BufferPlan& plan, bool submitted) {
+    last_resolved_ = SIZE_MAX;
     if (plan.migrated && !submitted) { regions_.swap(plan.original); }
     plan.original.clear();
 }

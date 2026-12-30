@@ -7,7 +7,6 @@
 namespace asagiri_res {
 namespace {
 using namespace asagiri_op;
-constexpr uint32_t kFeedbackBinding = 3;
 constexpr uint32_t kBegin = 0, kEnd = 1, kPause = 2, kResume = 3;
 constexpr uint32_t kWord = sizeof(uint32_t);
 constexpr uint32_t kCounts = kMaxXfbStreams * kWord;
@@ -78,17 +77,19 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
 }
 
 bool Backend::prepare_capture(Batch& batch, Work& work, const State& state, std::string& error) {
-    const auto mask = work.stages.front().shader->feedback_mask;
+    const auto mask = work.stages.view(batch.stages).front().shader->feedback_mask;
     if (!mask) { return fail(error, "vertex shader lacks transform feedback outputs"); }
-    for (const auto& b : state.bindings.buffers) {
-        if (b.kind != kFeedbackBinding || !b.addr || !b.size || !(mask & (1u << b.slot))) { continue; }
+    for (unsigned bits = mask & state.bindings.xfb_mask; bits; bits &= bits - 1) {
+        const auto slot = std::countr_zero(bits);
+        const auto& b = state.bindings.xfb[slot];
+        if (!b.addr) { continue; }
         if (b.addr & 3) { return fail(error, "unaligned transform feedback buffer"); }
         const Span output{b.addr, b.size};
         // A capture can be partial. Preserve untouched bytes and previous GPU writes, including
         // those of a paused capture, before giving the range to the new writer.
         if (!buffers.stage(batch.plan, output, "transform feedback", callbacks_, user_, error) ||
             !batch.plan.write(output, error)) { return false; }
-        work.feedback_mask |= 1u << b.slot;
+        work.feedback_mask |= 1u << slot;
     }
     return true;
 }
@@ -132,15 +133,16 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
         offsets[slot] = kCounts + slot * kWord;
         sizes[slot] = kWord;
     }
-    for (const auto& b : state.bindings.buffers) {
-        if (b.kind != kFeedbackBinding || !(mask & (1u << b.slot))) { continue; }
+    for (unsigned bits = mask & state.bindings.xfb_mask; bits; bits &= bits - 1) {
+        const auto slot = std::countr_zero(bits);
+        const auto& b = state.bindings.xfb[slot];
         const auto dst = buffers.resolve({b.addr, b.size});
         if (!dst) { return fail(error, "missing transform feedback buffer"); }
-        outputs[b.slot] = dst->buffer;
-        offsets[b.slot] = b.addr - dst->start;
-        sizes[b.slot] = b.size;
-        counters[b.slot] = feedback_counters_->buffer;
-        counter_offsets[b.slot] = b.slot * kWord;
+        outputs[slot] = dst->buffer;
+        offsets[slot] = b.addr - dst->start;
+        sizes[slot] = b.size;
+        counters[slot] = feedback_counters_->buffer;
+        counter_offsets[slot] = slot * kWord;
     }
     // Each draw has a separate dynamic rendering scope. End inside it, then resume from
     // the GPU byte counts for the next draw, even across lists and submissions.

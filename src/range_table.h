@@ -5,8 +5,9 @@
 #include "asagiri/asagiri.h"
 
 #include <cstdint>
-#include <vector>
 #include <memory>
+#include <span>
+#include <vector>
 
 namespace asagiri_res { struct DeviceBuffer; }
 using RangeOwner = std::shared_ptr<asagiri_res::DeviceBuffer>;
@@ -30,6 +31,13 @@ struct RangeEntry {
     RangeOwner owner;
 };
 
+struct RangeWrite {
+    uint64_t address, length, writer_sync_token;
+    asagiri_vulkan_handle writer_fence, device_buffer;
+    uint64_t device_offset;
+    RangeOwner owner;
+};
+
 // Sorted, non-overlapping intervals [start, end) with sub-range split and adjacent merge.
 class RangeTable {
 public:
@@ -37,6 +45,9 @@ public:
     void mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
                           asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
                           uint64_t device_offset, RangeOwner owner = {});
+    // Apply all valid writes at once, with later writes taking precedence.
+    void mark_gpu_written_batch(std::span<const RangeWrite> writes);
+    bool overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept;
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
     // Retires a completed writer's fence without discarding its pending device data.
@@ -50,4 +61,7 @@ public:
 
 private:
     std::vector<RangeEntry> entries_;
+    // Empty between calls so a submission snapshot only copies live intervals.
+    std::vector<RangeEntry> merged_;
+    std::vector<size_t> sorted_, active_;
 };

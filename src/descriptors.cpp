@@ -3,6 +3,7 @@
 #include "backend.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace asagiri_res {
@@ -13,9 +14,7 @@ constexpr uint32_t kArray = 117, kFuncs = 118, kDepth = 119, kMap = 120;
 constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0x310};
 
 Span binding(const State& state, uint32_t stage, uint32_t kind, uint32_t slot) {
-    for (const auto& b : state.bindings.buffers) {
-        if (b.kind == kind && b.stage == stage && b.slot == slot) { return {b.addr, b.size}; }
-    }
+    if (const auto* b = state.bindings.find_buffer(kind, stage, slot)) { return {b->addr, b->size}; }
     return {};
 }
 
@@ -23,14 +22,21 @@ void driver_constants(const State& state, const asagiri_op::Draw* draw, void* ba
     auto write = [&](uint32_t offset, uint32_t value) {
         if (offset + 4 <= size) { std::memcpy(static_cast<uint8_t*>(base) + offset, &value, 4); }
     };
-    for (const auto& b : state.bindings.buffers) {
-        if (b.slot >= 16 || b.stage > 5 || (b.stage == 5) != (draw == nullptr)) { continue; }
-        if (b.kind != 1 && !(b.stage == 5 && b.kind == 0)) { continue; }
-        const uint32_t offset = (b.kind == 1 ? kStorageBase[b.stage] : 0x210u) + b.slot * 16;
-        write(offset, uint32_t(b.addr));
-        write(offset + 4, uint32_t(b.addr >> 32));
-        write(offset + 8, uint32_t(b.size));
+    auto emit = [&](unsigned mask, const asagiri_vk::HotBufferSlot* slots, uint32_t start) {
+        for (; mask; mask &= mask - 1) {
+            const auto slot = std::countr_zero(mask);
+            const auto& b = slots[slot];
+            const auto offset = start + slot * 16;
+            write(offset, uint32_t(b.addr));
+            write(offset + 4, uint32_t(b.addr >> 32));
+            write(offset + 8, uint32_t(b.size));
+        }
+    };
+    const auto& b = state.bindings;
+    for (unsigned i = draw ? 0 : 5; i < (draw ? 5u : 6u); ++i) {
+        emit(b.ssbo_mask[i], b.ssbo[i], kStorageBase[i]);
     }
+    if (!draw) { emit(b.ubo_mask[5], b.ubo[5], 0x210); }
     if (draw) {
         write(0x640, draw->kind >= asagiri_vk::kDrawKindBaseVertex ? draw->base_vertex : 0);
         write(0x644, asagiri_vk::instanced(*draw) ? draw->base_instance : 0);
@@ -55,7 +61,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     }
     const asagiri_vk::ShaderKey key{id.address, id.generation, stage, active.set_ns};
     if (!shaders_.capture(key, callbacks_, user_, batch.shaders, error)) { return false; }
-    auto& pass = work.stages.emplace_back();
+    auto& pass = work.stages.append(batch.stages);
     pass.shader = batch.shaders.at(key);
     const auto& meta = pass.shader->bindings;
     if (meta.entries.empty()) { return true; }
@@ -79,9 +85,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         uint32_t value = 0;
         if (span.valid() && index < span.size / 4) {
             const auto address = span.address + index * 4;
-            std::vector<RangeEntry> writes;
-            batch.plan.owned.query_gpu_written(address, 4, writes);
-            if (!writes.empty()) { stale = true; return 0u; }
+            if (batch.plan.owned.overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
             asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
         }
         return value;
@@ -90,9 +94,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     if (stale) { error = "indexed table depends on GPU-written bytes"; return false; }
     StagingSlice formats;
     for (const auto& entry : meta.entries) {
-        auto& dst = pass.descriptors.emplace_back();
+        auto& dst = pass.descriptors.append(batch.descriptors);
         if (entry.aux_flags & kSharedBinding) { continue; }
-        batch.counts[static_cast<VkDescriptorType>(entry.descriptor_type)] += entry.descriptor_count;
+        batch.count(static_cast<VkDescriptorType>(entry.descriptor_type)) += entry.descriptor_count;
         if (entry.binding == kArray || entry.binding == kDepth) { continue; }
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
@@ -173,15 +177,15 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             const uint32_t handle = word(source, off);
             if (stale) { error = "image handle depends on GPU-written bytes"; return false; }
             // An absent CB2 image binding cannot implicitly select an unrelated texture at TIC index zero.
-            const bool bound = handle || source != 2 || (std::any_of(state.bindings.images.begin(),
-                state.bindings.images.end(), [&](const auto& b) { return b.stage == stage && 72 + 2 * b.slot == off; }));
+            const bool bound = handle || source != 2 ||
+                               (off >= 72 && !(off & 1) && state.bindings.image_bound(stage, (off - 72) / 2));
             if (bound && !prepare_texture(batch, state, dst.sample, handle, flags, error, true)) { return false; }
             const auto& tic = dst.sample.tic;
             if (entry.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
                 if (!prepare_texel(batch, dst, tic, flags, error)) { return false; }
                 continue;
             }
-            if (tic.gva && tic.tic0) { batch.rendered.insert(tic.gva); }
+            if (tic.gva && tic.tic0) { batch.mark_rendered(tic.gva); }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
         if (dst.device.size) {
@@ -192,10 +196,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     // All input descriptors on this stage see bytes from before the draw/dispatch.
     for (size_t i = 0; i < meta.entries.size(); ++i) {
         const auto& entry = meta.entries[i];
-        auto span = pass.descriptors[i].device;
+        auto span = pass.descriptors.view(batch.descriptors)[i].device;
         if (entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
             // SNX_FMT has four std140 arrays of 8, 32, 8 and 32 scalar elements respectively.
-            const auto& sample = pass.descriptors[i].sample;
+            const auto& sample = pass.descriptors.view(batch.descriptors)[i].sample;
             const auto& tic = sample.tic;
             const auto fmt = asagiri_tex::map_tic_format(tic.tic0, sample.srgb, memory_.d24s8_supported());
             const uint32_t slot = entry.binding - 34;
@@ -226,13 +230,16 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
 
 bool Backend::allocate_pool(Batch& batch, std::string& error) {
     if (!batch.sets) { return true; }
-    std::vector<VkDescriptorPoolSize> sizes;
-    for (const auto& [type, count] : batch.counts) { sizes.push_back({type, count}); }
+    VkDescriptorPoolSize sizes[std::size(Batch::types)];
+    uint32_t count = 0;
+    for (size_t i = 0; i < std::size(Batch::types); ++i) {
+        if (batch.desc_counts[i]) { sizes[count++] = {Batch::types[i], batch.desc_counts[i]}; }
+    }
     VkDescriptorPoolCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     info.maxSets = batch.sets;
-    info.poolSizeCount = static_cast<uint32_t>(sizes.size());
-    info.pPoolSizes = sizes.data();
+    info.poolSizeCount = count;
+    info.pPoolSizes = sizes;
     if (vk_->createDescriptorPool(device_, &info, nullptr, &batch.pool) != VK_SUCCESS) {
         error = "vkCreateDescriptorPool failed";
         return false;
@@ -244,14 +251,14 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                         const Image& depth, bool& read_only, std::string& error) {
     // Resolve storage views first so simultaneous sampled aliases can use the same GENERAL layout.
     batch.storage_images.clear();
-    for (auto& stage : work.stages) {
+    for (auto& stage : work.stages.view(batch.stages)) {
         const auto& entries = stage.shader->bindings.entries;
         for (size_t i = 0; i < entries.size(); ++i) {
             if (entries[i].descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-                !bind_storage(batch, stage.descriptors[i], entries[i].aux_flags, cb, error)) { return false; }
+                !bind_storage(batch, stage.descriptors.view(batch.descriptors)[i], entries[i].aux_flags, cb, error)) { return false; }
         }
     }
-    for (auto& stage : work.stages) {
+    for (auto& stage : work.stages.view(batch.stages)) {
         const auto& meta = stage.shader->bindings;
         if (meta.entries.empty()) { continue; }
         VkDescriptorSetAllocateInfo alloc{};
@@ -272,7 +279,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         for (size_t i = 0; i < meta.entries.size(); ++i) {
             const auto& e = meta.entries[i];
             if (e.aux_flags & kSharedBinding) { continue; }
-            auto& binding = stage.descriptors[i];
+            auto& binding = stage.descriptors.view(batch.descriptors)[i];
             auto& write = writes.emplace_back();
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             write.dstSet = set;

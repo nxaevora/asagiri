@@ -12,6 +12,10 @@
 
 namespace op = asagiri_op;
 
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+void check_stream(const std::vector<uint8_t>& wire);
+#endif
+
 namespace {
 
 int failures = 0;
@@ -115,7 +119,29 @@ std::vector<uint8_t> make_native(uint32_t size, uint32_t version = op::kNativeVe
 }
 
 op::DecodeResult decode(const std::vector<uint8_t>& list) {
-    return op::decode_command_list(list.data(), list.size());
+    auto result = op::decode_command_list(list.data(), list.size());
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+    // Exercise the same field assertions and malformed payloads through both paths.
+    op::DecodedStream stream;
+    std::string error;
+    const bool ok = op::decode_command_stream_append(list.data(), list.size(), stream, error);
+    expect_value("compact success", ok, result.code == op::DecodeResultCode::Ok);
+    expect_value("compact status", stream.status, result.code);
+    expect_value("compact diagnostic", error, result.error);
+    expect_value("compact count", stream.ops.size(), result.ops.size());
+    if (ok && stream.ops.size() == result.ops.size()) {
+        for (size_t i = 0; i < stream.ops.size(); ++i) {
+            auto& legacy = result.ops[i];
+            op::DecodedOp expanded;
+            stream.ops[i].expand(stream, expanded);
+            expect_value("compact opcode", expanded.code, legacy.code);
+            expect_value("compact offset", expanded.offset, legacy.offset);
+            expect_value("compact type", expanded.value.index(), legacy.value.index());
+            legacy = expanded;
+        }
+    }
+#endif
+    return result;
 }
 
 void put_target(std::vector<uint8_t>& out, size_t offset, uint64_t texture, uint32_t generation, uint32_t has_view,
@@ -822,7 +848,8 @@ void test_bind_vertex_attrib() {
 void test_set_raster() {
     const uint32_t sizes[6] = {24, 16, 24, 16, 16, 16};
     for (uint32_t which = 0; which <= 5; ++which) {
-        std::vector<uint8_t> legacy(16, 0);
+        // Padding after the known words must not displace the native polygon offset.
+        std::vector<uint8_t> legacy(which == 2 ? 96 : 16, 0);
         put_u32(legacy, 0, which);
         put_u32(legacy, 4, 0x11);
         put_u32(legacy, 8, 0x22);
@@ -1429,6 +1456,18 @@ void test_all_wire_ops() {
         expect_value("wire offset", result.ops[i].offset, offsets[code]);
     }
     check_wire_fields(result);
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+    auto& program = entries[op::kNvnOpBindProgram];
+    program.native = make_native(40 + 2 * op::kProgramStageRecordBytes);
+    put_u32(program.native, 36, 2);
+    put_words(program.native, 40 + 56, {1, 3, 32, 9});
+    put_u32(program.native, 40 + op::kProgramStageRecordBytes, 1);
+    list.clear();
+    for (uint32_t code = 1; code < std::size(entries); ++code) {
+        if (code != op::kNvnOpCall) { append_entry(list, code, entries[code].raw, entries[code].native); }
+    }
+    check_stream(list);
+#endif
 }
 
 void test_multiple_ops() {
