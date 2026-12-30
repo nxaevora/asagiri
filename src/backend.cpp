@@ -193,7 +193,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
     if (draw.kind >= kDrawKindIndexed) {
         if (!draw.type) {
-            if (batch.plan.ownership({draw.address, draw.count}).overlaps_gpu_written(draw.address, draw.count)) {
+            if (batch.plan.owned.overlaps_gpu_written(draw.address, draw.count)) {
                 return fail(error, "GPU-written 8-bit indices require conversion");
             }
             std::vector<uint8_t> indices(draw.count);
@@ -232,6 +232,10 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (!prepare_vertex(batch, state.pipeline.vertex_layout, mask, binding, error)) { return false; }
     }
     if (candidate.capturing && !prepare_capture(batch, work, state, error)) { return false; }
+    if (auto* profile = batch.plan.profile) {
+        profile->draws.fetch_add(1, std::memory_order_relaxed);
+        if (work.feedback_mask) { profile->xfb_draws.fetch_add(1, std::memory_order_relaxed); }
+    }
     ++candidate.counters.draws;
     return true;
 }

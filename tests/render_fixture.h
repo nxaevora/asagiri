@@ -85,7 +85,8 @@ struct Fixture {
         if (f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, f.fence) != VK_SUCCESS) { std::abort(); }
     }
 
-    bool init(asagiri_log_fn log = nullptr, asagiri_command_buffers_ready_fn handoff = ready) {
+    bool init(asagiri_log_fn log = nullptr, asagiri_command_buffers_ready_fn handoff = ready,
+              asagiri_memory_find_fn lookup = find) {
         std::string error;
         if (!createTestContext(ctx, error)) {
             std::fprintf(stderr, "Vulkan bootstrap failed: %s\n", error.c_str());
@@ -115,7 +116,7 @@ struct Fixture {
         auto& cb = info.callbacks;
         cb.size = sizeof(cb);
         cb.version = ASAGIRI_INTERFACE_VERSION;
-        cb.memory_find = find;
+        cb.memory_find = lookup;
         cb.object_find = object;
         cb.command_buffers_ready = handoff;
         cb.log = log ? log : [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };

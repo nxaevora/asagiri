@@ -51,6 +51,28 @@ struct Sample {
     std::shared_ptr<std::vector<UploadLevel>> upload;
 };
 
+class PreparedSampleCache {
+public:
+    struct Key {
+        uint64_t texture, sampler;
+        uint32_t texture_generation, sampler_generation, handle, flags;
+        bool storage;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry {
+        Key key{};
+        Sample sample;
+        Span tic, tsc, image;
+        size_t writes = 0;
+        bool valid = false;
+    };
+    Entry& lookup(Key key);
+private:
+    std::vector<Entry> slots_;
+    size_t used_ = 0;
+    Entry& locate(Key key);
+};
+
 struct Descriptor {
     uint64_t storage_gva = 0;
     VkDescriptorBufferInfo host{};
@@ -120,6 +142,7 @@ struct Batch {
     std::vector<Work> work;
     std::vector<Stage> stages;
     std::vector<Descriptor> descriptors;
+    PreparedSampleCache samples;
     std::vector<Sample> indexed_samples;
     std::vector<UploadLevel> upload_levels;
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
@@ -173,7 +196,7 @@ class DescriptorPoolArena {
         VkDescriptorSet set;
     };
     std::vector<Entry> slots_;
-    std::vector<uint8_t> arena_, key_;
+    std::vector<uint64_t> arena_, key_;
     size_t used_ = 0;
     void grow();
 public:

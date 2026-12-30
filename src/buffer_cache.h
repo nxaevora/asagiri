@@ -3,6 +3,7 @@
 #pragma once
 
 #include "guest_memory.h"
+#include "profile.h"
 #include "range_table.h"
 #include "staging_ring.h"
 
@@ -38,7 +39,7 @@ public:
     bool contains(uint64_t page) const;
     void insert(uint64_t page);
     void erase(uint64_t page);
-    void clear();
+    void erase_range(uint64_t lo, uint64_t hi);
 
 private:
     std::vector<uint64_t> slots_;
@@ -75,15 +76,13 @@ struct BufferPlan {
         uint64_t address;
         StagingSlice source;
     };
+    Profile* profile = nullptr;
     uint64_t serial = 0;
     uint64_t sync_token = 0;
     RangeTable owned;
     std::map<uint64_t, uint64_t> requests;
     std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
     PageSet written_pages;
-    PageSet owned_write_pages;
-    bool owned_write_overflow = false;
-    size_t owned_flushed = 0;
     PageSet staged_pages;
     std::vector<Upload> uploads;
     bool has_fallback = false;
@@ -98,8 +97,6 @@ struct BufferPlan {
         buffer->pinned_serial = serial;
     }
     bool request(Span span, std::string& error);
-    bool overlaps_pending_write(Span span) const;
-    const RangeTable& ownership(Span span);
     bool write(Span span, std::string& error);
 };
 

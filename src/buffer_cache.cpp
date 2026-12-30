@@ -64,9 +64,18 @@ void PageSet::erase(uint64_t page) {
     slots_[hole] = kEmpty;
 }
 
-void PageSet::clear() {
-    std::fill(slots_.begin(), slots_.end(), kEmpty);
-    count_ = 0;
+void PageSet::erase_range(uint64_t lo, uint64_t hi) {
+    if (!count_ || lo >= hi) { return; }
+    const auto first = lo / kPage;
+    const auto last = (hi - 1) / kPage;
+    if (last - first <= count_ / 4) {
+        for (auto i = first; i <= last; ++i) { erase(i * kPage); }
+        return;
+    }
+    for (size_t i = 0; count_ && i < slots_.size();) {
+        if (slots_[i] >= first * kPage && slots_[i] < hi) { erase(slots_[i]); }
+        else { ++i; }
+    }
 }
 
 size_t PageDigestTable::locate(uint64_t page) const {
@@ -160,51 +169,16 @@ bool BufferPlan::write(Span span, std::string& error) {
     if (!request(span, error)) { return false; }
     writes.push_back(span);
     if (span.size > 64 * kPage) {
-        staged_pages.clear();
-        owned_write_overflow = true;
+        staged_pages.erase_range(span.address, span.address + span.size);
     } else {
         for (auto p = span.address & ~(kPage - 1); p < span.address + span.size; p += kPage) {
             written_pages.insert(p);
             staged_pages.erase(p);
-            owned_write_pages.insert(p);
         }
     }
+    // Interleaved captures need exact ownership immediately. Update only the affected intervals.
+    owned.mark_gpu_written(span.address, span.size, sync_token, 0, 0, 0);
     return true;
-}
-
-bool BufferPlan::overlaps_pending_write(Span span) const {
-    if (!span.valid() || owned_flushed == writes.size()) { return false; }
-    if (owned_write_overflow) { return true; }
-    // Avoid walking a huge virtual input when only a few pending spans could intersect its pages.
-    if (span.size > kUploadBatch) {
-        const auto first = span.address / kPage;
-        const auto last = (span.address + span.size - 1) / kPage;
-        for (size_t i = owned_flushed; i < writes.size(); ++i) {
-            const auto w = writes[i];
-            if (w.address / kPage <= last && (w.address + w.size - 1) / kPage >= first) { return true; }
-        }
-        return false;
-    }
-    for (auto p = span.address / kPage; p <= (span.address + span.size - 1) / kPage; ++p) {
-        if (owned_write_pages.contains(p * kPage)) { return true; }
-    }
-    return false;
-}
-
-const RangeTable& BufferPlan::ownership(Span span) {
-    // Page hits include neighbors that would prevent widening a partial upload.
-    if (overlaps_pending_write(span)) {
-        std::vector<RangeWrite> pending;
-        pending.reserve(writes.size() - owned_flushed);
-        for (size_t i = owned_flushed; i < writes.size(); ++i) {
-            pending.push_back({writes[i].address, writes[i].size, sync_token, 0, 0, 0, {}});
-        }
-        owned.mark_gpu_written_batch(pending);
-        owned_flushed = writes.size();
-        owned_write_pages.clear();
-        owned_write_overflow = false;
-    }
-    return owned;
 }
 
 void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging) {
@@ -225,8 +199,9 @@ void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callb
 
 bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                         std::string& error) {
+    ProfileTimer timer(plan.profile, &Profile::buffer_stage);
     if (!plan.request(span, error)) { return false; }
-    const auto& owned = plan.ownership(span);
+    const auto& owned = plan.owned;
     bool has_data = false;
     auto upload = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         if (!length) { return true; }
@@ -252,15 +227,16 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 unchanged[i] = old && *old == hashes[i];
             }
         }
-        if (plan.digests.empty()) { plan.digests.reserve(std::max<size_t>(64, count)); }
         uint64_t run = 0;
         for (size_t i = 0; i < count; ++i) {
             const auto off = i * kPage;
-            plan.digests.emplace_back(address + off, hashes[i]);
             plan.staged_pages.insert(address + off);
             if (unchanged[i]) {
                 if (!upload(address + run, bytes + run, off - run)) { return false; }
                 run = off + kPage;
+            } else {
+                if (plan.digests.empty()) { plan.digests.reserve(std::max<size_t>(64, count)); }
+                plan.digests.emplace_back(address + off, hashes[i]);
             }
         }
         return upload(address + run, bytes + run, length - run);

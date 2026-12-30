@@ -199,8 +199,58 @@ bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<U
                        [&](UploadLevel level) { out.append(batch.upload_levels) = level; }, error);
 }
 
+PreparedSampleCache::Entry& PreparedSampleCache::locate(Key key) {
+    uint64_t hash = key.texture ^ std::rotl(key.sampler, 19) ^ (uint64_t(key.handle) << 32) ^ key.flags;
+    hash ^= (uint64_t(key.texture_generation) << 32) | key.sampler_generation;
+    hash ^= uint64_t(key.storage) << 63;
+    hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ull;
+    hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
+    const auto mask = slots_.size() - 1;
+    size_t i = (hash ^ (hash >> 31)) & mask;
+    while (slots_[i].valid && slots_[i].key != key) { i = (i + 1) & mask; }
+    return slots_[i];
+}
+
+PreparedSampleCache::Entry& PreparedSampleCache::lookup(Key key) {
+    if (used_ * 2 >= slots_.size()) {
+        std::vector<Entry> old(std::max<size_t>(16, 2 * slots_.size()));
+        slots_.swap(old);
+        for (auto& slot : old) {
+            if (slot.valid) { locate(slot.key) = std::move(slot); }
+        }
+    }
+    auto& slot = locate(key);
+    if (!slot.valid) {
+        slot.key = key;
+        ++used_;
+    }
+    return slot;
+}
+
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
                               std::string& error, bool storage) {
+    ProfileTimer timer(batch.plan.profile, &Profile::texture_prepare);
+    const auto& texture = state.bindings.texture_pool;
+    const auto& sampler = state.bindings.sampler_pool;
+    auto& cached = batch.samples.lookup({texture.pool, sampler.pool, texture.generation, sampler.generation,
+                                         handle, flags, storage});
+    const auto writes = batch.plan.writes.size();
+    auto changed = [&](Span span) {
+        return span.size && batch.plan.owned.overlaps_gpu_written(span.address, span.size);
+    };
+    if (cached.valid && !batch.was_rendered(cached.sample.tic.gva) && !batch.was_rendered(cached.image.address) &&
+        (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {
+        cached.writes = writes;
+        sample = cached.sample;
+        return true;
+    }
+    cached.tic = cached.tsc = cached.image = {};
+    auto remember = [&] {
+        cached.sample = sample;
+        cached.writes = writes;
+        cached.valid = true;
+        return true;
+    };
     sample = {};
     sample.type = shader_view_type(flags);
     sample.shadow = flags & (1u << 19);
@@ -218,15 +268,17 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
                                                   sizeof(words))) {
             return fail(error, "unmapped texture or sampler descriptor");
         }
+        auto& source = kind == ASAGIRI_POOL_TEXTURE ? cached.tic : cached.tsc;
+        source = {desc.gpu_address + offset, sizeof(words)};
         return true;
     };
     Words tic{}, tsc{};
     if (!entry(state.bindings.texture_pool, ASAGIRI_POOL_TEXTURE, handle & 0xfffff, tic)) { return false; }
     sample.tic = decode_tic(tic.data());
     const auto& t = sample.tic;
-    if (!t.tic0 || !t.gva) { return true; }
+    if (!t.tic0 || !t.gva) { return remember(); }
     // Storage descriptors have a TIC but no sampler. Buffer TICs use a VkBufferView instead of an image.
-    if (storage && t.header_version == 0 && t.tex_type == 6) { return true; }
+    if (storage && t.header_version == 0 && t.tex_type == 6) { return remember(); }
     if (!storage && !entry(state.bindings.sampler_pool, ASAGIRI_POOL_SAMPLER, handle >> 20, tsc)) { return false; }
     sample.type = tic_view_type(t.tex_type);
     const auto format = map_tic_format(t.tic0, t.srgb, true);
@@ -244,10 +296,11 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     if (!image) { return false; }
     if (!storage && !submit_tex_init_.view(*image, sample_view(sample, image, layer, memory_.d24s8_supported()),
                                            error)) { return false; }
-    if (submit_tex_init_.initialized(t)) { return true; }
+    cached.image = {image->gva, image->storage_size};
+    if (submit_tex_init_.initialized(t)) { return remember(); }
     if (auto it = batch.uploads.find(tic); it != batch.uploads.end()) {
         sample.upload = it->second;
-        return true;
+        return remember();
     }
     const bool volume = t.tex_type == 2;
     const GuestImage src{t.gva, 0, 0, t.width, t.height, volume ? t.depth : 1, t.levels, volume ? 1 : t.depth,
@@ -265,7 +318,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     submit_tex_init_.define(image, all);
     sample.upload = upload;
     batch.uploads.emplace(tic, std::move(upload));
-    return true;
+    return remember();
 }
 
 namespace {

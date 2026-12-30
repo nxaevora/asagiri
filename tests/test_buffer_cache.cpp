@@ -358,7 +358,11 @@ void staging(Fixture& f) {
     BufferPlan second;
     second.serial = 2;
     stage(second, 256);
-    check(second.uploads.empty(), "sibling reuses full page");
+    check(second.uploads.empty() && second.digests.empty(), "unchanged page needs no upload or commit");
+    stage(second, 4096);
+    check(second.write({base + 4096, 65 * 4096}, error), "large overlapping write");
+    check(second.staged_pages.contains(base) && !second.staged_pages.contains(base + 4096),
+          "large write preserves unrelated pages");
     src[300]++;
     BufferPlan third;
     third.serial = 3;
@@ -367,8 +371,8 @@ void staging(Fixture& f) {
     check(third.uploads.size() == 1 && third.uploads[0].source.size == 4096, "changed page staged once");
     check(third.write({base, 64}, error), "mark partial GPU write");
     cache.commit(third);
-    check(!third.overlaps_pending_write({base + 4096, 1u << 26}), "large disjoint input stays deferred");
-    check(!third.owned_flushed && !third.overlaps_pending_write({base + 4096, 8}), "disjoint write stays deferred");
+    check(third.owned.overlaps_gpu_written(base, 64) && !third.owned.overlaps_gpu_written(base + 64, 1),
+          "exact write visible immediately");
     BufferPlan fourth;
     fourth.serial = 4;
     stage(fourth, 256);
@@ -378,15 +382,15 @@ void staging(Fixture& f) {
     check(fourth.uploads.size() == 2 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
     BufferPlan mixed;
     mixed.serial = 5;
-    check(mixed.write({base + 32, 64}, error) && mixed.write({base + 128, 16}, error), "defer two writes");
+    check(mixed.write({base + 32, 64}, error) && mixed.write({base + 128, 16}, error), "track two writes");
     stage(mixed, 0);
-    check(mixed.owned_flushed == 2 && mixed.uploads.size() == 3 &&
+    check(mixed.uploads.size() == 3 &&
           mixed.uploads[0].address == base && mixed.uploads[0].source.size == 32 &&
           mixed.uploads[1].address == base + 96 && mixed.uploads[1].source.size == 32 &&
           mixed.uploads[2].address == base + 144 && mixed.uploads[2].source.size == 112, "exact CPU neighbors");
-    check(mixed.write({base, 65 * 4096}, error), "defer large write");
+    check(mixed.write({base, 65 * 4096}, error), "track large write");
     stage(mixed, 4096);
-    check(mixed.owned_flushed == 3 && mixed.uploads.size() == 3, "large GPU write covers page");
+    check(mixed.uploads.size() == 3, "large GPU write covers page");
 }
 
 void counters(Fixture& f) {

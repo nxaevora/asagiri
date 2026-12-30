@@ -49,10 +49,10 @@ const T* descriptor(const asagiri_objects::Snapshot& objects, asagiri_object_kin
     return it != objects.end() && it->second ? std::get_if<T>(it->second.get()) : nullptr;
 }
 
-bool event_value(uint64_t address, const CounterState& state, BufferPlan& plan, const asagiri_callbacks& callbacks,
+bool event_value(uint64_t address, const CounterState& state, const BufferPlan& plan, const asagiri_callbacks& callbacks,
                  void* user, uint32_t& value, std::string& error) {
     std::vector<RangeEntry> owned;
-    plan.ownership({address, 4}).query_gpu_written(address, 4, owned);
+    plan.owned.query_gpu_written(address, 4, owned);
     if (owned.empty()) {
         return asagiri_mem::copy_from_guest_strict(callbacks, user, address, &value, 4) ||
                fail(error, "SIGNAL_EVENT ADD on unmapped guest word");

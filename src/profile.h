@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "asagiri/asagiri.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <string_view>
+
+namespace asagiri_res {
+
+// Producers only accumulate nanoseconds. The completion thread drains the counters every five seconds.
+struct Profile {
+    using Clock = std::chrono::steady_clock;
+    using Counter = std::atomic<uint64_t>;
+    Counter decode{}, buffer_stage{}, texture_prepare{}, record{}, readback{}, submit_wait{};
+    Counter draws{}, xfb_draws{}, uploads{};
+    Clock::time_point start = Clock::now();
+    uint64_t frames = 0;
+
+    static bool enabled(const char* value) { return value && std::string_view(value) == "1"; }
+
+    void complete(bool last, Clock::time_point now, asagiri_log_fn log, void* user) {
+        frames += last;
+        if (now - start < std::chrono::seconds(5)) { return; }
+        const double scale = frames ? 1.0 / frames : 1.0;
+        auto average = [&](Counter& c) { return c.exchange(0, std::memory_order_relaxed) * scale; };
+        char line[512];
+        std::snprintf(line, sizeof(line),
+                      "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
+                      "record_us=%.1f readback_us=%.1f submit_wait_us=%.1f draws=%.1f xfb_draws=%.1f uploads=%.1f",
+                      static_cast<unsigned long long>(frames), average(decode) / 1000, average(buffer_stage) / 1000,
+                      average(texture_prepare) / 1000, average(record) / 1000, average(readback) / 1000,
+                      average(submit_wait) / 1000, average(draws), average(xfb_draws), average(uploads));
+        frames = 0;
+        start = now;
+        log(user, ASAGIRI_LOG_INFO, line);
+    }
+};
+
+class ProfileTimer {
+    Profile::Counter* counter_;
+    Profile::Clock::time_point start_;
+public:
+    ProfileTimer(Profile* profile, Profile::Counter Profile::*field)
+        : counter_(profile ? &(profile->*field) : nullptr) {
+        if (counter_) { start_ = Profile::Clock::now(); }
+    }
+    ~ProfileTimer() {
+        if (counter_) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Profile::Clock::now() - start_);
+            counter_->fetch_add(ns.count(), std::memory_order_relaxed);
+        }
+    }
+};
+
+} // namespace asagiri_res

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <type_traits>
 
 namespace asagiri_res {
 
@@ -100,9 +101,9 @@ bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDes
                                  std::span<VkWriteDescriptorSet> writes, VkDescriptorSet& set, std::string& error) {
     // Serialize values only. Neither stack pointers nor struct padding identify a binding.
     key_.clear();
-    auto append = [&](const auto& value) {
-        const auto* p = reinterpret_cast<const uint8_t*>(&value);
-        key_.insert(key_.end(), p, p + sizeof(value));
+    auto append = [&](auto value) {
+        if constexpr (std::is_pointer_v<decltype(value)>) { key_.push_back(reinterpret_cast<uintptr_t>(value)); }
+        else { key_.push_back(static_cast<uint64_t>(value)); }
     };
     append(layout);
     append(static_cast<uint32_t>(writes.size()));
@@ -111,6 +112,7 @@ bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDes
     append(total);
     for (const auto& w : writes) {
         append(w.dstBinding);
+        append(w.dstArrayElement);
         append(w.descriptorType);
         append(w.descriptorCount);
         for (uint32_t i = 0; i < w.descriptorCount; ++i) {
@@ -128,13 +130,15 @@ bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDes
         }
     }
     if (used_ * 2 >= slots_.size()) { grow(); }
-    const auto hash = asagiri_mem::hash_bytes_128(key_.data(), key_.size()).lo;
+    const auto digest = asagiri_mem::hash_bytes_128(reinterpret_cast<const uint8_t*>(key_.data()),
+                                                    key_.size() * sizeof(uint64_t));
+    const auto hash = digest.lo ^ digest.hi;
     const size_t mask = slots_.size() - 1;
     size_t i = hash & mask;
     while (slots_[i].set) {
         const auto& entry = slots_[i];
         if (entry.hash == hash && entry.length == key_.size() &&
-            !std::memcmp(arena_.data() + entry.offset, key_.data(), key_.size())) {
+            std::equal(key_.begin(), key_.end(), arena_.begin() + entry.offset)) {
             set = entry.set;
             return true;
         }
@@ -227,7 +231,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         uint32_t value = 0;
         if (span.valid() && index < span.size / 4) {
             const auto address = span.address + index * 4;
-            if (batch.plan.ownership({address, 4}).overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
+            if (batch.plan.owned.overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
             asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
         }
         return value;
@@ -245,7 +249,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             auto span = bank_span(bank);
             if (span.valid()) {
                 span.size = std::min<uint64_t>(bytes, span.size);
-                if (((span.address & 255) || span.size < off) && !batch.plan.overlaps_pending_write(span) &&
+                if (((span.address & 255) || span.size < off) &&
                     !batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
                     StagingSlice slice;
                     if (!allocate(bytes, slice)) { return false; }

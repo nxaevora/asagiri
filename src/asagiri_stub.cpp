@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <array>
 #include <bit>
@@ -80,7 +81,11 @@ struct SubmissionPoolSlot {
     std::shared_ptr<asagiri_res::Batch> abandoned;
 };
 
+using asagiri_res::Profile;
+using asagiri_res::ProfileTimer;
+
 struct asagiri {
+    std::unique_ptr<Profile> profile;
     std::mutex stream_pool_mutex;
     asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
     size_t pooled = 0;
@@ -749,12 +754,15 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
         std::string error;
-        if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
-                                                       stream, error)) {
-            if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
-                return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
+        {
+            ProfileTimer timer(instance->profile.get(), &Profile::decode);
+            if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
+                                                           stream, error)) {
+                if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
+                    return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
+                }
+                return reject_list(instance, i, error, out_reason);
             }
-            return reject_list(instance, i, error, out_reason);
         }
         for (auto& op : std::span(stream.ops).subspan(stream.lists.back().op_begin)) {
             if (!instance->backend.prepare(*snapshot.batch, candidate, op, stream, error)) {
@@ -895,6 +903,7 @@ void asagiri_thread_main(asagiri* instance) {
         bool recorded = false;
         if (!instance->sticky_device_error.load(std::memory_order_acquire)) {
             try {
+                ProfileTimer timer(instance->profile.get(), &Profile::record);
                 recorded = record_snapshot(instance, snapshot);
             } catch (const std::bad_alloc&) {
                 log_vulkan_error(instance, "asagiri thread: recording failed", VK_ERROR_OUT_OF_HOST_MEMORY);
@@ -977,6 +986,10 @@ void completion_thread_main(asagiri* instance) {
         }
         // A frame callback can release the next producer immediately. Make the
         // completed slot visible first, even if the callback wakes another core.
+        if (instance->profile) {
+            instance->profile->complete(snapshot.is_frame_last == 1, Profile::Clock::now(),
+                                        instance->callbacks.log, instance->user_data);
+        }
         if (snapshot.is_frame_last == 1) { instance->callbacks.frame_done(instance->user_data, snapshot.frame_number); }
         {
             std::lock_guard lock(instance->submit_mutex);
@@ -1116,6 +1129,7 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     }
 
     try {
+        if (Profile::enabled(std::getenv("ASAGIRI_PROFILE"))) { instance->profile = std::make_unique<Profile>(); }
         instance->backend.init(instance->device, instance->loader, *info, instance->objects);
     } catch (const std::bad_alloc&) {
         delete instance;
@@ -1212,6 +1226,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     try {
         Snapshot snapshot;
         auto batch = snapshot.batch = std::make_shared<asagiri_res::Batch>();
+        batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
         {
@@ -1233,6 +1248,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         }
         // The sole producer reserves capacity before exposing any pending writer.
         {
+            ProfileTimer timer(instance->profile.get(), &Profile::submit_wait);
             std::unique_lock lock(instance->submit_mutex);
             instance->submit_cv.wait(lock, [instance] {
                 return instance->abandoned_slots == kSubmissionSlotCount ||
@@ -1254,6 +1270,9 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             } catch (const std::bad_alloc&) {
                 backend.buffers.invalidate(0, UINT64_MAX);
             }
+        }
+        if (instance->profile) {
+            instance->profile->uploads.fetch_add(batch->plan.uploads.size(), std::memory_order_relaxed);
         }
         // No allocation or refusal is possible after the range table commits.
         {
@@ -1298,6 +1317,7 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
             if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
         }
     } reader{instance};
+    ProfileTimer timer(instance->profile.get(), &Profile::readback);
     try {
         const auto wait = wait_for_range_writers(instance, copy, written);
         if (wait.vk != VK_SUCCESS) {
