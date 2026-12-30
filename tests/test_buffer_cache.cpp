@@ -543,6 +543,34 @@ void staging(Fixture& f) {
     cache.commit(watched);
     cache.set_trust_write_notify(false);
     probe(4096, 0, "default hashes every page");
+    cache.end_prepare();
+
+    start();
+    auto vertex = [&] {
+        check(cache.stage(watched, {base, 32768}, "vertex", callbacks, &f, error), "stage vertex span");
+    };
+    vertex();
+    vertex();
+    check(watched.span_hits == 1, "reuse entire vertex span");
+    check(watched.write({base + 32768, 16}, error), "adjacent GPU write");
+    vertex();
+    check(watched.span_hits == 2, "disjoint write preserves vertex span");
+    const auto before = watched.uploads.size();
+    check(watched.write({base + 16, 16}, error), "overlapping GPU write");
+    vertex();
+    check(watched.span_hits == 2, "overlapping write forces full span check");
+    for (size_t i = before; i < watched.uploads.size(); ++i) {
+        const auto& u = watched.uploads[i];
+        check(u.address + u.source.size <= base + 16 || u.address >= base + 32, "preserve GPU bytes");
+    }
+    vertex();
+    check(watched.span_hits == 3, "reuse refreshed span");
+    cache.end_prepare();
+    watched.staged_spans_epoch = UINT32_MAX;
+    start();
+    vertex();
+    check(watched.staged_spans_epoch == 1 && !watched.span_hits && !watched.requests.empty(), "span epoch wrap");
+    cache.end_prepare();
 }
 
 void counters(Fixture& f) {

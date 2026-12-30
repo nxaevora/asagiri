@@ -113,8 +113,19 @@ void Backend::apply_invalidations(const Batch& batch) {
 }
 
 const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    const size_t idx = (((id.address * 0x9e3779b185ebca87ull) ^
+                         (id.generation * 0xbf58476d1ce4e5b9ull) ^
+                         uint64_t(id.kind)) >> 57) & (Batch::kPinCacheSlots - 1);
+    auto& slot = batch.pin_cache[idx];
+    if (slot.epoch == batch.pin_cache_epoch && slot.payload && slot.id == id) {
+        return slot.payload;
+    }
     const asagiri_objects::Payload* payload = nullptr;
-    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload)) { error = reason; }
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload)) {
+        error = reason;
+        return nullptr;
+    }
+    if (payload) { slot = {id, payload, batch.pin_cache_epoch}; }
     return payload;
 }
 
@@ -292,14 +303,18 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     }
     const auto mask = work.stages.view(batch.stages).front().shader->bindings.header.in_mask;
     if (!validate_render(batch, work, state, op, mask, error)) { return false; }
-    for (unsigned bits = state.bindings.vb_mask; bits; bits &= bits - 1) {
+    uint32_t used_streams = 0;
+    const auto& layout = state.pipeline.vertex_layout;
+    for (uint32_t i = 0; i < layout.attrib_count; ++i) {
+        const auto& attr = layout.attribs[i];
+        if ((mask & (1u << i)) && attr.enabled && attr.stream_index < 32) {
+            used_streams |= 1u << attr.stream_index;
+        }
+    }
+    for (unsigned bits = state.bindings.vb_mask & used_streams; bits; bits &= bits - 1) {
         const uint32_t slot = std::countr_zero(bits);
         const auto& b = state.bindings.vb[slot];
-        BufferBinding binding{};
-        binding.slot = slot;
-        binding.addr = b.addr;
-        binding.size = b.size;
-        if (!prepare_vertex(batch, state.pipeline.vertex_layout, mask, binding, error)) { return false; }
+        if (!buffers.stage(batch.plan, {b.addr, b.size}, "vertex", callbacks_, user_, error)) { return false; }
     }
     if (candidate.capturing && !prepare_capture(batch, work, state, error)) { return false; }
     if (auto* profile = batch.plan.profile) {
@@ -387,6 +402,10 @@ void Batch::reset() noexcept {
     invalidations.clear();
     initial = {};
     plan.reset();
+    if (++pin_cache_epoch == 0) {
+        pin_cache.fill({});
+        pin_cache_epoch = 1;
+    }
     objects.clear();
     shaders.clear();
     work.clear();

@@ -93,6 +93,16 @@ private:
 };
 
 struct BufferPlan {
+    struct StagedSpanSlot {
+        uint64_t address = 0;
+        uint64_t size = 0;
+        size_t writes = 0;
+        uint32_t epoch = 0;
+    };
+    static constexpr size_t kStagedSpanSlots = 256;
+    std::array<StagedSpanSlot, kStagedSpanSlots> staged_spans{};
+    uint32_t staged_spans_epoch = 1;
+
     struct Upload {
         uint64_t address;
         StagingSlice source;
@@ -125,6 +135,10 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
+        if (++staged_spans_epoch == 0) {
+            staged_spans.fill({});
+            staged_spans_epoch = 1;
+        }
         erased_pages.clear();
         reverified_pages.clear();
         serial = sync_token = last_req_start = last_req_end = 0;

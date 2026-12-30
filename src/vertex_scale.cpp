@@ -53,21 +53,6 @@ constexpr uint32_t kScaleShader[] = {
 
 } // namespace
 
-bool Backend::prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
-                             const asagiri_vk::BufferBinding& binding, std::string& error) {
-    using namespace asagiri_vk;
-    bool used = false;
-    for (uint32_t i = 0; i < layout.attrib_count; ++i) {
-        const auto& attr = layout.attribs[i];
-        if (!(mask & (1u << i)) || !attr.enabled || attr.stream_index != binding.slot) { continue; }
-        used = true;
-        break;
-    }
-    if (!used) { return true; }
-    if (!buffers.stage(batch.plan, {binding.addr, binding.size}, "vertex", callbacks_, user_, error)) { return false; }
-    return true;
-}
-
 bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
                            VkBuffer& vertex, VkDeviceSize& offset, std::string& error) {
     using namespace asagiri_vk;

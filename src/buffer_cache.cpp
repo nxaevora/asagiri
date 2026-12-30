@@ -343,11 +343,26 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         error = "invalid device buffer span";
         return false;
     }
+    const size_t span_idx = (((span.address * 0x9e3779b185ebca87ull) ^
+                              (span.size * 0xbf58476d1ce4e5b9ull)) >> 56) & (BufferPlan::kStagedSpanSlots - 1);
+    auto& cached_span = plan.staged_spans[span_idx];
+    if (cached_span.epoch == plan.staged_spans_epoch &&
+        cached_span.address == span.address && cached_span.size == span.size) {
+        if (cached_span.writes == plan.writes.size() ||
+            !plan.owned.overlaps_gpu_written(span.address, span.size)) {
+            cached_span.writes = plan.writes.size();
+            if (plan.profile) { ++plan.span_hits; }
+            return true;
+        }
+    }
     const auto end = span.address + span.size;
     const auto page_start = span.address & ~(kPage - 1);
     if (((end - 1) & ~(kPage - 1)) == page_start && plan.staged_pages.contains(page_start)) { return true; }
     if (!plan.request(span, error)) { return false; }
-    if (plan.owned.contains_entire(span.address, span.size)) { return true; }
+    if (plan.owned.contains_entire(span.address, span.size)) {
+        cached_span = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
+        return true;
+    }
     const auto& owned = plan.owned;
     bool has_data = false;
     auto upload = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
@@ -490,6 +505,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     }
     if (!copy_until(end)) { return false; }
     if (!has_data) { warn_unmapped(span, role, callbacks, user); }
+    cached_span = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
     return true;
 }
 

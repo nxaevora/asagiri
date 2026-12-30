@@ -226,6 +226,14 @@ struct Batch {
     std::vector<Span> invalidations;
     State initial;
     BufferPlan plan;
+    struct PinCacheSlot {
+        asagiri_objects::Identity id{};
+        const asagiri_objects::Payload* payload = nullptr;
+        uint32_t epoch = 0;
+    };
+    static constexpr size_t kPinCacheSlots = 128;
+    std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
+    uint32_t pin_cache_epoch = 1;
     asagiri_objects::Snapshot objects;
     asagiri_vk::ShaderSnapshot shaders;
     std::vector<Work> work;
@@ -465,8 +473,6 @@ private:
     bool prepare_capture(Batch&, Work&, const State&, std::string&);
     bool record_feedback(Batch&, VkCommandBuffer, const Work&, const asagiri_op::TransformFeedback&, std::string&);
     bool capture_draw(VkCommandBuffer, State&, const Op&, uint32_t mask, std::string&);
-    bool prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
-                        const asagiri_vk::BufferBinding& binding, std::string& error);
     bool scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
                       VkBuffer& vertex, VkDeviceSize& offset, std::string& error);
     bool prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage, const asagiri_op::Draw* draw,

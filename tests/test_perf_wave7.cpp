@@ -302,12 +302,27 @@ struct PrepareTest {
             check(value == base, "base vertex in bank zero");
             return b.stages.back().memo_id;
         };
+        const asagiri_objects::Identity key{ASAGIRI_OBJECT_PROGRAM, 1, 1};
+        const auto original = b.objects.at(key);
+        std::string error;
+        check(backend.pin_payload(b, key, error) == original.get() &&
+              backend.pin_payload(b, key, error) == original.get(), "repeated pin");
+        check(std::any_of(b.pin_cache.begin(), b.pin_cache.end(), [&](const auto& slot) {
+            return slot.epoch == b.pin_cache_epoch && slot.payload == original.get();
+        }), "pin cached");
         auto id = issue(4);
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         backend.finish(b, false);
         b.stage_memo_epoch = UINT32_MAX;
         b.reset();
         check(b.stage_memo_epoch == 1 && b.stage_memo[0].empty(), "memo epoch wrap");
+        auto replacement = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects[key] = replacement;
+        check(backend.pin_payload(b, key, error) == replacement.get(), "pin refreshed after reset");
+        b.pin_cache_epoch = UINT32_MAX;
+        b.reset();
+        check(b.pin_cache_epoch == 1 && std::none_of(b.pin_cache.begin(), b.pin_cache.end(),
+              [](const auto& slot) { return slot.payload; }), "pin epoch wrap");
     }
 };
 } // namespace asagiri_res
