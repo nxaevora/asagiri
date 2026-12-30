@@ -163,6 +163,10 @@ Buffer BufferCache::create(uint64_t start, uint64_t end, std::string& error) {
                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
                  VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                  VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+    if (vk_->has_transform_feedback) {
+        info.usage |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |
+                      VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT;
+    }
     if (vk_->createBuffer(device_, &info, nullptr, &result->buffer) != VK_SUCCESS) {
         error = "vkCreateBuffer failed";
         return {};

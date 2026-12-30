@@ -24,6 +24,7 @@ struct Fixture {
     std::map<uint64_t, asagiri_event_desc> events;
     std::map<uint64_t, asagiri_sync_desc> syncs;
     std::map<uint32_t, asagiri_shader> shaders;
+    std::map<std::pair<uint64_t, uint32_t>, asagiri_shader> program_shaders;
     std::vector<uint8_t> pixels;
     std::vector<std::pair<uint64_t, uint64_t>> written;
     std::thread::id submitter = std::this_thread::get_id();
@@ -117,11 +118,14 @@ struct Fixture {
         cb.command_buffers_ready = ready;
         cb.log = log ? log : [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };
         cb.effect_point = [](void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {};
-        cb.shader_get = [](void* data, uint64_t, uint64_t, uint32_t stage, asagiri_shader* out) {
+        cb.shader_get = [](void* data, uint64_t program, uint64_t, uint32_t stage, asagiri_shader* out) {
             auto& f = *static_cast<Fixture*>(data);
-            if (std::this_thread::get_id() != f.submitter || !f.shaders.contains(stage)) {
-                return ASAGIRI_RESULT_UNSUPPORTED;
+            if (std::this_thread::get_id() != f.submitter) { return ASAGIRI_RESULT_UNSUPPORTED; }
+            if (auto it = f.program_shaders.find({program, stage}); it != f.program_shaders.end()) {
+                *out = it->second;
+                return ASAGIRI_RESULT_OK;
             }
+            if (!f.shaders.contains(stage)) { return ASAGIRI_RESULT_UNSUPPORTED; }
             *out = f.shaders.at(stage);
             return ASAGIRI_RESULT_OK;
         };

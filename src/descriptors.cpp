@@ -193,17 +193,28 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     for (size_t i = 0; i < meta.entries.size(); ++i) {
         const auto& entry = meta.entries[i];
         auto span = pass.descriptors[i].device;
-        if (formats.valid() && entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
+        if (entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
             // SNX_FMT has four std140 arrays of 8, 32, 8 and 32 scalar elements respectively.
-            const auto& tic = pass.descriptors[i].sample.tic;
-            const auto fmt = asagiri_tex::map_tic_format(tic.tic0, tic.srgb, true);
+            const auto& sample = pass.descriptors[i].sample;
+            const auto& tic = sample.tic;
+            const auto fmt = asagiri_tex::map_tic_format(tic.tic0, sample.srgb, memory_.d24s8_supported());
+            const uint32_t slot = entry.binding - 34;
+            const bool integer = fmt.kind == asagiri_tex::FormatKind::Uint || fmt.kind == asagiri_tex::FormatKind::Sint;
+            // Match the final sampled view, including unsigned raw and stencil reads.
+            const bool raw = sample.raw && fmt.aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+                             fmt.block_w == 1 && fmt.bytes_per_block == 4;
+            if (tic.gva && tic.tic0 && !sample.shadow && (integer || raw || tic.reads_stencil)) {
+                pass.interface_key.sampled_integer |= 1u << slot;
+                if (!raw && !tic.reads_stencil && fmt.kind == asagiri_tex::FormatKind::Sint) {
+                    pass.interface_key.sampled_sign |= 1u << slot;
+                }
+            }
+            if (!formats.valid()) { continue; }
             const auto f = fmt.vk_format;
             const bool half = f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R16G16_SFLOAT ||
                               f == VK_FORMAT_R16_SFLOAT;
-            const bool integer = fmt.kind == asagiri_tex::FormatKind::Uint || fmt.kind == asagiri_tex::FormatKind::Sint;
             const uint32_t cls = !tic.gva ? 0 : half ? 1 : fmt.bytes_per_block == 4 && !integer ? 2 : 0;
             const uint32_t bytes = tic.gva && fmt.bytes_per_block ? fmt.bytes_per_block : 4;
-            const uint32_t slot = entry.binding - 34;
             std::memcpy(formats.mapped + (8 + slot) * 16, &cls, 4);
             std::memcpy(formats.mapped + (48 + slot) * 16, &bytes, 4);
         }

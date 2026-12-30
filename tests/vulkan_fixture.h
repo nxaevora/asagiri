@@ -5,6 +5,7 @@
 #include "asagiri/asagiri.h"
 #include "vulkan_loader.h"
 
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,8 @@ struct TestVulkan {
     PFN_vkDestroyInstance destroyInstance = nullptr;
     PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
     PFN_vkGetPhysicalDeviceQueueFamilyProperties getPhysicalDeviceQueueFamilyProperties = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties enumerateDeviceExtensionProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures2 getPhysicalDeviceFeatures2 = nullptr;
     PFN_vkCreateDevice createDevice = nullptr;
     PFN_vkDestroyDevice destroyDevice = nullptr;
     PFN_vkGetDeviceQueue getDeviceQueue = nullptr;
@@ -79,6 +82,10 @@ inline bool loadInstanceFunctions(TestVulkan& vk, VkInstance instance, std::stri
                                 vk.enumeratePhysicalDevices, error);
     ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetPhysicalDeviceQueueFamilyProperties",
                                 vk.getPhysicalDeviceQueueFamilyProperties, error);
+    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkEnumerateDeviceExtensionProperties",
+                                vk.enumerateDeviceExtensionProperties, error);
+    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetPhysicalDeviceFeatures2",
+                                vk.getPhysicalDeviceFeatures2, error);
     ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkCreateDevice", vk.createDevice, error);
     return ok;
 }
@@ -105,7 +112,37 @@ struct TestContext {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queueFamily = 0;
+    bool transformFeedback = false;
+    bool depthBiasClamp = false;
 };
+
+inline bool queryOptionalFeatures(TestContext& ctx, std::string& error) {
+    uint32_t count = 0;
+    const auto enumerate = ctx.vk.enumerateDeviceExtensionProperties;
+    if (enumerate(ctx.physicalDevice, nullptr, &count, nullptr) != VK_SUCCESS) {
+        error = "vkEnumerateDeviceExtensionProperties count failed";
+        return false;
+    }
+    std::vector<VkExtensionProperties> extensions(count);
+    if (count && enumerate(ctx.physicalDevice, nullptr, &count, extensions.data()) != VK_SUCCESS) {
+        error = "vkEnumerateDeviceExtensionProperties failed";
+        return false;
+    }
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback{};
+    feedback.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+    VkPhysicalDeviceFeatures2 available{};
+    available.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    for (const auto& ext : extensions) {
+        if (std::strcmp(ext.extensionName, VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME) == 0) {
+            available.pNext = &feedback;
+            break;
+        }
+    }
+    ctx.vk.getPhysicalDeviceFeatures2(ctx.physicalDevice, &available);
+    ctx.transformFeedback = feedback.transformFeedback;
+    ctx.depthBiasClamp = available.features.depthBiasClamp;
+    return true;
+}
 
 inline bool createTestContext(TestContext& ctx, std::string& error) {
     if (!loadVulkanLibrary(ctx.vk, error)) { return false; }
@@ -169,6 +206,7 @@ inline bool createTestContext(TestContext& ctx, std::string& error) {
         return false;
     }
     ctx.queueFamily = selected;
+    if (!queryOptionalFeatures(ctx, error)) { return false; }
 
     const float queuePriority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{};
@@ -182,6 +220,16 @@ inline bool createTestContext(TestContext& ctx, std::string& error) {
     VkDeviceCreateInfo deviceInfo{};
     VkPhysicalDeviceFeatures core{};
     core.independentBlend = VK_TRUE;
+    core.depthBiasClamp = ctx.depthBiasClamp;
+    VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback{};
+    const char* extension = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
+    if (ctx.transformFeedback) {
+        feedback.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT;
+        feedback.transformFeedback = VK_TRUE;
+        features.pNext = &feedback;
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = &extension;
+    }
     deviceInfo.pEnabledFeatures = &core;
     deviceInfo.pNext = &features;
     deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -193,6 +241,10 @@ inline bool createTestContext(TestContext& ctx, std::string& error) {
         return false;
     }
     if (!loadDeviceFunctions(ctx.vk, ctx.device, error) || !ctx.vk.loader.loadDevice(ctx.device, error)) { return false; }
+    if (ctx.transformFeedback && !ctx.vk.loader.has_transform_feedback) {
+        error = "VK_EXT_transform_feedback enabled but its device commands are missing";
+        return false;
+    }
     ctx.vk.getDeviceQueue(ctx.device, ctx.queueFamily, 0, &ctx.queue);
     if (ctx.queue == VK_NULL_HANDLE) {
         error = "vkGetDeviceQueue returned a null queue";

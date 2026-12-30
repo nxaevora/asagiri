@@ -81,8 +81,8 @@ struct Capture {
     VkPrimitiveTopology topology{};
     VkCullModeFlags cull{};
     VkFrontFace front{};
-    VkBool32 bias{}, restart{};
-    float factor{}, units{};
+    VkBool32 bias{}, discard{}, restart{};
+    float factor{}, units{}, clamp{};
 } capture;
 
 VKAPI_ATTR VkResult VKAPI_CALL create(VkDevice, VkPipelineCache driver_cache, uint32_t count,
@@ -118,6 +118,7 @@ VKAPI_ATTR VkResult VKAPI_CALL create(VkDevice, VkPipelineCache driver_cache, ui
     capture.cull = info->pRasterizationState->cullMode;
     capture.front = info->pRasterizationState->frontFace;
     capture.bias = info->pRasterizationState->depthBiasEnable;
+    capture.discard = info->pRasterizationState->rasterizerDiscardEnable;
     *pipeline = reinterpret_cast<VkPipeline>(uintptr_t(capture.create));
     return VK_SUCCESS;
 }
@@ -153,8 +154,9 @@ void setup(VulkanLoader& vk, VkMock& mock) {
     vk.destroyPipeline = [](VkDevice, VkPipeline, const VkAllocationCallbacks*) { ++capture.destroy; };
     vk.cmdBindPipeline = [](VkCommandBuffer, VkPipelineBindPoint, VkPipeline) { ++capture.bind; };
     vk.cmdSetLineWidth = [](VkCommandBuffer, float) {};
-    vk.cmdSetDepthBias = [](VkCommandBuffer, float units, float, float factor) {
+    vk.cmdSetDepthBias = [](VkCommandBuffer, float units, float clamp, float factor) {
         capture.units = units;
+        capture.clamp = clamp;
         capture.factor = factor;
     };
     vk.cmdSetCullMode = [](VkCommandBuffer, VkCullModeFlags mode) { capture.cull = mode; };
@@ -168,7 +170,7 @@ void setup(VulkanLoader& vk, VkMock& mock) {
     vk.cmdSetStencilOp = [](VkCommandBuffer, VkStencilFaceFlags, VkStencilOp, VkStencilOp, VkStencilOp, VkCompareOp) {
         ++capture.stencil_ops;
     };
-    vk.cmdSetRasterizerDiscardEnable = [](VkCommandBuffer, VkBool32) {};
+    vk.cmdSetRasterizerDiscardEnable = [](VkCommandBuffer, VkBool32 value) { capture.discard = value; };
     vk.cmdSetDepthBiasEnable = [](VkCommandBuffer, VkBool32 value) { capture.bias = value; };
     vk.cmdSetPrimitiveRestartEnable = [](VkCommandBuffer, VkBool32 value) { capture.restart = value; };
 }
@@ -237,6 +239,27 @@ void passes() {
     check(pass.begin(vk, cb, {}, error) && capture.colors == 0 && capture.extent.width == 1 &&
               capture.extent.height == 1 && capture.layers == 1, "attachmentless rendering");
     pass.end(vk, cb);
+
+    t = targets();
+    t.color[1].format = VK_FORMAT_R8_UINT;
+    t.color[2].format = VK_FORMAT_R16G16_SNORM;
+    t.depth.format = VK_FORMAT_D32_SFLOAT;
+    clear = {1, 1, {203, 0, 0, 0}};
+    check(pass.clear_color(vk, cb, t, state, clear, cache, error) &&
+              capture.attachments[1].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+              capture.attachments[1].clearValue.color.uint32[0] == 203 && !capture.stencil.imageView,
+          "R-only integer clear and no stencil for D32");
+    auto count = capture.clear;
+    clear.mask = 14;
+    check(pass.clear_color(vk, cb, t, state, clear, cache, error) && capture.clear == count,
+          "ignore writes to absent components");
+    clear = {2, 1, {}};
+    check(!pass.clear_color(vk, cb, t, state, clear, cache, error) && capture.clear == count,
+          "a genuine partial clear cannot overwrite the other stored component");
+    clear.mask = 3;
+    check(pass.clear_color(vk, cb, t, state, clear, cache, error) && capture.clear == count + 1 &&
+              capture.cleared.colorAttachment == 2, "RG mask covers both stored channels");
+    pass.end(vk, cb);
 }
 
 void pipelines(bool dynamic) {
@@ -290,6 +313,7 @@ void pipelines(bool dynamic) {
     p.bind_state[9].restart_enable = 1;
     p.raster.polygon_offset_units = 3.25f;
     p.raster.polygon_offset_factor = -2.5f;
+    p.raster.polygon_offset_clamp = 0.125f;
     state.viewports[0] = {true, 5, 8, 640, 480, 0.1f, 0.9f};
     asagiri_op::Draw draw;
     draw.kind = 2;
@@ -314,6 +338,7 @@ void pipelines(bool dynamic) {
     check(capture.dynamic == (dynamic ? 21u : 9u) && capture.cull == VK_CULL_MODE_BACK_BIT &&
               capture.front == VK_FRONT_FACE_COUNTER_CLOCKWISE && capture.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
               capture.restart && capture.bias && capture.units == 3.25f && capture.factor == -2.5f &&
+              capture.clamp == 0.125f && !capture.discard &&
               capture.tests.depthTestEnable && capture.tests.depthWriteEnable &&
               capture.tests.depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL, "raster state");
     check(dynamic ? capture.stencil_ops == 4 :
@@ -351,6 +376,12 @@ void pipelines(bool dynamic) {
                   capture.bindings[slot].stride == 24 && capture.bindings[slot].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE,
               "converted bindings retain stride and divisor of the source stream");
     }
+    t.color[1].format = VK_FORMAT_R8_UINT;
+    t.color[2].format = VK_FORMAT_R16G16_SNORM;
+    poly.polygon_offset_enables = 2; // Line bias only, while polygon mode is fill.
+    p.raster.discard = 1;
+    check(bind() && capture.discard && !capture.bias && !capture.blend[1].blendEnable && capture.blend[2].blendEnable,
+          "rasterizer discard, polygon mode bias and integer target blend suppression");
     cache.reset();
     check(capture.destroy == capture.create - 1 && capture.destroyed_caches == 1, "pipeline lifetime");
 }

@@ -21,6 +21,9 @@ using Op = asagiri_op::DecodedOp;
 struct QueueState {
     State state;
     CounterState counters;
+    bool capturing = false;
+    bool feedback_initialized = false;
+    uint32_t feedback_stride = 0;
 };
 
 struct Present {
@@ -55,6 +58,7 @@ struct Descriptor {
 
 struct Stage {
     asagiri_vk::ShaderRef shader;
+    asagiri_vk::InterfaceKey interface_key;
     std::vector<Descriptor> descriptors;
     std::vector<Sample> table, shadows;
     StagingSlice texmap, funcs;
@@ -66,6 +70,7 @@ struct Work {
     std::vector<UploadLevel> dst_upload;
     std::vector<Stage> stages;
     StagingSlice indices;
+    uint32_t feedback_mask = 0;
 };
 
 struct Batch {
@@ -136,11 +141,18 @@ private:
     TextureCache textures_;
     asagiri_vk::ShaderCache shaders_;
     asagiri_vk::ShaderRef scale_shader_;
+    Buffer feedback_counters_;
     asagiri_vk::GraphicsPipelineCache pipelines_;
     std::mutex present_mutex_;
     std::list<Present> presents_;
 
     bool pin(Batch& batch, asagiri_objects::Identity id, std::string& error);
+    static uint32_t feedback_stride(const asagiri_op::BindProgram&);
+    bool prepare_feedback(Batch&, QueueState&, Work&, const asagiri_op::TransformFeedback&, std::string&);
+    bool prepare_capture(Batch&, Work&, const State&, std::string&);
+    bool record_feedback(Batch&, VkCommandBuffer, const Work&, const asagiri_op::TransformFeedback&, std::string&);
+    bool capture_draw(VkCommandBuffer, State&, const Op&, uint32_t mask, std::string&);
+    void feedback_barrier(VkCommandBuffer);
     bool prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
                         const asagiri_vk::BufferBinding& binding, std::string& error);
     bool scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,

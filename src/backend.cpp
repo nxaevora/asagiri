@@ -97,6 +97,19 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     auto& state = candidate.state;
     if (no_work(state, op)) { return true; }
     if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
+    if (op.code == kNvnOpTransformFeedback) {
+        return prepare_feedback(batch, candidate, batch.work[&op], std::get<TransformFeedback>(op.value), error);
+    }
+    if (op.code == kNvnOpBindBuffer) {
+        const auto& binding = std::get<BindBuffer>(op.value);
+        if (binding.kind == 3 && (binding.stage || binding.slot >= kMaxXfbStreams)) {
+            return fail(error, "invalid transform feedback buffer slot or stage");
+        }
+    }
+    if (op.code == kNvnOpBindProgram) {
+        const auto& program = std::get<BindProgram>(op.value);
+        if (program.stage_mask & 1) { candidate.feedback_stride = feedback_stride(program); }
+    }
     if (buffer_op(op.code)) {
         return prepare_buffer_op(op, candidate.counters, batch.work[&op].buffer, buffers, batch.plan,
                                  batch.objects, callbacks_, user_, error);
@@ -148,11 +161,14 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         batch.rendered.insert(std::get<asagiri_texture_desc>(*batch.objects.at(id)).address);
         return true;
     };
-    for (uint32_t i = 0; i < fb.count; ++i) {
-        if (!target(fb.color[i])) { return false; }
+    const bool discard = op.code == kNvnOpDraw && state.pipeline.raster.discard;
+    if (!discard) {
+        for (uint32_t i = 0; i < fb.count; ++i) {
+            if (!target(fb.color[i])) { return false; }
+        }
+        if (!target(fb.depth)) { return false; }
+        if (!any && !candidate.capturing) { return fail(error, "missing render targets"); }
     }
-    if (!target(fb.depth)) { return false; }
-    if (!any) { return fail(error, "missing render targets"); }
     if (op.code != kNvnOpDraw) { return true; }
     const auto& draw = std::get<Draw>(op.value);
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
@@ -187,7 +203,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         }
     }
     for (uint32_t i = 0; i < 5; ++i) {
-        if (i && !state.bindings.active_program[i].program) { continue; }
+        if (i && (!state.bindings.active_program[i].program || (i == 1 && discard))) { continue; }
         if (i > 1) { return fail(error, "geometry and tessellation stages are unsupported"); }
         if (!prepare_stage(batch, work, state, i, &draw, error)) { return false; }
     }
@@ -197,6 +213,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
             return false;
         }
     }
+    if (candidate.capturing && !prepare_capture(batch, work, state, error)) { return false; }
     ++candidate.counters.draws;
     return true;
 }
@@ -225,6 +242,8 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const std::
             const auto result = record_command_list(context, state, &op, 1);
             if (result.code == VkRecordResultCode::Ok) { continue; }
             error = result.error;
+        } else if (op.code == kNvnOpTransformFeedback) {
+            if (record_feedback(batch, cb, it->second, std::get<TransformFeedback>(op.value), error)) { continue; }
         } else if (buffer_op(op.code)) {
             if (record_buffer_op(op, it->second.buffer, buffers, batch.plan, *vk_, cb, error)) { continue; }
         } else if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {

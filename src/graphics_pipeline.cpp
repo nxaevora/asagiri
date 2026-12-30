@@ -42,6 +42,25 @@ VkImageAspectFlags aspects(VkFormat format) {
     }
 }
 
+// A clear can use Vulkan's whole-attachment path if it covers all stored components.
+uint32_t color_channels(VkFormat format) {
+    if ((format >= VK_FORMAT_R8_UNORM && format <= VK_FORMAT_R8_SRGB) ||
+        (format >= VK_FORMAT_R16_UNORM && format <= VK_FORMAT_R16_SFLOAT) ||
+        (format >= VK_FORMAT_R32_UINT && format <= VK_FORMAT_R32_SFLOAT)) {
+        return 1;
+    }
+    if ((format >= VK_FORMAT_R8G8_UNORM && format <= VK_FORMAT_R8G8_SRGB) ||
+        (format >= VK_FORMAT_R16G16_UNORM && format <= VK_FORMAT_R16G16_SFLOAT) ||
+        (format >= VK_FORMAT_R32G32_UINT && format <= VK_FORMAT_R32G32_SFLOAT)) {
+        return 3;
+    }
+    if (format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || format == VK_FORMAT_R5G6B5_UNORM_PACK16 ||
+        format == VK_FORMAT_B5G6R5_UNORM_PACK16) {
+        return 7;
+    }
+    return 15;
+}
+
 struct Formats {
     uint32_t count = 0;
     VkFormat color[8]{};
@@ -141,24 +160,6 @@ VkBlendFactor blend_factor(uint32_t v, VkBlendFactor fallback) {
         case 18: case 0x23: return VK_BLEND_FACTOR_SRC1_ALPHA;
         case 19: case 0x24: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
         default: return fallback;
-    }
-}
-
-enum class Numeric { Float, Uint, Sint };
-
-Numeric numeric(VkFormat format) {
-    switch (format) {
-        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
-        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT:
-        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
-        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
-            return Numeric::Uint;
-        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
-        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT:
-        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT:
-        case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
-            return Numeric::Sint;
-        default: return Numeric::Float;
     }
 }
 
@@ -726,8 +727,14 @@ bool RenderPassController::clear(const VulkanLoader& loader, VkCommandBuffer cb,
     if (!describe(targets, formats, area, error)) { return false; }
     const VkClearRect rect{scissor(state, area.extent), 0, area.layers};
     if (!rect.rect.extent.width || !rect.rect.extent.height) { return true; }
-    const bool color = attachment.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
-    if (color ? mask != 15 : (attachment.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && mask != 255) {
+    uint32_t required = 0;
+    if (attachment.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+        required = color_channels(formats.color[attachment.colorAttachment]);
+        if (!(mask & required)) { return true; }
+    } else if (attachment.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) {
+        required = 255;
+    }
+    if ((mask & required) != required) {
         return fail(error, "masked clear needs a graphics clear pipeline");
     }
     if (!matches(targets) && rect.rect.extent.width == area.extent.width && rect.rect.extent.height == area.extent.height) {

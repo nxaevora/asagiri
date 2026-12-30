@@ -2,6 +2,8 @@
 // Copyright 2026 the NXAevora contributors
 
 #include "shader_cache.h"
+#include "sampled_interface.h"
+#include "shader_interface.h"
 
 #include <algorithm>
 #include <cstring>
@@ -50,6 +52,35 @@ bool valid_binding(const asagiri_binding_entry& entry, uint32_t stage) {
     }
 }
 
+// Graphics program records need not contain per-stage metadata. The translated
+// vertex shader declares which output buffers the Vulkan pipeline actually writes.
+void reflect_feedback(CachedShader& shader) {
+    const auto& words = shader.spirv;
+    constexpr uint32_t kExecutionMode = 16, kXfb = 11, kDecorate = 71, kBuffer = 36, kStride = 37;
+    bool xfb = false;
+    uint32_t mask = 0;
+    std::map<uint32_t, uint32_t> buffers, strides;
+    for (size_t i = 5; i < words.size();) {
+        const auto count = words[i] >> 16, op = words[i] & 0xffff;
+        if (!count || count > words.size() - i || op == 54) { break; } // OpFunction
+        if (op == kExecutionMode && count >= 3 && words[i + 2] == kXfb) { xfb = true; }
+        if (op == kDecorate && count == 4) {
+            if (words[i + 2] == kBuffer && words[i + 3] < asagiri_op::kMaxXfbStreams) {
+                buffers[words[i + 1]] = words[i + 3];
+                mask |= 1u << words[i + 3];
+            } else if (words[i + 2] == kStride) {
+                strides[words[i + 1]] = words[i + 3];
+            }
+        }
+        i += count;
+    }
+    if (!xfb) { return; }
+    shader.feedback_mask = mask;
+    for (auto [id, buffer] : buffers) {
+        if (!buffer && strides.contains(id)) { shader.feedback_stride = strides.at(id); break; }
+    }
+}
+
 bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
     if (raw.size != sizeof(raw) || raw.version != ASAGIRI_INTERFACE_VERSION ||
         !raw.spirv_words || raw.spirv_word_count < 5 || raw.spirv_word_count > shader.spirv.max_size() ||
@@ -83,6 +114,7 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
     }
     shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
     shader.stage = kStages[h.stage];
+    if (h.stage == 0) { reflect_feedback(shader); }
     return true;
 }
 
@@ -172,6 +204,37 @@ bool ShaderCache::get_set_layout(const CachedShader* shader, VkDescriptorSetLayo
         return fail(error, "vkCreateDescriptorSetLayout failed");
     }
     out = it->second;
+    return true;
+}
+
+bool ShaderCache::specialize(ShaderRef& shader, InterfaceKey key, std::string& error) {
+    if (!key.integer && !key.sampled_integer) { return true; }
+    auto& variants = shader->interfaces;
+    auto it = variants.find(key);
+    if (it == variants.end()) {
+        std::vector<uint32_t> words;
+        if (!specialize_interface(shader->spirv, shader->key.stage == 0, key.integer, key.sign, words, error)) {
+            return false;
+        }
+        if (key.sampled_integer) {
+            std::vector<uint32_t> sampled;
+            if (!specialize_sampled(words.empty() ? shader->spirv : words, key.sampled_integer,
+                                    key.sampled_sign, sampled, error)) { return false; }
+            if (!sampled.empty()) { words = std::move(sampled); }
+        }
+        ShaderRef variant;
+        if (!words.empty()) {
+            variant = std::make_shared<CachedShader>();
+            variant->key = shader->key;
+            variant->stage = shader->stage;
+            variant->bindings = shader->bindings;
+            variant->feedback_mask = shader->feedback_mask;
+            variant->feedback_stride = shader->feedback_stride;
+            variant->spirv = std::move(words);
+        }
+        it = variants.emplace(key, std::move(variant)).first;
+    }
+    if (it->second) { shader = it->second; }
     return true;
 }
 

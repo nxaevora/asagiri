@@ -57,6 +57,10 @@ bool VulkanLoader::loadLibrary(std::string& error) {
 
 bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
     has_vk13_dynamic_state = false;
+    has_transform_feedback = false;
+    cmdBindTransformFeedbackBuffersEXT = nullptr;
+    cmdBeginTransformFeedbackEXT = nullptr;
+    cmdEndTransformFeedbackEXT = nullptr;
     commands = {};
     cmdBeginRendering = nullptr;
     cmdEndRendering = nullptr;
@@ -189,6 +193,17 @@ bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
     commands.clear_attachments = cmdClearAttachments;
     commands.begin_rendering = cmdBeginRendering;
     commands.end_rendering = cmdEndRendering;
+
+    // A recording must be able to bind, begin and end feedback on this same device.
+    const auto bind = getDeviceProcAddr(device, "vkCmdBindTransformFeedbackBuffersEXT");
+    const auto begin = getDeviceProcAddr(device, "vkCmdBeginTransformFeedbackEXT");
+    const auto end = getDeviceProcAddr(device, "vkCmdEndTransformFeedbackEXT");
+    if (bind && begin && end) {
+        cmdBindTransformFeedbackBuffersEXT = reinterpret_cast<PFN_vkCmdBindTransformFeedbackBuffersEXT>(bind);
+        cmdBeginTransformFeedbackEXT = reinterpret_cast<PFN_vkCmdBeginTransformFeedbackEXT>(begin);
+        cmdEndTransformFeedbackEXT = reinterpret_cast<PFN_vkCmdEndTransformFeedbackEXT>(end);
+        has_transform_feedback = true;
+    }
 
     auto optional = [&]<typename Function>(const char* name, const char* alias, Function& out) {
         auto proc = getDeviceProcAddr(device, name);

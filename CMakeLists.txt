@@ -41,7 +41,10 @@ add_library(asagiri STATIC
     src/descriptor_decode.cpp
     src/graphics_pipeline.cpp
     src/nvn_format.cpp
+    src/sampled_interface.cpp
     src/shader_cache.cpp
+    src/shader_interface.cpp
+    src/transform_feedback.cpp
     src/texture_cache.cpp
     src/texture_upload.cpp
     src/texture_decode.cpp
@@ -138,6 +141,9 @@ if(ASAGIRI_BUILD_TESTS)
     asagiri_vulkan_test(storage_image tests/render_fixture.cpp)
     asagiri_vulkan_test(texel_buffer tests/render_fixture.cpp)
     asagiri_vulkan_test(textured_draw tests/render_fixture.cpp)
+    asagiri_vulkan_test(transform_feedback tests/render_fixture.cpp)
+    set_tests_properties(asagiri_test_transform_feedback PROPERTIES SKIP_RETURN_CODE 77)
+    asagiri_vulkan_test(village_targets tests/render_fixture.cpp)
     asagiri_vulkan_test(sparse_draw tests/render_fixture.cpp)
     asagiri_vulkan_test(texture_transfer tests/render_fixture.cpp)
     asagiri_vulkan_test(present tests/render_fixture.cpp)

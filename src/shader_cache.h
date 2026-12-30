@@ -30,10 +30,20 @@ struct StageBindingMeta {
     std::vector<asagiri_binding_entry> indexed_tables;
 };
 
+struct InterfaceKey {
+    uint32_t integer = 0, sign = 0;
+    uint32_t sampled_integer = 0, sampled_sign = 0;
+    auto operator<=>(const InterfaceKey&) const = default;
+};
+
 struct CachedShader {
     ShaderKey key;
     StageBindingMeta bindings;
     std::vector<uint32_t> spirv;
+    uint32_t feedback_mask = 0;
+    uint32_t feedback_stride = 0;
+    // Worker-only variants share the base shader's lifetime and revision.
+    std::map<InterfaceKey, std::shared_ptr<CachedShader>> interfaces;
     VkShaderStageFlagBits stage{};
     VkShaderModule module = VK_NULL_HANDLE;
     VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -86,6 +96,7 @@ public:
 
     // Only the Vulkan worker creates layouts and modules or collects unpinned modules.
     bool materialize(const ShaderRef& shader, std::string& error);
+    bool specialize(ShaderRef& shader, InterfaceKey key, std::string& error);
     bool graphics_layout(const GraphicsShaders& shaders, VkPipelineLayout& out, std::string& error);
     bool compute_pipeline(const ShaderRef& shader, VkPipelineLayout& layout, VkPipeline& pipeline,
                           std::string& error);

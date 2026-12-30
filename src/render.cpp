@@ -58,7 +58,9 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         const auto& d = std::get<asagiri_op::Dispatch>(op.value);
         if (!d.x || !d.y || !d.z) { return true; }
         VkPipeline pipeline{};
-        if (!shaders_.compute_pipeline(work.stages.front().shader, layout, pipeline, error)) { return false; }
+        auto& stage = work.stages.front();
+        if (!shaders_.specialize(stage.shader, stage.interface_key, error) ||
+            !shaders_.compute_pipeline(stage.shader, layout, pipeline, error)) { return false; }
         bool read_only = false;
         if (!bind_sets(batch, work, cb, layout, true, {}, read_only, error)) { return false; }
         memory_barrier(*vk_, cb);
@@ -74,7 +76,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     }
 
     RenderTargets targets;
-    targets.color_count = state.framebuffer.count;
+    const bool discard = draw && state.pipeline.raster.discard;
+    targets.color_count = discard ? 0 : state.framebuffer.count;
     std::array<Image, 9> images;
     std::array<ImageViewKey, 9> views;
     auto attachment = [&](const asagiri_op::Target& t, uint32_t i, RenderAttachment& a) {
@@ -109,11 +112,34 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     for (uint32_t i = 0; i < targets.color_count; ++i) {
         if (!attachment(state.framebuffer.color[i], i, targets.color[i])) { return false; }
     }
-    if (!attachment(state.framebuffer.depth, 8, targets.depth)) { return false; }
+    if (!discard && !attachment(state.framebuffer.depth, 8, targets.depth)) { return false; }
 
     GraphicsShaders shaders;
     if (draw) {
-        for (auto& stage : work.stages) { shaders[stage.shader->key.stage] = stage.shader; }
+        // ABI v3 shader_get has no draw state. Match the interface to the consumed
+        // attributes and the actual attachment slots, including holes in the MRT.
+        for (auto& stage : work.stages) {
+            auto& shader = stage.shader;
+            auto key = stage.interface_key;
+            auto classify = [&](uint32_t slot, VkFormat format) {
+                const auto type = numeric(format);
+                if (type != Numeric::Float) { key.integer |= 1u << slot; }
+                if (type == Numeric::Sint) { key.sign |= 1u << slot; }
+            };
+            if (shader->key.stage == 0) {
+                const auto& inputs = state.pipeline.vertex_layout;
+                for (uint32_t i = 0; i < inputs.attrib_count; ++i) {
+                    const auto& attr = inputs.attribs[i];
+                    if (attr.enabled && (shader->bindings.header.in_mask & (1u << i))) {
+                        classify(i, vertex_format(attr.format_index));
+                    }
+                }
+            } else if (shader->key.stage == 1) {
+                for (uint32_t i = 0; i < targets.color_count; ++i) { classify(i, targets.color[i].format); }
+            }
+            if (!shaders_.specialize(shader, key, error)) { return false; }
+            shaders[shader->key.stage] = shader;
+        }
         if (!shaders_.graphics_layout(shaders, layout, error) ||
             !bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only, error)) { return false; }
         if (!batch.plan.writes.empty()) { memory_barrier(*vk_, cb); }
@@ -168,9 +194,13 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         }
         push_constants(*vk_, cb, layout, state.pipeline, *draw, push);
         if (!pass.begin(*vk_, cb, targets, error)) { return false; }
-        const auto result = record_command_list({cb, vk_->commands}, state, &op, 1);
-        ok = result.code == VkRecordResultCode::Ok;
-        if (!ok) { error = result.error; }
+        if (work.feedback_mask) {
+            ok = capture_draw(cb, state, op, work.feedback_mask, error);
+        } else {
+            const auto result = record_command_list({cb, vk_->commands}, state, &op, 1);
+            ok = result.code == VkRecordResultCode::Ok;
+            if (!ok) { error = result.error; }
+        }
     } else if (auto* color = std::get_if<asagiri_op::ClearColor>(&op.value)) {
         ok = pass.clear_color(*vk_, cb, targets, state, *color, pipelines_, error);
     } else {
@@ -178,6 +208,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         ok = pass.clear_depth_stencil(*vk_, cb, targets, state, clear, pipelines_, error);
     }
     pass.end(*vk_, cb);
+    if (work.feedback_mask) { feedback_barrier(cb); }
     if (pass.clear_serial()) { push.valid = false; }
     return ok;
 }

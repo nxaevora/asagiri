@@ -102,6 +102,12 @@ struct VulkanLoader {
     PFN_vkCmdSetLineWidth cmdSetLineWidth = nullptr;
     PFN_vkCmdDispatch cmdDispatch = nullptr;
 
+    // Optional. The engine enables the feature whenever it enables VK_EXT_transform_feedback.
+    PFN_vkCmdBindTransformFeedbackBuffersEXT cmdBindTransformFeedbackBuffersEXT = nullptr;
+    PFN_vkCmdBeginTransformFeedbackEXT cmdBeginTransformFeedbackEXT = nullptr;
+    PFN_vkCmdEndTransformFeedbackEXT cmdEndTransformFeedbackEXT = nullptr;
+    bool has_transform_feedback = false;
+
     PFN_vkCmdSetCullMode cmdSetCullMode = nullptr;
     PFN_vkCmdSetFrontFace cmdSetFrontFace = nullptr;
     PFN_vkCmdSetPrimitiveTopology cmdSetPrimitiveTopology = nullptr;

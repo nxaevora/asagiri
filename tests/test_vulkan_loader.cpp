@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
-#include "vulkan_loader.h"
+#include "vulkan_fixture.h"
 
 #include <cstdio>
 #include <cstring>
@@ -26,6 +26,7 @@ struct DeviceExports {
     PFN_vkCmdEndRenderingKHR end_khr = nullptr;
     const char* missing = nullptr;
     const char* missing_alias = nullptr;
+    unsigned feedback = 0;
 };
 
 VKAPI_ATTR void VKAPI_CALL core_begin(VkCommandBuffer, const VkRenderingInfo*) {}
@@ -47,6 +48,15 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL get_device_proc(VkDevice device, const 
     }
     if (std::strcmp(name, "vkCmdEndRenderingKHR") == 0) {
         return reinterpret_cast<PFN_vkVoidFunction>(exports.end_khr);
+    }
+    if (std::strcmp(name, "vkCmdBindTransformFeedbackBuffersEXT") == 0) {
+        return exports.feedback & 1 ? other_command : nullptr;
+    }
+    if (std::strcmp(name, "vkCmdBeginTransformFeedbackEXT") == 0) {
+        return exports.feedback & 2 ? other_command : nullptr;
+    }
+    if (std::strcmp(name, "vkCmdEndTransformFeedbackEXT") == 0) {
+        return exports.feedback & 4 ? other_command : nullptr;
     }
     return other_command;
 }
@@ -94,6 +104,52 @@ void test_dynamic_state() {
                                         !loader.has_vk13_dynamic_state && !loader.cmdSetCullMode);
 }
 
+void test_transform_feedback() {
+    DeviceExports exports{core_begin, core_end};
+    VulkanLoader loader;
+    loader.getDeviceProcAddr = get_device_proc;
+    std::string error;
+    // Start with all three exports to catch stale pointers on the next device.
+    for (unsigned mask : {7u, 0u, 1u, 2u, 3u, 4u, 5u, 6u}) {
+        exports.feedback = mask;
+        const bool available = mask == 7;
+        expect("feedback is optional", loader.loadDevice(reinterpret_cast<VkDevice>(&exports), error) && error.empty());
+        expect("feedback group", loader.has_transform_feedback == available);
+        expect("feedback bind", bool(loader.cmdBindTransformFeedbackBuffersEXT) == available);
+        expect("feedback begin", bool(loader.cmdBeginTransformFeedbackEXT) == available);
+        expect("feedback end", bool(loader.cmdEndTransformFeedbackEXT) == available);
+    }
+}
+
+void test_optional_features() {
+    render_test::TestContext ctx;
+    struct Capabilities {
+        bool extension, feature, clamp;
+    } caps{};
+    ctx.physicalDevice = reinterpret_cast<VkPhysicalDevice>(&caps);
+    ctx.vk.enumerateDeviceExtensionProperties = [](VkPhysicalDevice device, const char*, uint32_t* count,
+                                                   VkExtensionProperties* out) {
+        const auto& caps = *reinterpret_cast<Capabilities*>(device);
+        *count = caps.extension ? 1 : 0;
+        if (out && *count) { *out = {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME, 1}; }
+        return VK_SUCCESS;
+    };
+    ctx.vk.getPhysicalDeviceFeatures2 = [](VkPhysicalDevice device, VkPhysicalDeviceFeatures2* features) {
+        const auto& caps = *reinterpret_cast<Capabilities*>(device);
+        features->features.depthBiasClamp = caps.clamp;
+        auto* xfb = static_cast<VkPhysicalDeviceTransformFeedbackFeaturesEXT*>(features->pNext);
+        expect("query advertised extension only", bool(xfb) == caps.extension);
+        if (xfb) { xfb->transformFeedback = caps.feature; }
+    };
+    std::string error;
+    for (unsigned mask = 0; mask < 8; ++mask) {
+        caps = {bool(mask & 1), bool(mask & 2), bool(mask & 4)};
+        expect("fixture feature query", render_test::queryOptionalFeatures(ctx, error));
+        expect("enabled feedback requires both", ctx.transformFeedback == (caps.extension && caps.feature));
+        expect("depth bias clamp support", ctx.depthBiasClamp == caps.clamp);
+    }
+}
+
 void test_missing_required_commands() {
     {
         DeviceExports exports;
@@ -118,6 +174,8 @@ void test_missing_required_commands() {
 int main() {
     test_rendering_pairs();
     test_dynamic_state();
+    test_transform_feedback();
+    test_optional_features();
     test_missing_required_commands();
     return failures == 0 ? 0 : 1;
 }
