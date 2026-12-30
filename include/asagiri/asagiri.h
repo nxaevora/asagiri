@@ -230,6 +230,20 @@ typedef struct asagiri_range {
     uint64_t length;
 } asagiri_range;
 
+// Canonical target names.
+#define ASAGIRI_TARGET_PRESENT "present"
+#define ASAGIRI_TARGET_SCENE_COLOR "scene_color"
+#define ASAGIRI_TARGET_SCENE_DEPTH "scene_depth"
+#define ASAGIRI_TARGET_GBUFFER_NORMAL "gbuffer_normal"
+#define ASAGIRI_TARGET_GBUFFER_ALBEDO "gbuffer_albedo"
+#define ASAGIRI_TARGET_SHADOW_MASK "shadow_mask"
+
+// Canonical effect point names.
+#define ASAGIRI_EFFECT_POINT_PRE_LIT_AO "pre_lit_ao"
+#define ASAGIRI_EFFECT_POINT_POST_LIT_AO "post_lit_ao"
+#define ASAGIRI_EFFECT_POINT_POST_LIT_FOLIAGE "post_lit_foliage"
+#define ASAGIRI_EFFECT_POINT_POST_LIT_VFOG "post_lit_vfog"
+
 // Target names and effect point names are NUL-terminated UTF-8 strings.
 // Named target with its image, layout, width and height. target_acquire fills the fields after name.
 typedef struct asagiri_target {

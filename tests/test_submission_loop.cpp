@@ -500,11 +500,20 @@ void testUnsupportedCalls(TestContext& ctx) {
     expectInvalidRange("range_need_read", asagiri_range_need_read(instance, &range));
     expectInvalidRange("range_need_write", asagiri_range_need_write(instance, &range));
 
+    auto expectInvalidTarget = [&state](const char* what, asagiri_result result) {
+        expect_result(what, result, ASAGIRI_RESULT_INVALID_ARGUMENT);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("invalid target call logs once", state.log_count == 1);
+        expect_true("invalid target call logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
+        state.log_count = 0;
+        state.last_log_level = ASAGIRI_LOG_INFO;
+    };
+
     asagiri_target target{};
     target.size = sizeof(target);
     target.version = ASAGIRI_INTERFACE_VERSION;
-    expectUnsupported("target_acquire", asagiri_target_acquire(instance, &target));
-    expectUnsupported("target_release", asagiri_target_release(instance, &target));
+    expectInvalidTarget("target_acquire", asagiri_target_acquire(instance, &target));
+    expectInvalidTarget("target_release", asagiri_target_release(instance, &target));
 
     expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
