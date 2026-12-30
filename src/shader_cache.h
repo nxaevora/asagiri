@@ -25,7 +25,12 @@ struct ShaderKey {
     auto operator<=>(const ShaderKey&) const = default;
 };
 
+inline constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0x310};
+
 struct StageBindingMeta {
+    bool memo_eligible = false;
+    bool uses_bank0 = false, uses_bank2 = false, uses_tex = false, uses_indirect_tex = false;
+    uint32_t ubo_mask = 0, ssbo_mask = 0;
     asagiri_binding_layout header{};
     std::vector<asagiri_binding_entry> entries;
     std::vector<asagiri_binding_entry> indexed_tables;

@@ -39,8 +39,8 @@ VkFormat storage_format(const asagiri_tex::FormatInfo& format, uint32_t kind) {
 
 } // namespace
 
-bool Backend::validate_storage(Descriptor& dst, uint32_t flags, std::string& error) {
-    const auto& tic = dst.sample.tic;
+bool Backend::validate_storage(Descriptor& dst, const Sample& sample, uint32_t flags, std::string& error) {
+    const auto& tic = sample.tic;
     uint32_t layer = 0;
     auto image = submit_tex_init_.resolve(tic, layer, error);
     if (!image) { return false; }
@@ -60,7 +60,8 @@ bool Backend::validate_storage(Descriptor& dst, uint32_t flags, std::string& err
 }
 
 bool Backend::bind_storage(Batch& batch, Descriptor& dst, uint32_t flags, VkCommandBuffer cb, std::string& error) {
-    const auto& tic = dst.sample.tic;
+    const auto& sample = batch.desc_samples[dst.sample_index];
+    const auto& tic = sample.tic;
     const uint32_t kind = (flags >> 4) & 3;
     ImageViewKey key;
     key.is_storage = true;
@@ -90,12 +91,12 @@ bool Backend::bind_storage(Batch& batch, Descriptor& dst, uint32_t flags, VkComm
         key.base_layer = layer;
         key.base_mip = std::min(tic.base_level, image->levels - 1);
         if (key.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) { key.layer_count = tic.depth; }
-        if (dst.sample.upload) {
+        if (sample.upload) {
             if (layer) {
-                auto levels = *dst.sample.upload;
+                auto levels = *sample.upload;
                 for (auto& level : levels) { level.layer += layer; }
                 if (!upload_image(batch, cb, image, levels, error)) { return false; }
-            } else if (!upload_image(batch, cb, image, *dst.sample.upload, error)) {
+            } else if (!upload_image(batch, cb, image, *sample.upload, error)) {
                 return false;
             }
         }

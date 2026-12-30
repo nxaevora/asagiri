@@ -101,9 +101,31 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         std::memcpy(meta.entries.data(), static_cast<const uint8_t*>(raw.binding_layout) + sizeof(h),
                     h.entry_count * h.entry_size);
     }
+    meta.memo_eligible = true;
+    const auto base = kStorageBase[h.stage];
     bool seen[kTexMap + 1]{};
     for (const auto& e : meta.entries) {
         if (!valid_binding(e, h.stage)) { return false; }
+        const auto bank = e.source_bank;
+        const auto off = e.source_offset;
+        if (e.kind == ASAGIRI_BINDING_CB) {
+            meta.uses_bank0 |= bank == 0;
+            meta.uses_bank2 |= bank == 2;
+            if (bank >= 3) { meta.ubo_mask |= 1u << (bank - 3); }
+        } else if (e.kind == ASAGIRI_BINDING_SSBO) {
+            if (bank || off < base || off >= base + 256 || (e.aux_flags & 1)) { meta.memo_eligible = false; }
+            else { meta.ssbo_mask |= 1u << ((off - base) / 16); }
+        } else if (e.kind == ASAGIRI_BINDING_TEX) {
+            meta.uses_tex = true;
+            meta.uses_bank2 = true;
+            if (e.aux_flags & ((1u << 20) | (1u << 21))) {
+                meta.uses_indirect_tex = true;
+                meta.memo_eligible = false;
+                if (bank >= 3 && bank <= 17) { meta.ubo_mask |= 1u << (bank - 3); }
+            }
+        } else if (e.kind == ASAGIRI_BINDING_IMG || e.binding == kFmt) {
+            meta.memo_eligible = false;
+        }
         const bool shared = (e.aux_flags & kSharedBinding) != 0;
         if (shared != seen[e.binding] || (shared && e.binding != kTexArray)) { return false; }
         seen[e.binding] = true;
@@ -112,6 +134,7 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
             meta.indexed_tables.push_back(e);
         }
     }
+    if (!meta.indexed_tables.empty()) { meta.memo_eligible = false; }
     shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
     shader.stage = kStages[h.stage];
     if (h.stage == 0) { reflect_feedback(shader); }

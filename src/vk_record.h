@@ -192,6 +192,7 @@ struct VkRecordState {
 };
 
 // Preflight and recording share the same logical state transitions.
+void apply_buffer(VkRecordState&, const asagiri_op::BindBuffer&);
 void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op);
 VkViewport upper_left_viewport(const ViewportState& vp);
 

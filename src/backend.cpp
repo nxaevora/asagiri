@@ -117,8 +117,24 @@ const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objec
     return payload;
 }
 
+static BindBuffer compact_binding(const CompactOp& op) {
+    BindBuffer b{};
+    static_assert(offsetof(BindBuffer, has_native) == sizeof(op.data));
+    std::memcpy(static_cast<void*>(&b), op.data, sizeof(op.data));
+    return b;
+}
+
 bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
                       const DecodedStream& stream, std::string& error) {
+    if (compact.code == kNvnOpBindBuffer) {
+        const auto b = compact_binding(compact);
+        if (b.kind == 3 && (b.stage || b.slot >= kMaxXfbStreams)) {
+            return fail(error, "invalid transform feedback buffer slot or stage");
+        }
+        apply_buffer(candidate.state, b);
+        if (b.kind == 2) { ++batch.pipe_rev; }
+        return true;
+    }
     Op op;
     compact.expand(stream, op);
     auto add_work = [&]() -> Work& {
@@ -133,12 +149,6 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
     if (op.code == kNvnOpTransformFeedback) {
         return prepare_feedback(batch, candidate, add_work(), std::get<TransformFeedback>(op.value), error);
-    }
-    if (op.code == kNvnOpBindBuffer) {
-        const auto& binding = std::get<BindBuffer>(op.value);
-        if (binding.kind == 3 && (binding.stage || binding.slot >= kMaxXfbStreams)) {
-            return fail(error, "invalid transform feedback buffer slot or stage");
-        }
     }
     if (op.code == kNvnOpBindProgram) {
         const auto& program = std::get<BindProgram>(op.value);
@@ -177,7 +187,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
         update_queue_state(state, op);
         if (op.code != kNvnOpBindTexture && op.code != kNvnOpBindProgram && op.code != kNvnOpSetTexturePool &&
-            op.code != kNvnOpSetSamplerPool && (op.code != kNvnOpBindBuffer || std::get<BindBuffer>(op.value).kind == 2)) {
+            op.code != kNvnOpSetSamplerPool) {
             ++batch.pipe_rev;
         }
         return true;
@@ -338,6 +348,7 @@ void Batch::reset() noexcept {
     work.clear();
     stages.clear();
     descriptors.clear();
+    desc_samples.clear();
     samples.clear();
     indexed_samples.clear();
     upload_levels.clear();
@@ -354,11 +365,14 @@ void Batch::reset() noexcept {
     present.clear();
     display_upload = {};
     rendered.clear();
+    ++render_rev;
     error.clear();
 }
 
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
+    record_.stage_sets.clear();
+    record_.stage_sets.resize(size_t(batch.prep_cache.next_memo_id) + 1);
     batch.previous_counters = feedback_counters_;
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
@@ -380,6 +394,10 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
     const VkRecordContext context{cb, vk_->commands};
     Op op;
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
+        if (compact.code == kNvnOpBindBuffer && compact.work_index == kNoWorkIndex) {
+            apply_buffer(state, compact_binding(compact));
+            continue;
+        }
         compact.expand(stream, op);
         if (no_work(state, op)) { continue; }
         if (compact.work_index == kNoWorkIndex) {

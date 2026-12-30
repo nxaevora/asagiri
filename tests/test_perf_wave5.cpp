@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#include "backend.h"
+#include "textured_fixture.h"
+
+#include <cstdlib>
+
+namespace asagiri_res {
+namespace {
+std::string error;
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "perf_wave5: %s (%s)\n", why, error.c_str()); std::abort(); }
+}
+
+void formats() {
+    using namespace asagiri_tex;
+    for (auto tic : {0x108u, 0x208u, 0x188u, 0x383u, 0x2fu, 0x30u, 0x3au, 0x24u}) {
+        for (unsigned flags = 0; flags < 16; ++flags) {
+            Sample s{};
+            s.tic.tic0 = tic;
+            s.tic.gva = 4096;
+            s.raw = flags & 1;
+            s.shadow = flags & 2;
+            s.tic.reads_stencil = flags & 4;
+            const bool d24 = flags & 8;
+            s.classify(d24);
+            const auto fmt = map_tic_format(tic, false, d24);
+            const bool integer = fmt.kind == FormatKind::Sint || fmt.kind == FormatKind::Uint;
+            const bool raw = s.raw && fmt.aspect == VK_IMAGE_ASPECT_COLOR_BIT && fmt.block_w == 1 &&
+                             fmt.bytes_per_block == 4;
+            const bool sampled = !s.shadow && (integer || raw || s.tic.reads_stencil);
+            const bool sign = sampled && !raw && !s.tic.reads_stencil && fmt.kind == FormatKind::Sint;
+            check(bool(s.sampled_kind) == sampled && (s.sampled_kind == 2) == sign, "sampled interface");
+            check(s.fmt_bytes == fmt.bytes_per_block &&
+                  s.fmt_cls == (tic == 0x383 ? 1 : !integer && fmt.bytes_per_block == 4 ? 2 : 0), "format table");
+        }
+    }
+}
+
+void buffers(Backend& backend) {
+    Batch batch;
+    QueueState candidate;
+    State reference{}, recorded{};
+    DecodedStream stream;
+    for (unsigned kind : {0, 1, 2, 3, 2}) {
+        BindBuffer b{kind, 0, 3, 0, 4096, 128};
+        if (kind == 2 && candidate.state.bindings.vb_mask) { b.size = 0; }
+        auto& compact = stream.ops.emplace_back();
+        compact.code = kNvnOpBindBuffer;
+        std::memcpy(compact.data, &b, sizeof(compact.data));
+        const auto rev = batch.pipe_rev;
+        reference.dirty_mask = candidate.state.dirty_mask = recorded.dirty_mask = 0;
+        asagiri_vk::update_queue_state(reference, {kNvnOpBindBuffer, b});
+        check(backend.prepare(batch, candidate, compact, stream, error), "prepare bind");
+        check(backend.record(batch, {}, recorded, stream, {uint32_t(stream.ops.size() - 1), 1}, error), "record bind");
+        check(batch.pipe_rev == rev + (kind == 2), "vertex revision");
+        for (auto* state : {&candidate.state, &recorded}) {
+            auto* slot = state->bindings.find_buffer(kind, 0, 3);
+            check(state->dirty_mask == reference.dirty_mask && (b.size ? slot && slot->addr == 4096 &&
+                  slot->size == b.size : !slot), "compact binding parity");
+        }
+    }
+    BindBuffer bad{3, 0, kMaxXfbStreams};
+    std::memcpy(stream.ops.back().data, &bad, sizeof(stream.ops.back().data));
+    check(!backend.prepare(batch, candidate, stream.ops.back(), stream, error), "reject XFB overflow");
+    error.clear();
+}
+} // namespace
+
+struct PrepareTest {
+    static void run(Fixture& f) {
+        auto& vk = f.ctx.vk.loader;
+        static unsigned copies, updates;
+        static const auto copy = vk.cmdCopyBufferToImage;
+        vk.cmdCopyBufferToImage = [](VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout layout,
+                                     uint32_t n, const VkBufferImageCopy* regions) {
+            ++copies;
+            copy(cb, src, dst, layout, n, regions);
+        };
+        static const auto update = vk.updateDescriptorSets;
+        vk.updateDescriptorSets = [](VkDevice device, uint32_t n, const VkWriteDescriptorSet* writes,
+                                     uint32_t count, const VkCopyDescriptorSet* list) {
+            ++updates;
+            update(device, n, writes, count, list);
+        };
+        asagiri_create_info info{};
+        info.host_memory_type_index = f.host_type;
+        info.user_data = &f;
+        info.callbacks.object_find = Fixture::object;
+        info.callbacks.memory_find = Fixture::find;
+        info.callbacks.shader_get = [](void* data, uint64_t, uint64_t, uint32_t stage, asagiri_shader* out) {
+            *out = static_cast<Fixture*>(data)->shaders.at(stage);
+            return ASAGIRI_RESULT_OK;
+        };
+        asagiri_objects::Cache objects;
+        Backend backend;
+        backend.init(f.ctx.device, vk, info, objects);
+        buffers(backend);
+        Batch b;
+        b.plan.serial = 1;
+        QueueState queue;
+        DecodedStream stream;
+        auto list = draw(0, kFloat);
+        check(decode_command_stream_append(reinterpret_cast<const uint8_t*>(list.data()), list.size() * 4,
+                                           stream, error), "decode");
+        for (auto& compact : stream.ops) {
+            check(backend.prepare(b, queue, compact, stream, error), "prepare");
+        }
+        Op op;
+        stream.ops.back().expand(stream, op);
+        const auto& d = std::get<Draw>(op.value);
+        auto& state = queue.state;
+        auto prepare = [&] {
+            Work work;
+            for (uint32_t i : {0, 1}) { check(backend.prepare_stage(b, work, state, i, &d, error), "stage"); }
+            return work;
+        };
+        auto stage = [&](Work& work, unsigned index = 1) -> Stage& { return work.stages.view(b.stages)[index]; };
+        auto& first = b.work.back();
+        check(!stage(first).memo_id && b.desc_samples.size() == 1 && b.desc_samples.front().upload,
+              "upload must not enter memo");
+        auto second = prepare();
+        auto third = prepare();
+        const auto id = stage(second).memo_id;
+        check(id && stage(third).memo_id == id && stage(third).descriptors.begin == stage(second).descriptors.begin &&
+              b.desc_samples.size() == 2 && !b.desc_samples.back().upload, "reuse clean sample");
+        check(stage(first, 0).memo_id && stage(first, 0).memo_id == stage(third, 0).memo_id, "reuse uniform");
+        state.bindings.set_buffer(0, 0, 0, kUniform + 256, 16);
+        auto changed = prepare();
+        check(stage(changed, 0).memo_id != stage(first, 0).memo_id, "changed uniform");
+        asagiri_vk::update_queue_state(state, {kNvnOpBindTexture, BindTexture{1, 0, (1 << 20) | 1}});
+        auto rebound = prepare();
+        check(stage(rebound).memo_id != id, "CB2 revision");
+        b.mark_rendered(kTexture);
+        auto written = prepare();
+        b.mark_rendered(kTexture);
+        auto rewritten = prepare();
+        check(stage(written).memo_id && stage(rewritten).memo_id != stage(written).memo_id, "repeated RT write");
+
+        DescriptorPoolArena arena;
+        b.arena = &arena;
+        VkCommandPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pi.queueFamilyIndex = f.ctx.queueFamily;
+        VkCommandPool pool{};
+        check(vk.createCommandPool(f.ctx.device, &pi, nullptr, &pool) == VK_SUCCESS, "pool");
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cb{};
+        check(vk.allocateCommandBuffers(f.ctx.device, &ai, &cb) == VK_SUCCESS, "command buffer");
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        check(vk.beginCommandBuffer(cb, &bi) == VK_SUCCESS && backend.staging.flush_submission(1, error) &&
+              backend.begin(b, cb, error), "begin");
+        State recorded{};
+        auto setup_ops = stream.lists[0];
+        --setup_ops.op_count;
+        check(backend.record(b, cb, recorded, stream, setup_ops, error), "record setup");
+        auto render = [&](Work& w) { check(backend.render(b, w, cb, recorded, op, error), "record draw"); };
+        render(first);
+        render(second);
+        auto& r = backend.record_;
+        auto& hit = r.stage_sets[id];
+        const auto set = hit.set;
+        const auto count = updates;
+        backend.writes_.clear();
+        render(third);
+        check(set && hit.set == set && updates == count && backend.writes_.empty(), "reuse recorded set");
+        check(copies == 1, "upload exactly once");
+        r.pass.end(vk, cb);
+        auto found = std::find_if(b.images.begin(), b.images.end(), [](auto& i) { return i->gva == kTexture; });
+        check(found != b.images.end(), "sampled texture pinned");
+        auto image = *found;
+        ImageViewKey view;
+        check(backend.move(b, cb, image, view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error), "attachment layout");
+        render(third);
+        check(image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, "restore sampled layout");
+        r.pass.end(vk, cb);
+        auto depth = std::make_shared<TextureImage>();
+        bool ro = false;
+        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, {}, ro, error) &&
+              hit.layout_rev == r.image_layout_rev && !hit.depth, "prime depth key");
+        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, depth, ro, error) &&
+              hit.depth == depth.get(), "depth key");
+        r.barrier(vk, cb);
+        check(vk.endCommandBuffer(cb) == VK_SUCCESS, "end");
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        check(f.ctx.vk.queueSubmit(f.ctx.queue, 1, &si, {}) == VK_SUCCESS &&
+              f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "submit");
+        backend.finish(b, true);
+        vk.destroyCommandPool(f.ctx.device, pool, nullptr);
+        arena.destroy(vk, f.ctx.device);
+        b.reset();
+        check(b.desc_samples.empty() && !b.prep_cache.next_memo_id, "reset memo");
+    }
+};
+} // namespace asagiri_res
+
+int main() {
+    asagiri_res::formats();
+    Fixture f;
+    asagiri_res::check(f.init(), "fixture");
+    setup(f);
+    asagiri_res::PrepareTest::run(f);
+    auto list = draw(0, kFloat);
+    Words again(list.end() - 14, list.end());
+    list.insert(list.end(), again.begin(), again.end());
+    asagiri_res::check(f.submit(list, kTarget) && verify(f, 0), "repeated textured draw pixels");
+}

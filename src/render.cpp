@@ -46,6 +46,7 @@ bool RecordContext::overlaps_any(Span span) {
 void RecordContext::defer_control(Span span) { include(pending_xfb_spans, span); }
 
 void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
+    ++barrier_serial;
     flush_xfb_control(vk, cb);
     pass.end(vk, cb);
     if (!sources) { return; }
@@ -91,8 +92,14 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     // Check the complete draw before publishing any of its aliases. Otherwise an SSBO
     // read and write in the same draw would create a dependency on the draw itself.
     const auto stages = work.stages.view(batch.stages);
-    auto visit = [&](auto use) {
+    auto visit = [&](bool publish, auto use) {
         for (auto& stage : stages) {
+            // Always check for hazards. Only deduplicate read-span publication.
+            if (publish && stage.memo_id && !work.buffer_writer) {
+                auto& seen = stage_sets[stage.memo_id].access_barrier;
+                if (seen == barrier_serial) { continue; }
+                seen = barrier_serial;
+            }
             auto bindings = stage.descriptors.view(batch.descriptors);
             const auto& entries = stage.shader->bindings.entries;
             for (size_t i = 0; i < entries.size(); ++i) {
@@ -126,7 +133,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     };
     bool hazard = (work.feedback_mask && counters_written) || (work.storage && storage_written);
     if (!pending_xfb_spans.empty() || !written.empty() || ((work.buffer_writer || work.feedback_mask) && !read.empty())) {
-        visit([&](Span span, bool write, bool) {
+        visit(false, [&](Span span, bool write, bool) {
             hazard |= overlaps(pending_xfb_spans, span);
             if (write) { hazard |= overlaps(written, span) || overlaps(read, span); }
             else { hazard |= overlaps(written, span); }
@@ -144,7 +151,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
         sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         return;
     }
-    visit([&](Span span, bool write, bool capture) {
+    visit(true, [&](Span span, bool write, bool capture) {
         include(write ? written : read, span);
         if (capture) {
             counters_written = true;
@@ -206,6 +213,10 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
                                   view.mip_count, view.base_layer, view.layer_count, layout, stage, access)) {
         error = "invalid image subresource transition";
         return false;
+    }
+    // A depth view can also leave DEPTH_STENCIL_READ_ONLY for a plain sampled layout.
+    if (layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || (view.aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        ++record_.image_layout_rev;
     }
     return true;
 }

@@ -48,6 +48,8 @@ struct Sample {
     asagiri_tex::SamplerKey sampler;
     VkImageViewType type{};
     bool shadow = false, srgb = false, raw = false;
+    uint8_t sampled_kind = 0, fmt_cls = 0, fmt_bytes = 4;
+    void classify(bool d24s8);
     std::shared_ptr<std::vector<UploadLevel>> upload;
 };
 
@@ -79,12 +81,15 @@ private:
 
 struct Descriptor {
     uint64_t storage_gva = 0;
-    VkDescriptorBufferInfo host{};
+    union {
+        VkDescriptorBufferInfo host{};
+        VkDescriptorImageInfo image;
+    };
     Span device;
     VkFormat texel_format{};
-    VkDescriptorImageInfo image{};
-    Sample sample;
+    uint32_t sample_index = UINT32_MAX;
 };
+static_assert(sizeof(Descriptor) <= 56 && std::is_trivially_destructible_v<Descriptor>);
 
 // A producer completes each slice before starting the next one in that arena.
 // Reacquire views after growing the vector, including across command lists.
@@ -105,6 +110,7 @@ struct Slice {
 };
 
 struct Stage {
+    uint32_t memo_id = 0;
     asagiri_vk::ShaderRef shader;
     asagiri_vk::InterfaceKey interface_key;
     Slice<Descriptor> descriptors;
@@ -135,7 +141,18 @@ public:
 
 class DescriptorPoolArena;
 
+struct StageMemo {
+    // Shader, write count, CB2 revision, render revision, pools and 31 address/size pairs.
+    using Key = std::array<uint64_t, 7 + 2 * (15 + 16)>;
+    Key key{};
+    Slice<Descriptor> descriptors;
+    asagiri_vk::InterfaceKey interface_key;
+    uint32_t id = 0;
+};
+
 struct PrepareCache {
+    StageMemo stage_memo[2][16];
+    uint32_t next_memo_id = 0;
     struct Program {
         asagiri_vk::ProgramBinding binding{};
         const asagiri_program_desc* desc = nullptr;
@@ -158,7 +175,7 @@ struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
         return work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
-               descriptors.capacity() * sizeof(Descriptor);
+               descriptors.capacity() * sizeof(Descriptor) + desc_samples.capacity() * sizeof(Sample);
     }
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1;
@@ -173,6 +190,7 @@ struct Batch {
     std::vector<Work> work;
     std::vector<Stage> stages;
     std::vector<Descriptor> descriptors;
+    std::vector<Sample> desc_samples;
     PreparedSampleCache samples;
     std::vector<Sample> indexed_samples;
     std::vector<UploadLevel> upload_levels;
@@ -199,7 +217,9 @@ struct Batch {
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
+    uint64_t render_rev = 0;
     void mark_rendered(uint64_t address) {
+        ++render_rev;
         auto it = std::lower_bound(rendered.begin(), rendered.end(), address);
         if (it == rendered.end() || *it != address) { rendered.insert(it, address); }
     }
@@ -239,6 +259,14 @@ public:
 };
 
 struct RecordContext {
+    struct StageSetEntry {
+        uint64_t layout_rev = 0, shader_uid = 0, access_barrier = 0;
+        const TextureImage* depth = nullptr;
+        bool depth_ro = false;
+        VkDescriptorSet set{};
+    };
+    uint64_t image_layout_rev = 1, barrier_serial = 1;
+    std::vector<StageSetEntry> stage_sets;
     struct Memo {
         bool valid = false, discard = false;
         uint64_t tex_gen = 0;
@@ -326,7 +354,7 @@ private:
     TextureInitTracker submit_tex_init_{&memory_};
     std::vector<Span> pending_invalid_;
     bool validate_transfer(Batch& batch, const Op& op, std::string& error);
-    bool validate_storage(Descriptor& dst, uint32_t flags, std::string& error);
+    bool validate_storage(Descriptor& dst, const Sample& sample, uint32_t flags, std::string& error);
     bool record_targets(Batch&, const State&, bool discard, std::string&);
     bool attachments(Batch& batch, const State& state, bool discard, bool preparing,
                      asagiri_vk::RenderTargets& targets, std::array<Image, 9>& images,

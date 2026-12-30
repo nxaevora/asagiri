@@ -76,7 +76,7 @@ struct Digest128 {
 
 // These fingerprints never leave the process. Choose the same implementation for
 // all callers for the lifetime of the cache.
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
+#if defined(__x86_64__) || defined(_M_X64)
 namespace detail {
 inline bool avx2_supported() {
 #if defined(__GNUC__) || defined(__clang__)
@@ -91,7 +91,9 @@ inline bool avx2_supported() {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2")))
+__attribute__((target("avx2"), noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
 #endif
 inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
     const auto primes = _mm256_set_epi64x(0x2545f4914f6cdd1d, 0x165667b19e3779f9,
@@ -125,7 +127,7 @@ inline Digest128 hash_bytes_128(const uint8_t* p, size_t n) {
     uint64_t h0 = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(n);
     uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (static_cast<uint64_t>(n) << 32);
     size_t i = 0;
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
+#if defined(__x86_64__) || defined(_M_X64)
     static const bool has_avx2 = detail::avx2_supported();
     if (n >= 256 && has_avx2) { i = detail::hash_blocks(p, n, h0, h1); }
 #endif

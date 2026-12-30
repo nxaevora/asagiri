@@ -524,12 +524,8 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
         }
         case kNvnOpBindBuffer: {
             const auto& b = std::get<BindBuffer>(op.value);
-            const auto previous = state.bindings.vb_mask;
-            state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
+            apply_buffer(state, b);
             if (legacy) { store_buffer_binding(state.bindings, b); }
-            state.dirty_mask |= kDirtyBuffers;
-            if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
-            if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
             break;
         }
         case kNvnOpBindTexture: {
@@ -623,6 +619,14 @@ bool BindingTable::image_bound(uint32_t stage, uint32_t slot) const {
     if (stage >= kMaxProgramStages || slot >= kMaxBindSlots) { return false; }
     const auto mask = slot < 32 ? image_bound_mask[stage] : image_bound_high[stage][slot / 32 - 1];
     return (mask >> (slot % 32)) & 1;
+}
+
+void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
+    const auto previous = state.bindings.vb_mask;
+    state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
+    state.dirty_mask |= kDirtyBuffers;
+    if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
+    if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
 }
 
 void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op) {

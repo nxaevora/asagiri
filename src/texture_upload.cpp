@@ -228,6 +228,20 @@ PreparedSampleCache::Entry& PreparedSampleCache::lookup(Key key) {
     return slot;
 }
 
+void Sample::classify(bool d24s8) {
+    const auto fmt = map_tic_format(tic.tic0, srgb, d24s8);
+    const bool integer = fmt.kind == FormatKind::Uint || fmt.kind == FormatKind::Sint;
+    const bool raw_uint = raw && fmt.aspect == VK_IMAGE_ASPECT_COLOR_BIT && fmt.block_w == 1 && fmt.bytes_per_block == 4;
+    sampled_kind = 0;
+    if (tic.gva && tic.tic0 && !shadow && (integer || raw_uint || tic.reads_stencil)) {
+        sampled_kind = !raw_uint && !tic.reads_stencil && fmt.kind == FormatKind::Sint ? 2 : 1;
+    }
+    const auto f = fmt.vk_format;
+    const bool half = f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R16G16_SFLOAT || f == VK_FORMAT_R16_SFLOAT;
+    fmt_cls = !tic.gva ? 0 : half ? 1 : fmt.bytes_per_block == 4 && !integer ? 2 : 0;
+    fmt_bytes = tic.gva && fmt.bytes_per_block ? fmt.bytes_per_block : 4;
+}
+
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
                               std::string& error, bool storage) {
     ProfileTimer timer(batch.plan.profile, &Profile::texture_prepare);
@@ -247,7 +261,10 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     }
     cached.tic = cached.tsc = cached.image = {};
     auto remember = [&] {
+        sample.classify(memory_.d24s8_supported());
         cached.sample = sample;
+        // The first use owns the transfer. Later lookups only need the view.
+        cached.sample.upload.reset();
         cached.writes = writes;
         cached.valid = true;
         return true;
