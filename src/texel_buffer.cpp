@@ -62,7 +62,7 @@ bool Backend::prepare_texel(Batch& batch, Descriptor& descriptor, const asagiri_
     descriptor.device = {tic.gva, bytes / element * element};
     // IMGBUF has no read-only flag. Preserve prior GPU writes during staging
     // and publish ownership for the whole visible view after submission.
-    return buffers.stage(batch.plan, descriptor.device, callbacks_, user_, error) &&
+    return buffers.stage(batch.plan, descriptor.device, "storage texel", callbacks_, user_, error) &&
            batch.plan.write(descriptor.device, error);
 }
 

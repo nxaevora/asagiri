@@ -82,7 +82,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             std::vector<RangeEntry> writes;
             batch.plan.owned.query_gpu_written(address, 4, writes);
             if (!writes.empty()) { stale = true; return 0u; }
-            asagiri_mem::copy_from_guest_strict(callbacks_, user_, address, &value, 4);
+            asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
         }
         return value;
     };
@@ -184,7 +184,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (tic.gva && tic.tic0) { batch.rendered.insert(tic.gva); }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
-        if (dst.device.size && !buffers.stage(batch.plan, dst.device, callbacks_, user_, error)) { return false; }
+        if (dst.device.size) {
+            const char* role = entry.kind == ASAGIRI_BINDING_CB ? "UBO" : "SSBO";
+            if (!buffers.stage(batch.plan, dst.device, role, callbacks_, user_, error)) { return false; }
+        }
     }
     // All input descriptors on this stage see bytes from before the draw/dispatch.
     for (size_t i = 0; i < meta.entries.size(); ++i) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
@@ -98,6 +99,56 @@ void transfers(Fixture& f) {
     f.split = false;
 }
 
+void sparse_copy() {
+    static unsigned warnings = 0;
+    const unsigned before = warnings;
+    Fixture f;
+    check(f.init([](void*, asagiri_log_level level, const char* msg) {
+        if (level != ASAGIRI_LOG_WARNING) { return; }
+        ++warnings;
+        check(std::strstr(msg, "address=0xabcffd") && std::strstr(msg, "size=8200") &&
+                  std::strstr(msg, "role=copy source"), "sparse source warning identifies the requested span");
+    }), "sparse copy fixture");
+    // The first upload chunk is entirely absent. The last word still maps, and the second copy
+    // must retain a GPU-written word even after all the host mappings disappear.
+    constexpr uint32_t chunk = 1u << 20, large = 0x200000, saved = 0x400000;
+    f.memory[large + chunk].assign(4, 0x61);
+    f.memory[saved].assign(chunk + 4, 0xcd);
+    List list;
+    copy(list, large, saved, chunk + 4);
+    check(f.submit(list), "submit missing first upload chunk");
+    read(f, saved, chunk + 4);
+    check(get<uint32_t>(f, saved) == 0 && get<uint32_t>(f, saved + chunk) == 0x61616161 &&
+              warnings == before, "check mappings over the full span before warning");
+    f.memory.erase(large + chunk);
+    list.clear();
+    append(list, kNvnOpClearBuffer, {large + 4, 0, 4, 0, 0xaabbccdd, 0});
+    copy(list, large, saved, 12);
+    check(f.submit(list), "submit sparse buffer with resident GPU data");
+    read(f, saved, 12);
+    check(get<uint32_t>(f, saved) == 0 && get<uint32_t>(f, saved + 4) == 0xaabbccdd &&
+              get<uint32_t>(f, saved + 8) == 0 && warnings == before, "zero-fill around GPU writes");
+
+    constexpr uint32_t src = 0xabcffd, page = src + 3 + 4096, dst = 0xd00000, size = 8200;
+    f.memory[src] = {1, 2, 3};
+    f.memory[page].assign(4096, 0x57);
+    std::vector<uint8_t> expected(size);
+    std::copy_n(f.memory[src].begin(), 3, expected.begin());
+    std::fill_n(expected.begin() + (page - src), 4096, 0x57);
+    list.clear();
+    copy(list, src, dst, size);
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        f.memory[dst].assign(size, 0xcd);
+        check(f.submit(list), "submit sparse buffer copy");
+        read(f, dst, size);
+        check(f.memory.at(dst) == expected, "holes and unmapped cached pages read as zero");
+        check(warnings == before + (pass != 0), "warn once per instance only for a fully unmapped source");
+        f.memory.erase(src);
+        f.memory.erase(page);
+        std::fill(expected.begin(), expected.end(), 0);
+    }
+}
+
 void counters(Fixture& f) {
     constexpr uint32_t base = 0x50000;
     constexpr uint32_t value = 0x60004;
@@ -180,6 +231,8 @@ void events(Fixture& f) {
 } // namespace
 
 int main() {
+    sparse_copy();
+    sparse_copy(); // A second instance gets its own warning.
     Fixture f;
     if (!f.init()) { return 1; }
     f.serial = 1000; // Guest sync tokens need not match the internal staging serial.

@@ -53,18 +53,21 @@ void guest_reads() {
     out.back() ^= 1;
     check(digest != hash_bytes_128(out.data() + 3, out.size() - 3), "dirty tail");
     guest.contiguous = true;
-    check(copy_from_guest(cb, &guest, 0x10000, out.data(), out.size()) && out == guest.bytes && guest.calls == 6,
+    bool mapped = false;
+    check(copy_from_guest(cb, &guest, 0x10000, out.data(), out.size(), &mapped) && mapped &&
+              out == guest.bytes && guest.calls == 6,
           "direct read");
     guest.contiguous = false;
     guest.mask = 5;
     check(!copy_from_guest_strict(cb, &guest, 0x10ffd, out.data(), 4105), "strict sparse read rejected");
-    check(copy_from_guest(cb, &guest, 0x10ffd, out.data(), 4105), "sparse unaligned read");
+    mapped = false;
+    check(copy_from_guest(cb, &guest, 0x10ffd, out.data(), 4105, &mapped) && mapped, "sparse unaligned read");
     check(std::equal(out.begin(), out.begin() + 3, guest.bytes.begin() + 4093) &&
               std::all_of(out.begin() + 3, out.begin() + 4099, [](uint8_t b) { return b == 0; }) &&
               std::equal(out.begin() + 4099, out.begin() + 4105, guest.bytes.begin() + 8192),
           "partial head and tail around unmapped page");
     guest.mask = 0;
-    check(!copy_from_guest(cb, &guest, 0x10000, out.data(), out.size()) &&
+    check(copy_from_guest(cb, &guest, 0x10000, out.data(), out.size(), &mapped) && !mapped &&
               std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0; }),
           "entirely unmapped span");
     const size_t calls = guest.calls;

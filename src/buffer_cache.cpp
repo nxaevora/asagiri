@@ -3,6 +3,7 @@
 #include "buffer_cache.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 
 namespace asagiri_res {
@@ -59,20 +60,33 @@ void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllo
     staging_ = staging;
 }
 
-bool BufferCache::stage(BufferPlan& plan, Span span, const asagiri_callbacks& callbacks, void* user,
+void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user) {
+    if (warned_unmapped_ || !callbacks.log) { return; }
+    warned_unmapped_ = true;
+    char message[160];
+    std::snprintf(message, sizeof(message), "zero-filled unmapped guest buffer address=0x%llx size=%llu role=%s",
+                  static_cast<unsigned long long>(span.address), static_cast<unsigned long long>(span.size), role);
+    callbacks.log(user, ASAGIRI_LOG_WARNING, message);
+}
+
+bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                         std::string& error) {
     if (!plan.request(span, error)) { return false; }
     std::vector<RangeEntry> skip;
     plan.owned.query_gpu_written(span.address, span.size, skip);
+    // A span with resident GPU writes is never entirely missing, even if every host read hits a hole.
+    bool has_data = !skip.empty();
     uint64_t cursor = span.address;
     auto copy_until = [&](uint64_t end) {
         while (cursor < end) {
             const uint64_t length = std::min(end - cursor, kUploadBatch);
             std::vector<uint8_t> bytes(length);
-            if (!asagiri_mem::copy_from_guest_strict(callbacks, user, cursor, bytes.data(), length)) {
-                error = "unmapped guest buffer at " + std::to_string(cursor);
+            bool mapped;
+            if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, bytes.data(), length, &mapped)) {
+                error = "invalid guest buffer read at " + std::to_string(cursor);
                 return false;
             }
+            has_data |= mapped;
             uint64_t run = 0;
             auto flush = [&](uint64_t limit) {
                 if (limit <= run) { return true; }
@@ -116,7 +130,9 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const asagiri_callbacks& ca
         if (!copy_until(slice.start)) { return false; }
         cursor = slice.end;
     }
-    return copy_until(span.address + span.size);
+    if (!copy_until(span.address + span.size)) { return false; }
+    if (!has_data) { warn_unmapped(span, role, callbacks, user); }
+    return true;
 }
 
 void BufferCache::invalidate(uint64_t address, uint64_t size) {

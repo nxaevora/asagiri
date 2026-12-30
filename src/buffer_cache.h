@@ -57,7 +57,9 @@ void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
 class BufferCache {
 public:
     void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging);
-    bool stage(BufferPlan& plan, Span span, const asagiri_callbacks& callbacks, void* user, std::string& error);
+    bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
+               std::string& error);
+    void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
     void commit(const BufferPlan& plan);
 
@@ -72,6 +74,7 @@ private:
     const VulkanLoader* vk_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
     StagingRing* staging_ = nullptr;
+    bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
     std::map<uint64_t, Buffer> regions_;
     std::mutex digest_mutex_;
     std::map<uint64_t, asagiri_mem::Digest128> digests_;

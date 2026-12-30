@@ -82,7 +82,7 @@ struct Fixture {
         if (f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, f.fence) != VK_SUCCESS) { std::abort(); }
     }
 
-    bool init() {
+    bool init(asagiri_log_fn log = nullptr) {
         std::string error;
         if (!createTestContext(ctx, error)) {
             std::fprintf(stderr, "Vulkan bootstrap failed: %s\n", error.c_str());
@@ -115,7 +115,7 @@ struct Fixture {
         cb.memory_find = find;
         cb.object_find = object;
         cb.command_buffers_ready = ready;
-        cb.log = [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };
+        cb.log = log ? log : [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };
         cb.effect_point = [](void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {};
         cb.shader_get = [](void* data, uint64_t, uint64_t, uint32_t stage, asagiri_shader* out) {
             auto& f = *static_cast<Fixture*>(data);

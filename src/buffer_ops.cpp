@@ -161,7 +161,7 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
         case kNvnOpCopyBuffer: {
             const auto& c = std::get<CopyBuffer>(op.value);
             if (!c.size || c.src == c.dst) { return true; }
-            if (!cache.stage(plan, {c.src, c.size}, callbacks, user, error)) { return false; }
+            if (!cache.stage(plan, {c.src, c.size}, "copy source", callbacks, user, error)) { return false; }
             data.dst = {c.dst, c.size};
             break;
         }

@@ -18,10 +18,12 @@ namespace detail {
 
 // A virtual pool can cross discontiguous host pages. Only use memory_find on the submission thread.
 inline bool copy_guest_range(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length,
-                             bool allow_holes) {
+                             bool allow_holes, bool* mapped = nullptr) {
+    if (mapped) { *mapped = false; }
     if (!cb.memory_find || !dst || !gva || !length || length > UINT64_MAX - gva || length > SIZE_MAX) { return false; }
     if (void* direct = cb.memory_find(user, gva, length)) {
         std::memcpy(dst, direct, static_cast<size_t>(length));
+        if (mapped) { *mapped = true; }
         return true;
     }
     auto* out = static_cast<uint8_t*>(dst);
@@ -40,14 +42,16 @@ inline bool copy_guest_range(const asagiri_callbacks& cb, void* user, uint64_t g
         gva += step;
         length -= step;
     }
-    return any_mapped;
+    if (mapped) { *mapped = any_mapped; }
+    return true;
 }
 
 } // namespace detail
 
-// Zero-fill holes in sparse resources. Return true if at least one byte was mapped.
-inline bool copy_from_guest(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length) {
-    return detail::copy_guest_range(cb, user, gva, dst, length, true);
+// Sparse buffer reads succeed even if every page reads as zero. Report actual mappings separately.
+inline bool copy_from_guest(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length,
+                            bool* mapped = nullptr) {
+    return detail::copy_guest_range(cb, user, gva, dst, length, true, mapped);
 }
 
 // Require the entire span to be readable. Discard the destination on failure.

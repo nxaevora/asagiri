@@ -174,9 +174,11 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
             batch.plan.owned.query_gpu_written(draw.address, draw.count, written);
             if (!written.empty()) { return fail(error, "GPU-written 8-bit indices require conversion"); }
             std::vector<uint8_t> indices(draw.count);
-            if (!asagiri_mem::copy_from_guest_strict(callbacks_, user_, draw.address, indices.data(), draw.count)) {
-                return fail(error, "unmapped 8-bit index stream");
+            bool mapped;
+            if (!asagiri_mem::copy_from_guest(callbacks_, user_, draw.address, indices.data(), draw.count, &mapped)) {
+                return fail(error, "invalid 8-bit index stream");
             }
+            if (!mapped) { buffers.warn_unmapped({draw.address, draw.count}, "index", callbacks_, user_); }
             if (!staging.allocate(batch.plan.serial, uint64_t(draw.count) * 2, 4, work.indices, error)) { return false; }
             const bool restart = state.pipeline.bind_state[9].restart_enable &&
                                  (draw.mode == 3 || draw.mode == 5 || draw.mode == 6 || draw.mode == 9);
@@ -187,7 +189,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
         } else {
             const Span indices{draw.address, uint64_t(draw.count) << draw.type};
             if (draw.address & ((1u << draw.type) - 1)) { return fail(error, "unaligned index stream"); }
-            if (!buffers.stage(batch.plan, indices, callbacks_, user_, error)) { return false; }
+            if (!buffers.stage(batch.plan, indices, "index", callbacks_, user_, error)) { return false; }
         }
     }
     for (uint32_t i = 0; i < 5; ++i) {
@@ -198,7 +200,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     const auto mask = work.stages.front().shader->bindings.header.in_mask;
     for (const auto& b : state.bindings.buffers) {
         if (b.kind == 2 && b.size && vertex_used(state.pipeline.vertex_layout, b.slot, mask) &&
-            !buffers.stage(batch.plan, {b.addr, b.size}, callbacks_, user_, error)) { return false; }
+            !buffers.stage(batch.plan, {b.addr, b.size}, "vertex", callbacks_, user_, error)) { return false; }
     }
     ++candidate.counters.draws;
     return true;
