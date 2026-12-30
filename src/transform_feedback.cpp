@@ -79,7 +79,7 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
             }
             control.words[0] = stride;
             control.dst = {op.address, kWord};
-            return batch.plan.write_inline(control.dst, control.words, error);
+            return batch.plan.write_inline(control.dst, control.words, error, true);
         }
         case kPause:
         case kEnd:

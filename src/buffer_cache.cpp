@@ -250,11 +250,12 @@ bool BufferPlan::write(Span span, std::string& error) {
     return write_inline(span, nullptr, error);
 }
 
-bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error) {
+bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, bool immediate) {
     if (!request(span, error)) { return false; }
     auto& w = writes.emplace_back(Write{span});
     if (bytes && span.size && span.size <= kRangeInlineMaxBytes) {
         w.inline_len = uint8_t(span.size);
+        w.inline_immediate = immediate;
         std::memcpy(w.inline_data.data(), bytes, w.inline_len);
     }
     bool invalidated = staged_subpages.erase_range(span.address, span.size);

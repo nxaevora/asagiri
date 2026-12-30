@@ -34,6 +34,7 @@ struct RangeEntry {
     RangeOwner owner;
     uint64_t writer_serial = 0;
     uint8_t inline_len = 0;
+    bool inline_immediate = false;
     std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
 };
 
@@ -44,6 +45,7 @@ struct RangeWrite {
     RangeOwner owner;
     uint64_t writer_serial = 0;
     uint8_t inline_len = 0;
+    bool inline_immediate = false;
     std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
 };
 

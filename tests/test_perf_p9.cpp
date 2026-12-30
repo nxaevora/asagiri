@@ -3,12 +3,14 @@
 #include "profile.h"
 #include "range_table.h"
 #include "render_fixture.h"
+#include "record_counts.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
+bool asagiri_test_has_reader(asagiri*);
 
 namespace {
 using namespace asagiri_op;
@@ -23,9 +25,10 @@ void intervals() {
     RangeTable t;
     RangeWrite counter{0x1000, 16, 1, 2, 3, 0, {}};
     counter.inline_len = 16;
+    counter.inline_immediate = true;
     for (unsigned i = 0; i < 16; ++i) { counter.inline_data[i] = uint8_t(i); }
     auto matches = [&](const RangeEntry& entry, unsigned offset, unsigned length) {
-        return entry.state == RangeState::GPU_WRITTEN && entry.inline_len == length &&
+        return entry.state == RangeState::GPU_WRITTEN && entry.inline_immediate && entry.inline_len == length &&
                entry.end - entry.start == length &&
                !std::memcmp(entry.inline_data.data(), counter.inline_data.data() + offset, length);
     };
@@ -37,13 +40,21 @@ void intervals() {
     check(out.size() == 1 && matches(out[0], 8, 8), "timestamp slice");
     t.mark_read_back(out);
     check(t.entries().size() == 2 && matches(t.entries()[0], 0, 8) &&
-          t.entries()[1].state == RangeState::CLEAN && !t.entries()[1].inline_len, "counter prefix survives");
+          t.entries()[1].state == RangeState::CLEAN && !t.entries()[1].inline_len &&
+          !t.entries()[1].inline_immediate, "counter prefix survives");
+    t.clear();
+    auto value = counter;
+    value.inline_immediate = false;
+    t.mark_gpu_written_batch({&value, 1});
+    out.clear();
+    t.query_gpu_written(0x1008, 8, out);
+    check(out.size() == 1 && out[0].inline_len == 8 && !out[0].inline_immediate, "fenced inline slice");
     t.clear();
     counter.address = 0x2000;
     RangeWrite writes[]{counter, {0x2004, 4, 1, 2, 3, 4, {}}};
     t.mark_gpu_written_batch(writes);
     check(t.entries().size() == 3 && matches(t.entries()[0], 0, 4) && !t.entries()[1].inline_len &&
-          matches(t.entries()[2], 8, 8), "partial batch overwrite");
+          !t.entries()[1].inline_immediate && matches(t.entries()[2], 8, 8), "partial batch overwrite");
     t.mark_gpu_written(0x200a, 2, 4, 0, 3, 10);
     check(t.entries().size() == 5 && matches(t.entries()[2], 8, 2) && matches(t.entries()[4], 12, 4),
           "single overwrite slices");
@@ -60,7 +71,7 @@ void intervals() {
           "distinct adjacent reports");
     t.invalidate(0x3006, 4);
     check(t.entries().size() == 3 && matches(t.entries()[0], 0, 6) && !t.entries()[1].inline_len &&
-          matches(t.entries()[2], 10, 6), "invalidation slices");
+          !t.entries()[1].inline_immediate && matches(t.entries()[2], 10, 6), "invalidation slices");
 }
 
 void append(List& list, uint32_t code, std::initializer_list<uint32_t> raw) {
@@ -75,7 +86,7 @@ PFN_vkQueueSubmit submit;
 
 void read(Fixture& f, uint64_t addr = ASAGIRI_RANGE_ALL_ADDRESS, uint64_t size = ASAGIRI_RANGE_ALL_LENGTH) {
     const asagiri_range range{sizeof(range), ASAGIRI_INTERFACE_VERSION, addr, size};
-    // Intercept only the synchronous readback callback after the producer has retired.
+    // The producer is either retired or paused outside queue submission.
     submit = f.ctx.vk.queueSubmit;
     f.ctx.vk.queueSubmit = [](VkQueue q, uint32_t n, const VkSubmitInfo* infos, VkFence fence) {
         ++submits;
@@ -84,6 +95,127 @@ void read(Fixture& f, uint64_t addr = ASAGIRI_RANGE_ALL_ADDRESS, uint64_t size =
     const auto result = asagiri_range_need_read(f.instance, &range);
     f.ctx.vk.queueSubmit = submit;
     check(result == (fail ? ASAGIRI_RESULT_UNSUPPORTED : ASAGIRI_RESULT_OK), "readback result");
+}
+
+// Stop before binding patch, then hold completion before it clears the writer fence.
+void pending_writers() {
+    using namespace std::chrono_literals;
+    Fixture f;
+    check(f.init(), "pending fixture");
+    constexpr uint32_t base = 0x10000, src = 0x20000, event = 0x30000;
+    auto& bytes = f.memory[base];
+    bytes.assign(256, 0xcd);
+    f.memory[src].assign(4, 0x55);
+    auto& e = f.events[event];
+    e.size = sizeof(e);
+    e.version = ASAGIRI_INTERFACE_VERSION;
+    e.pool = 0x41000;
+    e.gpu_address = base + 20;
+    List list;
+    append(list, kNvnOpReportCounter, {1, 0, base, 0});
+    append(list, kNvnOpReportValue, {77, 0, base + 16, 0});
+    append(list, kNvnOpSignalEvent, {event, 0, 1, 0, 123, 0});
+    append(list, kNvnOpUpdateUniform, {base, 0, 256, 24, 2, 0, 42, 43});
+    append(list, kNvnOpClearBuffer, {base + 32, 0, 4, 0, 91, 0});
+    if (f.ctx.transformFeedback) {
+        append(list, kNvnOpTransformFeedback, {0, 0, base + 40, 0});
+        append(list, kNvnOpTransformFeedback, {1, 0, 0, 0});
+    }
+    append(list, kNvnOpReportCounter, {1, 0, base + 48, 0});
+    append(list, kNvnOpCopyBuffer, {src, 0, base + 52, 0, 4, 0});
+
+    static Fixture* active;
+    active = &f;
+    static unsigned waits;
+    static bool recording, completion, resume, retire;
+    auto& vk = asagiri_test_loader(f.instance);
+    static const auto begin = vk.beginCommandBuffer;
+    static const auto wait = vk.waitForFences;
+    vk.beginCommandBuffer = [](VkCommandBuffer cb, const VkCommandBufferBeginInfo* info) {
+        if (std::this_thread::get_id() != active->submitter) {
+            std::unique_lock lock(active->mutex);
+            recording = true;
+            active->cv.notify_all();
+            check(active->cv.wait_for(lock, 5s, [] { return resume; }), "immediate read blocked on recording");
+        }
+        return begin(cb, info);
+    };
+    vk.waitForFences = [](VkDevice dev, uint32_t n, const VkFence* fences, VkBool32 all, uint64_t timeout) {
+        if (n == 1 && fences[0] == active->fence) {
+            if (std::this_thread::get_id() == active->submitter) {
+                ++waits;
+            } else {
+                std::unique_lock lock(active->mutex);
+                completion = true;
+                active->cv.notify_all();
+                check(active->cv.wait_for(lock, 10s, [] { return retire; }), "completion timeout");
+            }
+        }
+        return wait(dev, n, fences, all, timeout);
+    };
+    VkFenceCreateInfo fi{};
+    fi.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    check(f.ctx.vk.createFence(f.ctx.device, &fi, nullptr, &f.fence) == VK_SUCCESS, "writer fence");
+    const asagiri_command_list commands{sizeof(commands), ASAGIRI_INTERFACE_VERSION, list.data(), list.size() * 4};
+    asagiri_submission sub{};
+    sub.size = sizeof(sub);
+    sub.version = ASAGIRI_INTERFACE_VERSION;
+    sub.sync_token = 1;
+    sub.completion_fence = render_test::handle_to_u64(f.fence);
+    sub.command_list_count = 1;
+    sub.command_lists = &commands;
+    check(asagiri_submission_submit(f.instance, &sub, nullptr) == ASAGIRI_RESULT_OK, "publish pending writes");
+    {
+        std::unique_lock lock(f.mutex);
+        check(f.cv.wait_for(lock, 10s, [] { return recording; }), "recording gate");
+    }
+    auto word = [&](size_t offset) {
+        uint32_t value;
+        std::memcpy(&value, bytes.data() + offset, 4);
+        return value;
+    };
+    read(f, base + 8, 8);
+    check(word(0) == 0xcdcdcdcd && (word(8) != 0xcdcdcdcd || word(12) != 0xcdcdcdcd), "early timestamp only");
+    read(f, base + 24, 8);
+    read(f, base + 32, 4);
+    check(word(24) == 42 && word(28) == 43 && word(32) == 91, "early uniform and fill");
+    if (f.ctx.transformFeedback) {
+        read(f, base + 40, 4);
+        check(!word(40), "early feedback stride");
+    }
+    check(!waits && !submits, "unrecorded inline reads");
+    bytes[8] ^= 0xff;
+    const auto changed = bytes[8];
+    // Begin a fenced read while its device binding is still missing. Let the
+    // recorder proceed only after this reader has entered the range table.
+    std::thread release([&] {
+        while (!asagiri_test_has_reader(f.instance)) { std::this_thread::yield(); }
+        std::lock_guard lock(f.mutex);
+        resume = true;
+        f.cv.notify_all();
+    });
+    const asagiri_range value{sizeof(value), ASAGIRI_INTERFACE_VERSION, base + 16, 4};
+    check(asagiri_range_need_read(f.instance, &value) == ASAGIRI_RESULT_OK &&
+          waits == 1 && word(16) == 77, "value waits for writer");
+    release.join();
+    {
+        std::unique_lock lock(f.mutex);
+        check(f.cv.wait_for(lock, 10s, [] { return completion; }), "completion gate");
+    }
+    read(f, base, 16);
+    check(word(0) == 1000 && bytes[8] == changed && waits == 1 && !submits, "clean timestamp and immediate prefix");
+    read(f, base + 20, 4);
+    check(waits == 2 && !submits && word(20) == 123, "event waits for writer");
+    read(f, base + 48, 16);
+    check(waits == 3 && submits == 1 && word(48) == 1000 && word(52) == 0x55555555,
+          "mixed range waits for writer and copies device bytes");
+    {
+        std::lock_guard lock(f.mutex);
+        retire = true;
+        f.cv.notify_all();
+    }
+    asagiri_test_wait_retired(f.instance);
+    submits = 0;
 }
 
 void readbacks() {
@@ -170,5 +302,6 @@ void readbacks() {
 
 int main() {
     intervals();
+    pending_writers();
     readbacks();
 }

@@ -57,7 +57,7 @@ void slice_inline(const uint8_t* src, uint8_t length, uint64_t base, uint64_t st
 void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, RangeState state,
                 uint64_t writer_sync_token, asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
                 uint64_t device_offset, RangeOwner owner = {}, uint64_t serial = 0,
-                uint8_t inline_len = 0, const InlineData& inline_data = {}) {
+                uint8_t inline_len = 0, const InlineData& inline_data = {}, bool inline_immediate = false) {
     if (start >= end) { return; }
     if (device_buffer == 0) { device_offset = 0; }
     RangeEntry entry;
@@ -72,6 +72,7 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
     entry.writer_serial = serial;
     if (state == RangeState::GPU_WRITTEN && inline_len == end - start && inline_len <= kRangeInlineMaxBytes) {
         entry.inline_len = inline_len;
+        entry.inline_immediate = inline_immediate;
         entry.inline_data = inline_data;
     }
     if (!out.empty() && merge_adjacent(out.back(), entry)) { return; }
@@ -84,7 +85,7 @@ void push_clipped(std::vector<RangeEntry>& out, const RangeEntry& entry, uint64_
     InlineData data;
     slice_inline(entry.inline_data.data(), entry.inline_len, entry.start, start, end, length, data);
     push_entry(out, start, end, entry.state, entry.writer_sync_token, entry.writer_fence, entry.device_buffer,
-               clipped_device_offset(entry, start), entry.owner, entry.writer_serial, length, data);
+               clipped_device_offset(entry, start), entry.owner, entry.writer_serial, length, data, entry.inline_immediate);
 }
 
 auto first_after(auto& entries, uint64_t address) {
@@ -97,6 +98,7 @@ RangeEntry clipped(RangeEntry entry, uint64_t start, uint64_t end) {
         const auto original = entry.inline_data;
         slice_inline(original.data(), entry.inline_len, entry.start, start, end, entry.inline_len, entry.inline_data);
     }
+    if (!entry.inline_len) { entry.inline_immediate = false; }
     entry.device_offset = clipped_device_offset(entry, start);
     entry.start = start;
     entry.end = end;
@@ -278,7 +280,7 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
         InlineData data;
         slice_inline(w.inline_data.data(), w.inline_len, w.address, cursor, stop, length, data);
         push_entry(merged_, cursor, stop, RangeState::GPU_WRITTEN, w.writer_sync_token, w.writer_fence,
-                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner, w.writer_serial, length, data);
+                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner, w.writer_serial, length, data, w.inline_immediate);
         consumed = cursor = stop;
     }
     keep_until(UINT64_MAX);

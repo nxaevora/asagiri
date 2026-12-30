@@ -1066,7 +1066,7 @@ void test_range_differential() {
         RangeState state{};
         uint64_t token{}, serial{}, fence{}, buffer{}, offset{};
         int payload = -1;
-        bool present = false;
+        bool present = false, immediate = false;
         bool operator==(const Byte&) const = default;
     };
     std::array<Byte, 128> model{};
@@ -1082,12 +1082,13 @@ void test_range_differential() {
             RangeWrite w{start, end - start, token, 8, rng() % 3 + 1, start + 32, {}, serial};
             if (w.length <= kRangeInlineMaxBytes && rng() % 2) {
                 w.inline_len = uint8_t(w.length);
+                w.inline_immediate = (token & 1) != 0;
                 for (auto& byte : w.inline_data) { byte = uint8_t(rng()); }
             }
             table.mark_gpu_written_batch({&w, 1});
             for (auto i = start; i < end; ++i) {
                 model[i] = {RangeState::GPU_WRITTEN, token, serial, 8, w.device_buffer, i + 32,
-                            w.inline_len ? w.inline_data[i - start] : -1, true};
+                            w.inline_len ? w.inline_data[i - start] : -1, true, w.inline_immediate};
             }
             break;
         }
@@ -1129,7 +1130,7 @@ void test_range_differential() {
             for (auto i = e.start; i < e.end; ++i) {
                 actual[i] = {e.state, e.writer_sync_token, e.writer_serial, e.writer_fence, e.device_buffer,
                              e.device_buffer ? e.device_offset + i - e.start : 0,
-                             e.inline_len ? e.inline_data[i - e.start] : -1, true};
+                             e.inline_len ? e.inline_data[i - e.start] : -1, true, e.inline_immediate};
             }
             previous = e.end;
         }

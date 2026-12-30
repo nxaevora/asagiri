@@ -200,7 +200,12 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
         }
         default: return fail(error, "unsupported buffer operation");
     }
-    if (!(bytes ? plan.write_inline(data.dst, bytes, error) : plan.write(data.dst, error))) { return false; }
+    // Value reports and events can signal GPU completion even when their bytes are known.
+    const bool immediate = op.code == kNvnOpReportCounter || op.code == kNvnOpClearBuffer ||
+                           op.code == kNvnOpUpdateUniform;
+    if (!(bytes ? plan.write_inline(data.dst, bytes, error, immediate) : plan.write(data.dst, error))) {
+        return false;
+    }
     // Invalidate any overlapping event shadow, even when another operation has the same submission serial.
     auto& events = counters.events;
     const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);

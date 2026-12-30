@@ -700,6 +700,10 @@ struct ReadbackWaitResult {
     VkResult vk = VK_SUCCESS;
 };
 
+bool is_inline_immediate(const RangeEntry& entry) {
+    return entry.inline_immediate && entry.inline_len && entry.inline_len == entry.end - entry.start;
+}
+
 ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range& range,
                                           std::vector<RangeEntry>& written) {
     ProfileTimer timer(instance->profile.get(), &Profile::rb_wait);
@@ -712,11 +716,13 @@ ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range
             written.clear();
             instance->range_table.query_gpu_written(range.address, range.length, written);
             if (std::none_of(written.begin(), written.end(), [&](const auto& entry) {
-                    return entry.writer_fence && entry.writer_serial > instance->recorded_serial;
+                    return !is_inline_immediate(entry) && entry.writer_fence &&
+                           entry.writer_serial > instance->recorded_serial;
                 })) { break; }
             instance->record_done_cv.wait(lock);
         }
         for (const RangeEntry& entry : written) {
+            if (is_inline_immediate(entry)) { continue; }
             if (entry.writer_serial && !entry.device_buffer) { return {ASAGIRI_RESULT_UNSUPPORTED}; }
             const auto fence = entry.writer_fence;
             if (fence != 0 && std::find(fences.begin(), fences.end(), fence) == fences.end()) {
@@ -1331,7 +1337,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         for (const auto& w : batch->plan.writes) {
             const auto span = w.span;
             snapshot.writes.push_back({span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
-                                       0, 0, {}, serial, w.inline_len, w.inline_data});
+                                       0, 0, {}, serial, w.inline_len, w.inline_immediate, w.inline_data});
         }
         {
             ProfileTimer flush_timer(instance->profile.get(), &Profile::submit_commit);

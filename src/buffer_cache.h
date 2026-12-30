@@ -109,6 +109,7 @@ struct BufferPlan {
     struct Write {
         Span span;
         uint8_t inline_len = 0;
+        bool inline_immediate = false;
         std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
     };
     std::vector<Write> writes;
@@ -139,7 +140,7 @@ struct BufferPlan {
     }
     bool request(Span span, std::string& error);
     bool write(Span span, std::string& error);
-    bool write_inline(Span span, const void* bytes, std::string& error);
+    bool write_inline(Span span, const void* bytes, std::string& error, bool immediate = false);
 };
 
 void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
