@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <new>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <variant>
 #include <vector>
@@ -491,12 +492,30 @@ struct SetRaster {
     RasterValues values;
 };
 
+inline constexpr uint32_t kNvnOpEffectPoint = 0x100u;
+inline constexpr uint32_t kNvnOpBindTargetName = 0x101u;
+inline constexpr uint32_t kMaxSyntheticNameBytes = 128u;
+
+struct EffectPoint {
+    uint32_t name_bytes = 0;
+    char point_name[kMaxSyntheticNameBytes]{};
+    std::string_view view() const noexcept { return {point_name, name_bytes}; }
+};
+
+struct BindTargetName {
+    uint64_t texture = 0;
+    uint32_t generation = 0;
+    uint32_t name_bytes = 0;
+    char name[kMaxSyntheticNameBytes]{};
+    std::string_view view() const noexcept { return {name, name_bytes}; }
+};
+
 using DecodedValue =
     std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
                  AlphaRef, DepthRange, ClearColor, ClearDepthStencil, Barrier, BindState, BindProgram, BindVertexAttrib,
                  SetRaster, Pool, Dispatch, ClearTexture, CopyTexture, ReportCounter, BindImage, ResetCounter,
                  TransformFeedback, SignalEvent, WaitEvent, ReportValue, FenceSync, WaitSync, CopyBuffer, ClearBuffer,
-                 UpdateUniform, CopyBufferTexture, Downsample>;
+                 UpdateUniform, CopyBufferTexture, Downsample, EffectPoint, BindTargetName>;
 
 struct DecodedOp {
     uint32_t code = 0;

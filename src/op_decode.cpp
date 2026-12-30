@@ -133,6 +133,8 @@ constexpr OpNameEntry kOpNames[] = {
     {kNvnOpClearBuffer, "CLEAR_BUFFER"},
     {kNvnOpUpdateUniform, "UPDATE_UNIFORM"},
     {kNvnOpCopyBufferTexture, "COPY_BUFFER_TEXTURE"},
+    {kNvnOpEffectPoint, "EFFECT_POINT"},
+    {kNvnOpBindTargetName, "BIND_TARGET_NAME"},
     {kNvnOpDownsample, "DOWNSAMPLE"},
 };
 
@@ -924,6 +926,55 @@ bool decode_wait_event(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
     return true;
 }
 
+constexpr uint32_t kEffectPointHeaderBytes = 8;
+constexpr uint32_t kBindTargetNameHeaderBytes = 16;
+
+bool check_synthetic_header(uint32_t raw_bytes, uint32_t native_bytes, uint32_t header_bytes, EntryError& err) {
+    if (native_bytes != 0) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "synthetic op has native_bytes " + std::to_string(native_bytes));
+    }
+    if (raw_bytes < header_bytes) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "raw_bytes " + std::to_string(raw_bytes) + " is less than header size " +
+                             std::to_string(header_bytes));
+    }
+    return true;
+}
+
+bool decode_synthetic_name(const uint8_t* p, uint32_t name_offset, uint32_t name_bytes, uint32_t raw_bytes,
+                           char* out, EntryError& err) {
+    if (name_bytes == 0) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "name_bytes is 0");
+    }
+    if (name_offset > raw_bytes || name_bytes > raw_bytes - name_offset) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "name_bytes " + std::to_string(name_bytes) + " exceeds raw_bytes " +
+                             std::to_string(raw_bytes));
+    }
+    if (name_bytes > kMaxSyntheticNameBytes) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "synthetic name exceeds 128 bytes");
+    }
+    std::memcpy(out, p + name_offset, name_bytes);
+    return true;
+}
+
+bool decode_effect_point(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, EffectPoint& out,
+                         EntryError& err) {
+    if (!check_synthetic_header(raw_bytes, native_bytes, kEffectPointHeaderBytes, err)) { return false; }
+    out.name_bytes = read_u32(p + 0);
+    return decode_synthetic_name(p, kEffectPointHeaderBytes, out.name_bytes, raw_bytes, out.point_name, err);
+}
+
+bool decode_bind_target_name(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindTargetName& out,
+                             EntryError& err) {
+    if (!check_synthetic_header(raw_bytes, native_bytes, kBindTargetNameHeaderBytes, err)) { return false; }
+    out.texture = read_u64(p + 0);
+    out.generation = read_u32(p + 8);
+    out.name_bytes = read_u32(p + 12);
+    return decode_synthetic_name(p, kBindTargetNameHeaderBytes, out.name_bytes, raw_bytes, out.name, err);
+}
+
 bool decode_report_value(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ReportValue& out,
                          EntryError& err) {
     if (!require_fixed(raw_bytes, native_bytes, kLegacyReportValueBytes, err)) { return false; }
@@ -1102,6 +1153,10 @@ bool dispatch(uint32_t code, Visitor visit) {
             return visit.template operator()<UpdateUniform>(decode_update_uniform);
         case kNvnOpCopyBufferTexture:
             return visit.template operator()<CopyBufferTexture>(decode_copy_buffer_texture);
+        case kNvnOpEffectPoint:
+            return visit.template operator()<EffectPoint>(decode_effect_point);
+        case kNvnOpBindTargetName:
+            return visit.template operator()<BindTargetName>(decode_bind_target_name);
         case kNvnOpDownsample:
             return visit.template operator()<Downsample>(decode_downsample);
         default: return false;
@@ -1165,7 +1220,11 @@ size_t arena_bytes(const uint8_t* p, size_t raw, size_t native) {
     auto count = [](const uint8_t* p, size_t size, size_t at, uint32_t limit) {
         return size >= at + 4 ? std::min(read_u32(p + at), limit) : 0u;
     };
-    if constexpr (std::is_same_v<T, BindProgram>) {
+    if constexpr (std::is_same_v<T, EffectPoint>) {
+        return offsetof(T, point_name) + read_u32(p);
+    } else if constexpr (std::is_same_v<T, BindTargetName>) {
+        return offsetof(T, name) + read_u32(p + 12);
+    } else if constexpr (std::is_same_v<T, BindProgram>) {
         // The legacy feedback control packet takes precedence over native stream zero.
         static_assert(offsetof(T, stages) == offsetof(T, generation) + 8);
         return offsetof(T, words) + 4 * count(p, raw, 24, kMaxProgramWords) + 8 +

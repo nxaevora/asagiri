@@ -131,6 +131,16 @@ struct Stage {
     StagingSlice texmap, funcs;
 };
 
+struct NamedTargetEntry {
+    std::string name;
+    asagiri_vulkan_handle image = 0, semaphore = 0;
+    uint32_t layout = 0, width = 0, height = 0;
+    bool acquired = false;
+    Image owned_image;
+    asagiri_objects::Identity id{};
+    bool released = false;
+};
+
 struct Work {
     BufferOp buffer;
     Slice<UploadLevel> upload;
@@ -139,6 +149,7 @@ struct Work {
     StagingSlice indices;
     uint32_t feedback_mask = 0;
     bool storage = false, buffer_writer = false;
+    bool target_resolved = false, is_effect_point = false;
 };
 
 // The recorder resets this cursor only after reclaiming the submission slot.
@@ -244,6 +255,8 @@ struct Batch {
         samplers.push_back(sampler);
         sampler->pinned_serial = plan.serial;
     }
+    size_t synthetic_count = 0;
+    asagiri_objects::Identity bound_present_id{};
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
@@ -258,7 +271,7 @@ struct Batch {
         return std::binary_search(rendered.begin(), rendered.end(), address);
     }
 
-    bool resources() const { return !work.empty() || !present.empty(); }
+    bool resources() const { return work.size() != synthetic_count || !present.empty(); }
     std::string error;
 };
 
@@ -396,8 +409,13 @@ public:
     bool preserve_feedback(Batch&, VkCommandBuffer, std::string&);
     void finish(Batch& batch, bool submitted);
     void publish(Batch& batch);
-    bool acquire(asagiri_target& target);
-    bool release(const asagiri_target& target);
+    asagiri_result acquire(asagiri_target& target, const char*& reason);
+    asagiri_result release(const asagiri_target& target, const char*& reason);
+    void register_target(NamedTargetEntry target);
+    void apply_target_layout(std::string_view name, uint32_t layout);
+    void warn_acquired();
+    void import_target_layouts();
+    void refresh_targets(Batch& batch);
 
 private:
     VkDevice device_{};
@@ -431,6 +449,11 @@ private:
     bool init_constants(std::string& error);
     bool hoist_uploads(Batch&, VkCommandBuffer, std::string&);
     asagiri_vk::GraphicsPipelineCache pipelines_;
+    void bind_target(Batch& batch, const asagiri_op::BindTargetName& op);
+    void fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op);
+    std::mutex target_mutex_;
+    std::vector<NamedTargetEntry> target_table_;
+    NamedTargetEntry* find_target(std::string_view name);
     std::mutex present_mutex_;
     std::list<Present> presents_;
     std::array<Image, 4> free_present_{};

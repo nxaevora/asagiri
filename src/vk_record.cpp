@@ -291,6 +291,10 @@ bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordRes
             return invalid_op(op, "draw kind " + std::to_string(value.kind) + " is outside 0..4",
                                     code, reason);
         }
+        case kNvnOpEffectPoint:
+            return require_value<EffectPoint>(op, code, reason);
+        case kNvnOpBindTargetName:
+            return require_value<BindTargetName>(op, code, reason);
         case kNvnOpClearDepthStencil:
             return require_value<ClearDepthStencil>(op, code, reason);
         default:

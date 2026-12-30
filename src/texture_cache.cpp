@@ -355,6 +355,16 @@ bool TextureCache::Entry::matches(const asagiri_texture_desc& desc, uint64_t gen
            (!desc.storage_size || image->storage_size == desc.storage_size);
 }
 
+std::shared_ptr<TextureImage> TextureCache::existing(const asagiri_texture_desc& desc, uint64_t generation) {
+    const auto [begin, end] = by_gva_.equal_range(desc.address);
+    if (begin == end) { return {}; }
+    const auto format = map_nvn_format(desc.format, allocator_->d24s8_supported());
+    for (auto it = begin; it != end; ++it) {
+        if (it->second.matches(desc, generation, format)) { return it->second.image; }
+    }
+    return {};
+}
+
 std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& desc, std::string& error,
                                                     uint64_t generation) {
     if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }

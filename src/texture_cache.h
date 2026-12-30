@@ -85,6 +85,7 @@ struct Span;
 
 class TextureCache {
 public:
+    std::shared_ptr<TextureImage> existing(const asagiri_texture_desc& desc, uint64_t generation);
     void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator);
     void shutdown();
 

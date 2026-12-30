@@ -16,6 +16,11 @@ struct LogState {
 
 void* dummy_memory_find(void*, uint64_t, uint64_t) { return nullptr; }
 
+void* dummy_memory_find_run(void*, uint64_t, uint64_t, uint64_t* out_length) {
+    if (out_length != nullptr) { *out_length = 0; }
+    return nullptr;
+}
+
 bool dummy_object_find(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
 
 asagiri_result dummy_shader_get(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) {
@@ -59,6 +64,7 @@ asagiri_create_info make_valid_info(LogState* state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = dummy_memory_find;
+    info.callbacks.memory_find_run = dummy_memory_find_run;
     info.callbacks.object_find = dummy_object_find;
     info.callbacks.shader_get = dummy_shader_get;
     info.callbacks.submission_done = dummy_submission_done;
@@ -155,6 +161,10 @@ void test_create_rejects_each_null_callback() {
 
     info.callbacks.memory_find = nullptr;
     expect_create_rejected("create(memory_find NULL)", info);
+
+    info = make_valid_info(&state);
+    info.callbacks.memory_find_run = nullptr;
+    expect_create_rejected("create(memory_find_run NULL)", info);
 
     info = make_valid_info(&state);
     info.callbacks.object_find = nullptr;

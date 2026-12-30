@@ -568,6 +568,7 @@ struct TestState {
     std::string last_message;
     std::vector<MemoryFindCall> finds;
     bool find_null = false;
+    bool split_runs = false;
     bool mapped_by_address = false;
     size_t fail_submit = 0;
     std::vector<uint8_t> host_buffer = std::vector<uint8_t>(kRangeSize);
@@ -666,6 +667,18 @@ asagiri_create_info make_create_info(TestState* state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = on_memory_find;
+    info.callbacks.memory_find_run = [](void* data, uint64_t addr, uint64_t len, uint64_t* run) {
+        auto& state = *static_cast<TestState*>(data);
+        if (state.split_runs) {
+            const auto offset = addr - kBaseAddress;
+            if (offset == 4096) { *run = 0; return static_cast<void*>(nullptr); }
+            *run = std::min<uint64_t>(4096, len);
+            return static_cast<void*>(state.host_buffer.data() + (offset ? 0 : 4096));
+        }
+        auto* p = on_memory_find(data, addr, len);
+        *run = p ? len : 0;
+        return p;
+    };
     info.callbacks.object_find = on_object_find;
     info.callbacks.shader_get = dummy_shader_get;
     info.callbacks.submission_done = on_submission_done;
@@ -763,7 +776,7 @@ void expect_view_entry(const char* what, const EntryView& got, uint64_t start, u
 }
 
 void test_interface_contract() {
-    expect_true("interface version is 3", ASAGIRI_INTERFACE_VERSION == 3u);
+    expect_true("interface version is 4", ASAGIRI_INTERFACE_VERSION == 4u);
     expect_true("range all address is 0", ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     expect_true("range all length is UINT64_MAX", ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
 
@@ -1744,6 +1757,35 @@ void test_batched_readback(size_t count) {
     expect_result("destroy batched reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_split_runs() {
+    TestState state;
+    state.split_runs = true;
+    state.host_buffer.resize(3 * 4096);
+    asagiri* instance = create_instance(state, 0u);
+    if (!instance) { return; }
+    reset_loader();
+    auto source = make_pattern(3 * 4096, 7);
+    std::fill_n(source.begin(), 4096, 0x55);
+    set_device_buffer(kDeviceBufferA, source);
+    expect_result("seed split runs", asagiri_test_range_mark_gpu_written(instance, kBaseAddress, source.size(),
+                  70, kFenceA, kDeviceBufferA, 0), ASAGIRI_RESULT_OK);
+    const auto range = make_range(kBaseAddress, source.size());
+    expect_result("read split runs", asagiri_range_need_read(instance, &range), ASAGIRI_RESULT_OK);
+    auto entries = read_entries(instance);
+    expect_true("unmapped page remains GPU written", entries.size() == 3 &&
+                entries[1].state == uint32_t(RangeState::GPU_WRITTEN) && entries[1].device_offset == 4096);
+    expect_true("one batched submission", state.submits.size() == 1 && recorded_invalidates().size() == 1);
+    expect_true("discontiguous mapped pages", bytes_equal(state.host_buffer.data(), source, 8192, 4096) &&
+                bytes_equal(state.host_buffer.data() + 4096, source, 0, 4096));
+    state.split_runs = false;
+    state.mapped_by_address = true;
+    expect_result("retry mapped hole", asagiri_range_need_read(instance, &range), ASAGIRI_RESULT_OK);
+    expect_true("only missing page retried", state.submits.size() == 2 && state.finds.size() == 1 &&
+                state.finds[0].address == kBaseAddress + 4096 && state.finds[0].length == 4096 &&
+                bytes_equal(state.host_buffer.data() + 4096, source, 4096, 4096));
+    expect_result("destroy split reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 void test_two_chunk_readback(bool interrupt) {
     constexpr size_t mib = 1024 * 1024;
     constexpr size_t first = 8 * mib, second = 12 * mib;
@@ -2147,6 +2189,7 @@ int main() {
     test_range_table_device_buffer_metadata();
     test_range_need_read_device_buffer_coherent();
     test_range_need_read_non_coherent_invalidates();
+    test_split_runs();
     test_batched_readback(128);
     test_batched_readback(1072);
     test_two_chunk_readback(false);

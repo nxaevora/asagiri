@@ -25,6 +25,8 @@ struct Fixture {
     std::map<uint64_t, asagiri_sync_desc> syncs;
     std::map<uint32_t, asagiri_shader> shaders;
     std::map<std::pair<uint64_t, uint32_t>, asagiri_shader> program_shaders;
+    asagiri_effect_point_fn effect = nullptr;
+    asagiri_memory_find_run_fn find_run = nullptr;
     std::vector<uint8_t> pixels;
     std::vector<std::pair<uint64_t, uint64_t>> written;
     std::thread::id submitter = std::this_thread::get_id();
@@ -117,10 +119,16 @@ struct Fixture {
         cb.size = sizeof(cb);
         cb.version = ASAGIRI_INTERFACE_VERSION;
         cb.memory_find = lookup;
+        cb.memory_find_run = [](void* data, uint64_t addr, uint64_t len, uint64_t* run) {
+            if (auto fn = static_cast<Fixture*>(data)->find_run) { return fn(data, addr, len, run); }
+            auto* p = find(data, addr, len);
+            *run = p ? len : 0;
+            return p;
+        };
         cb.object_find = object;
         cb.command_buffers_ready = handoff;
         cb.log = log ? log : [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };
-        cb.effect_point = [](void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {};
+        cb.effect_point = effect ? effect : +[](void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {};
         cb.shader_get = [](void* data, uint64_t program, uint64_t, uint32_t stage, asagiri_shader* out) {
             auto& f = *static_cast<Fixture*>(data);
             if (std::this_thread::get_id() != f.submitter) { return ASAGIRI_RESULT_UNSUPPORTED; }

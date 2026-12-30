@@ -95,6 +95,11 @@ void waitForEventCount(EngineState& state, size_t count, const char* what) {
 
 void* onMemoryFind(void*, uint64_t, uint64_t) { return nullptr; }
 
+void* onMemoryFindRun(void*, uint64_t, uint64_t, uint64_t* outLength) {
+    if (outLength != nullptr) { *outLength = 0; }
+    return nullptr;
+}
+
 bool onObjectFind(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
 
 asagiri_result onShaderGet(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) { return ASAGIRI_RESULT_UNSUPPORTED; }
@@ -201,6 +206,7 @@ asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = onMemoryFind;
+    info.callbacks.memory_find_run = onMemoryFindRun;
     info.callbacks.object_find = onObjectFind;
     info.callbacks.shader_get = onShaderGet;
     info.callbacks.submission_done = onSubmitDone;
@@ -239,15 +245,6 @@ void testUnsupportedCalls(TestContext& ctx) {
         expect_true("create(valid) sets instance", false);
         return;
     }
-
-    auto expectUnsupported = [&state](const char* what, asagiri_result result) {
-        expect_result(what, result, ASAGIRI_RESULT_UNSUPPORTED);
-        std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("unsupported call logs once", state.log_count == 1);
-        expect_true("unsupported call logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
-        state.log_count = 0;
-        state.last_log_level = ASAGIRI_LOG_INFO;
-    };
 
     asagiri_object_event object{};
     object.size = sizeof(object);
@@ -301,11 +298,20 @@ void testUnsupportedCalls(TestContext& ctx) {
     expectInvalidRange("range_need_read", asagiri_range_need_read(instance, &range));
     expectInvalidRange("range_need_write", asagiri_range_need_write(instance, &range));
 
+    auto expectInvalidTarget = [&state](const char* what, asagiri_result result) {
+        expect_result(what, result, ASAGIRI_RESULT_INVALID_ARGUMENT);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("invalid target call logs once", state.log_count == 1);
+        expect_true("invalid target call logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
+        state.log_count = 0;
+        state.last_log_level = ASAGIRI_LOG_INFO;
+    };
+
     asagiri_target target{};
     target.size = sizeof(target);
     target.version = ASAGIRI_INTERFACE_VERSION;
-    expectUnsupported("target_acquire", asagiri_target_acquire(instance, &target));
-    expectUnsupported("target_release", asagiri_target_release(instance, &target));
+    expectInvalidTarget("target_acquire", asagiri_target_acquire(instance, &target));
+    expectInvalidTarget("target_release", asagiri_target_release(instance, &target));
 
     expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }

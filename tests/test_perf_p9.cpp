@@ -218,6 +218,25 @@ void pending_writers() {
     submits = 0;
 }
 
+void split_inline() {
+    constexpr uint32_t base = 0x40000;
+    Fixture f;
+    f.find_run = [](void* data, uint64_t addr, uint64_t size, uint64_t* run) {
+        *run = std::min<uint64_t>(size, 2);
+        return Fixture::find(data, base + (addr - base == 0 ? 8 : 0), *run);
+    };
+    check(f.init(), "split fixture");
+    auto& bytes = f.memory[base];
+    bytes.resize(16);
+    List list;
+    append(list, kNvnOpReportValue, {0x12345678, 0, base, 0});
+    check(f.submit(list), "split report");
+    asagiri_test_wait_retired(f.instance);
+    read(f, base, 4);
+    check(!submits && bytes[8] == 0x78 && bytes[9] == 0x56 && bytes[0] == 0x34 && bytes[1] == 0x12,
+          "split inline bytes without device copy");
+}
+
 void readbacks() {
     Fixture f;
     check(f.init(), "fixture");
@@ -303,5 +322,6 @@ void readbacks() {
 int main() {
     intervals();
     pending_writers();
+    split_inline();
     readbacks();
 }

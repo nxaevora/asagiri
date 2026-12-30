@@ -27,8 +27,26 @@ static void check_size(const char* name, size_t size, size_t expected) {
 }
 
 static void check_interface_version(void) {
-    if (ASAGIRI_INTERFACE_VERSION != 3u) {
-        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 3\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+    if (ASAGIRI_INTERFACE_VERSION != 4u) {
+        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 4\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+        failures++;
+    }
+}
+
+static void* memory_find_run_probe(void* user_data, uint64_t address, uint64_t max_length, uint64_t* out_length) {
+    (void)user_data;
+    (void)address;
+    (void)max_length;
+    (void)out_length;
+    return NULL;
+}
+
+static void check_memory_find_run(void) {
+    asagiri_memory_find_run_fn fn = memory_find_run_probe;
+    asagiri_callbacks callbacks = {0};
+    callbacks.memory_find_run = fn;
+    if (callbacks.memory_find_run != fn) {
+        fprintf(stderr, "asagiri_callbacks::memory_find_run signature mismatch\n");
         failures++;
     }
 }
@@ -165,5 +183,6 @@ int main(void) {
     check_submission_target();
     check_submission();
     check_interface_version();
+    check_memory_find_run();
     return failures == 0 ? 0 : 1;
 }

@@ -39,7 +39,7 @@ void ready(void* data, uint64_t token, const asagiri_vulkan_handle* buffers, uin
     Fixture::ready(data, token, buffers, count);
 }
 
-bool early_present(Fixture& f, bool fail) {
+bool early_present(Fixture& f, bool fail, asagiri_target* keep = nullptr) {
     auto& vk = asagiri_test_loader(f.instance);
     if (fail) { vk.endCommandBuffer = [](VkCommandBuffer) { return VK_ERROR_OUT_OF_HOST_MEMORY; }; }
     if (vk.resetFences(f.ctx.device, 1, &f.fence) != VK_SUCCESS) { return false; }
@@ -51,9 +51,9 @@ bool early_present(Fixture& f, bool fail) {
     early = {};
     early.size = sizeof(early);
     early.version = ASAGIRI_INTERFACE_VERSION;
-    early.name = name;
+    early.name = keep ? ASAGIRI_TARGET_PRESENT : name;
     const auto signal = render_test::handle_to_u64(f.signal);
-    const asagiri_submission_target target{sizeof(target), early.version, name, VK_IMAGE_LAYOUT_UNDEFINED,
+    const asagiri_submission_target target{sizeof(target), early.version, early.name, VK_IMAGE_LAYOUT_UNDEFINED,
                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
     asagiri_submission submit{};
     submit.size = sizeof(submit);
@@ -61,11 +61,19 @@ bool early_present(Fixture& f, bool fail) {
     submit.sync_token = submit.frame_number = ++f.serial;
     submit.completion_fence = render_test::handle_to_u64(f.fence);
     submit.signal_semaphores = &signal;
+    const uint32_t bind[] = {asagiri_op::kNvnOpBindTargetName, 24, 24, 0, kAddress, 0, 1, 7,
+                             0x73657270, 0x00746e65}; // "present"
+    const asagiri_command_list list{sizeof(list), early.version, bind, sizeof(bind)};
+    if (keep) {
+        submit.command_lists = &list;
+        submit.command_list_count = 1;
+    }
     submit.targets = &target;
     submit.signal_semaphore_count = submit.target_count = submit.is_frame_last = 1;
     if (asagiri_submission_submit(f.instance, &submit, nullptr) != ASAGIRI_RESULT_OK) { return false; }
     asagiri_test_wait_retired(f.instance);
     if (f.frame != f.serial || f.done != f.serial || f.ready_count != unsigned(!fail)) { return false; }
+    if (keep) { *keep = early; return true; }
     return fail || asagiri_target_release(f.instance, &early) == ASAGIRI_RESULT_OK;
 }
 
@@ -149,6 +157,17 @@ int main() {
     for (unsigned i = 0; i < 6; ++i) {
         if (!early_present(f, false) || render_test::counts.images) { return 14; }
     }
+    // Keep two canonical leases alive together and release in reverse order.
+    asagiri_target first{}, second{};
+    if (!early_present(f, false, &first)) { return 16; }
+    const auto first_signal = f.signal;
+    f.signal = VK_NULL_HANDLE;
+    const bool pair = early_present(f, false, &second) && first.image != second.image &&
+                      first.semaphore != second.semaphore &&
+                      asagiri_target_release(f.instance, &second) == ASAGIRI_RESULT_OK &&
+                      asagiri_target_release(f.instance, &first) == ASAGIRI_RESULT_OK;
+    f.ctx.vk.destroySemaphore(f.ctx.device, first_signal, nullptr);
+    if (!pair) { return 17; }
     if (!early_present(f, true)) { return 15; }
     return 0;
 }

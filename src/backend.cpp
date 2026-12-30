@@ -51,6 +51,7 @@ Backend::~Backend() {
     if (constants_memory_) { memory_.free_host_dedicated(constants_memory_); }
     pipelines_.reset();
     shaders_.shutdown();
+    target_table_.clear();
     presents_.clear();
     textures_.shutdown();
 }
@@ -153,6 +154,24 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         compact.work_index = uint32_t(batch.work.size());
         return batch.work.emplace_back();
     };
+    if (op.code == kNvnOpBindTargetName) {
+        const auto& bind = std::get<BindTargetName>(op.value);
+        auto& work = add_work();
+        ++batch.synthetic_count;
+        if (bind.texture) {
+            const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, bind.texture, bind.generation};
+            const asagiri_objects::Payload* payload = nullptr;
+            work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload) &&
+                                   payload && std::holds_alternative<asagiri_texture_desc>(*payload);
+            if (bind.view() == ASAGIRI_TARGET_PRESENT) { batch.bound_present_id = id; }
+        }
+        return true;
+    }
+    if (op.code == kNvnOpEffectPoint) {
+        add_work().is_effect_point = true;
+        ++batch.synthetic_count;
+        return true;
+    }
     auto& state = candidate.state;
     if (const auto* clear = std::get_if<ClearColor>(&op.value); clear && (clear->index >= 8 || clear->mask > 15)) {
         return fail(error, "invalid color clear slot or mask");
@@ -387,6 +406,8 @@ void Batch::reset() noexcept {
     storage_images.clear();
     samplers.clear();
     layout_rollback.clear();
+    synthetic_count = 0;
+    bound_present_id = {};
     present.clear();
     display_upload = {};
     rendered.clear();
@@ -447,6 +468,15 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             error = result.error;
         } else {
             auto& work = batch.work[compact.work_index];
+            if (op.code == kNvnOpBindTargetName) {
+                if (work.target_resolved) { bind_target(batch, std::get<BindTargetName>(op.value)); }
+                else { callbacks_.log(user_, ASAGIRI_LOG_WARNING, "unresolved target texture"); }
+                continue;
+            }
+            if (work.is_effect_point) {
+                fire_effect_point(batch, cb, std::get<EffectPoint>(op.value));
+                continue;
+            }
             if (op.code == kNvnOpTransformFeedback) {
                 if (record_feedback(batch, cb, work, std::get<TransformFeedback>(op.value), error)) { continue; }
             } else if (buffer_op(op.code)) {

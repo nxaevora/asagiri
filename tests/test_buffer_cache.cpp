@@ -119,13 +119,13 @@ void readback_pages(Fixture& f) {
         append(list, kNvnOpClearBuffer, {page, 0, 4096, 0, 0x55555555, 0});
         check(f.submit(list), "write GPU page");
     };
-    auto uploads = [&] {
+    auto uploads = [&](uint64_t offset = 0) {
         asagiri_res::BufferPlan plan;
         plan.serial = UINT64_MAX;
         asagiri_callbacks cb{};
         cb.memory_find = Fixture::find;
         std::string error;
-        check(asagiri_test_buffers(f.instance).stage(plan, {page, 4096}, "test", cb, &f, error), "restage page");
+        check(asagiri_test_buffers(f.instance).stage(plan, {page + offset, 4096}, "test", cb, &f, error), "restage page");
         return plan.uploads.size();
     };
     fill();
@@ -137,6 +137,21 @@ void readback_pages(Fixture& f) {
     fill();
     read(f, page, 4095);
     check(uploads() == 1, "partial readback cannot seed page");
+
+    // One mapped page followed by two separate runs. Only the first run
+    // covers a complete page, so only that page can seed the digest table.
+    bytes.resize(8192);
+    List pages;
+    append(pages, kNvnOpClearBuffer, {page, 0, 8192, 0, 0x55555555, 0});
+    check(f.submit(pages), "write split pages");
+    f.find_run = [](void* data, uint64_t addr, uint64_t len, uint64_t* run) {
+        *run = std::min<uint64_t>(len, addr == page ? 4096 : 2048);
+        return Fixture::find(data, addr, *run);
+    };
+    read(f, page, 8192);
+    f.find_run = nullptr;
+    check(uploads() == 0, "first mapped run seeded");
+    check(uploads(4096) == 1, "partial runs cannot seed page");
 
     // Interpose after the writer snapshot, before readback can publish the digest.
     static auto submit = f.ctx.vk.queueSubmit;

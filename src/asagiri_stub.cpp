@@ -191,7 +191,7 @@ constexpr const char* kRangeHeader = "invalid range header";
 constexpr const char* kRangeLengthZero = "range length is 0";
 constexpr const char* kRangeOverflow = "range address + length overflow";
 constexpr const char* kRangeOutOfMemory = "out of memory";
-constexpr const char* kRangeHostNull = "memory_find returned NULL";
+constexpr const char* kRangeHostNull = "invalid memory_find_run result";
 constexpr size_t kRangeLogSize = 192;
 constexpr VkDeviceSize kReadbackChunkBytes = 16u * 1024u * 1024u;
 constexpr const char* kReadbackCreatePoolError = "asagiri_range_need_read: vkCreateCommandPool failed";
@@ -209,8 +209,6 @@ constexpr const char* kReadbackEndError = "asagiri_range_need_read: vkEndCommand
 constexpr const char* kReadbackResetFenceError = "asagiri_range_need_read: vkResetFences failed";
 constexpr const char* kReadbackSubmitError = "asagiri_range_need_read: submit_readback failed";
 constexpr const char* kReadbackWaitError = "asagiri_range_need_read: readback vkWaitForFences failed";
-constexpr const char* kTargetAcquireUnsupported = "asagiri_target_acquire: unsupported";
-constexpr const char* kTargetReleaseUnsupported = "asagiri_target_release: unsupported";
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
 constexpr const char* kCreateOutOfMemory = "asagiri_create: out of memory";
 constexpr const char* kCreateThreadFailed = "asagiri_create: thread start failed";
@@ -608,17 +606,41 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
     // Resolve every mapping on the caller thread before taking the staging lock.
     std::vector<uint8_t*> hosts;
     hosts.reserve(written.size());
-    for (auto& entry : written) {
-        const auto length = entry.end - entry.start;
-        auto* host = instance->callbacks.memory_find(instance->user_data, entry.start, length);
-        if (!host) {
-            log_range_warning(instance, kRangeReadCall, kRangeHostNull, entry.start, length);
-            continue;
+    // Keep the common one-run path allocation-free apart from the host pointers.
+    // A split or hole needs a separate completion list so only mapped bytes land.
+    std::vector<RangeEntry> mapped;
+    bool split = false, warned = false;
+    for (size_t i = 0; i < written.size(); ++i) {
+        const auto& entry = written[i];
+        for (auto addr = entry.start; addr < entry.end;) {
+            const auto remaining = entry.end - addr;
+            uint64_t run = 0;
+            auto* host = instance->callbacks.memory_find_run(instance->user_data, addr, remaining, &run);
+            if (!split && (!host || run != remaining)) {
+                mapped.assign(written.begin(), written.begin() + i);
+                split = true;
+            }
+            if (!host || !run || run > remaining) {
+                if (!warned) { log_range_warning(instance, kRangeReadCall, kRangeHostNull, addr, remaining); }
+                warned = true;
+                addr += std::min<uint64_t>(remaining, kGuestPageBytes - (addr & asagiri_mem::kGuestPageMask));
+                continue;
+            }
+            if (split) {
+                auto& piece = mapped.emplace_back(entry);
+                piece.start = addr;
+                piece.end = addr + run;
+                if (piece.device_buffer) { piece.device_offset += addr - entry.start; }
+                if (entry.inline_len) {
+                    piece.inline_len = uint8_t(run);
+                    std::memcpy(piece.inline_data.data(), entry.inline_data.data() + (addr - entry.start), run);
+                }
+            }
+            hosts.push_back(static_cast<uint8_t*>(host));
+            addr += run;
         }
-        if (&written[hosts.size()] != &entry) { written[hosts.size()] = std::move(entry); }
-        hosts.push_back(static_cast<uint8_t*>(host));
     }
-    written.resize(hosts.size());
+    if (split) { written.swap(mapped); }
     if (written.empty()) { return {}; }
 
     auto is_inline = [](const RangeEntry& entry) {
@@ -801,7 +823,8 @@ bool parse_present_name(std::string_view name, asagiri_objects::Identity& textur
 }
 
 const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapshot& target) {
-    if (!parse_present_name(target.name, target.texture)) { return "invalid present texture identity"; }
+    if (target.name == ASAGIRI_TARGET_PRESENT) { target.texture = snapshot.batch->bound_present_id; }
+    else if (!parse_present_name(target.name, target.texture)) { return "invalid present texture identity"; }
     if (!snapshot.is_frame_last || snapshot.signal_semaphores.empty() || !snapshot.signal_semaphores.front() ||
         target.exit_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
         return "present requires a final submission, signal semaphore and transfer source layout";
@@ -861,8 +884,10 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         copy.name = source.name;
         copy.entry_layout = source.entry_layout;
         copy.exit_layout = source.exit_layout;
-        if (copy.name.starts_with(kPresentPrefix)) {
-            if (submission.target_count != 1) {
+        if (copy.name.starts_with(kPresentPrefix) ||
+            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.batch->bound_present_id.address)) {
+            if (!snapshot.batch->present.empty() ||
+                (copy.name.starts_with(kPresentPrefix) && submission.target_count != 1)) {
                 return reject_submission(instance, "present must be the only target", out_reason,
                                          ASAGIRI_RESULT_UNSUPPORTED);
             }
@@ -889,6 +914,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
 bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     auto& batch = *snapshot.batch;
     auto& backend = instance->backend;
+    backend.import_target_layouts();
     backend.apply_invalidations(batch);
     if (snapshot.stream.lists.empty() && batch.present.empty()) { return true; }
     {
@@ -1004,7 +1030,13 @@ void asagiri_thread_main(asagiri* instance) {
                 instance->stream_pool[instance->pooled++] = std::move(stream);
             }
         }
-        if (recorded && snapshot.command_buffer) { instance->backend.publish(*snapshot.batch); }
+        if (recorded) {
+            instance->backend.refresh_targets(batch);
+            for (const auto& target : snapshot.targets) {
+                if (!target.texture.address) { instance->backend.apply_target_layout(target.name, target.exit_layout); }
+            }
+            if (snapshot.command_buffer) { instance->backend.publish(batch); }
+        }
         // An empty handoff still signals the engine fence on a recording failure.
         instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token,
             snapshot.command_buffer ? &snapshot.command_buffer : nullptr, snapshot.command_buffer ? 1 : 0);
@@ -1176,7 +1208,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (!callbacks_ok || info->callbacks.memory_find == nullptr || info->callbacks.object_find == nullptr ||
+    if (!callbacks_ok || info->callbacks.memory_find == nullptr || !info->callbacks.memory_find_run ||
+        info->callbacks.object_find == nullptr ||
         info->callbacks.shader_get == nullptr || info->callbacks.submission_done == nullptr ||
         info->callbacks.frame_done == nullptr || info->callbacks.effect_point == nullptr ||
         info->callbacks.log == nullptr || info->callbacks.command_buffers_ready == nullptr ||
@@ -1286,6 +1319,7 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
         slot.descriptors.destroy(instance->loader, instance->device);
         slot.abandoned.reset();
     }
+    instance->backend.warn_acquired();
     delete instance;
     return ASAGIRI_RESULT_OK;
 }
@@ -1466,17 +1500,31 @@ extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asag
 }
 
 extern "C" asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
-    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target))) {
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target)) || !target->name) {
+        return reject_submission(instance, "invalid target acquire", nullptr, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
-    if (target->name && instance->backend.acquire(*target)) { return ASAGIRI_RESULT_OK; }
-    return refuse(instance, kTargetAcquireUnsupported, nullptr);
+    const char* reason = nullptr;
+    const auto result = instance->backend.acquire(*target, reason);
+    return reason ? reject_submission(instance, reason, nullptr, result) : result;
 }
 
 extern "C" asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
-    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target))) {
+    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target)) || !target->name) {
+        return reject_submission(instance, "invalid target release", nullptr, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
+    const char* reason = nullptr;
+    const auto result = instance->backend.release(*target, reason);
+    return reason ? reject_submission(instance, reason, nullptr, result) : result;
+}
+
+extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const char* name,
+                                                       asagiri_vulkan_handle image, asagiri_vulkan_handle semaphore,
+                                                       uint32_t layout, uint32_t width, uint32_t height) {
+    if (!instance || !name || std::strlen(name) > asagiri_op::kMaxSyntheticNameBytes) {
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (target->name && instance->backend.release(*target)) { return ASAGIRI_RESULT_OK; }
-    return refuse(instance, kTargetReleaseUnsupported, nullptr);
+    try {
+        instance->backend.register_target({name, image, semaphore, layout, width, height, false, {}});
+        return ASAGIRI_RESULT_OK;
+    } catch (const std::bad_alloc&) { return ASAGIRI_RESULT_OUT_OF_MEMORY; }
 }
