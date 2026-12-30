@@ -356,6 +356,11 @@ Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDevic
 
 void Batch::reset() noexcept {
     prep_cache = {};
+    memo_tex_spans.clear();
+    if (!++stage_memo_epoch) {
+        for (auto& table : stage_memo) { table.clear(); }
+        stage_memo_epoch = 1;
+    }
     pipe_rev = 1;
     zero_cb = {};
     scratch = nullptr;

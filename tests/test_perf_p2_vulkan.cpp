@@ -130,7 +130,7 @@ int main() {
     if (!fixture.submit(list, kTarget) || !verify(fixture, 0)) { return 2; }
     if (counts.begin != 1 || counts.end != 1 || counts.graphics != 1 || counts.viewport != 1 ||
         counts.scissor != 1 || counts.vertex != 1 || counts.index != 1 || counts.in_pass_barriers ||
-        counts.allocate != 31 || counts.update != 31 ||
+        counts.allocate != 2 || counts.update != 2 ||
         (asagiri_test_loader(fixture.instance).has_vk13_dynamic_state && counts.cull != 1)) {
         std::fprintf(stderr, "passes %u/%u pipelines %u viewport %u scissor %u cull %u vertex %u index %u sets %u/%u\n",
                      counts.begin, counts.end, counts.graphics, counts.viewport, counts.scissor, counts.cull,

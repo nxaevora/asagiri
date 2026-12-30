@@ -24,7 +24,6 @@ constexpr uint32_t kSsbo = 18, kTex = 34, kImg = 98, kRs = 106, kFmt = 107, kSma
 constexpr uint32_t kImgBuf = 109, kTexArray = 117, kTexFuncs = 118, kTexDepth = 119, kTexMap = 120;
 constexpr uint32_t kSharedBinding = 1u << 22;
 constexpr uint32_t kIndexedTables = 10;
-constexpr uint32_t kEntryLimit = 128;
 
 bool valid_binding(const asagiri_binding_entry& entry, uint32_t stage) {
     const auto id = entry.binding;
@@ -135,6 +134,29 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         }
     }
     if (!meta.indexed_tables.empty()) { meta.memo_eligible = false; }
+    meta.static_ubo_mask = meta.ubo_mask;
+    if (h.stage < 2) {
+        // Vulkan consumes offsets in layout binding order, independent of shader entry order.
+        uint8_t indices[kEntryLimit];
+        unsigned count = 0;
+        for (size_t i = 0; i < meta.entries.size(); ++i) {
+            const auto& e = meta.entries[i];
+            if (e.kind == ASAGIRI_BINDING_CB && e.source_bank >= 3 && !(e.aux_flags & kSharedBinding)) {
+                indices[count++] = uint8_t(i);
+            }
+        }
+        std::sort(indices, indices + count, [&](auto a, auto b) {
+            return meta.entries[a].binding < meta.entries[b].binding;
+        });
+        meta.dyn_cb_count = uint8_t(std::min(count, kMaxDynamicCb));
+        for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+            const auto i = indices[d];
+            meta.dyn_cb_entries[d] = i;
+            meta.dynamic_cb_slot[i] = d;
+            meta.static_ubo_mask &= ~(1u << (meta.entries[i].source_bank - 3));
+        }
+        if (meta.uses_indirect_tex) { meta.static_ubo_mask = meta.ubo_mask; }
+    }
     shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
     shader.stage = kStages[h.stage];
     if (h.stage == 0) { reflect_feedback(shader); }
@@ -205,9 +227,10 @@ bool ShaderCache::get_set_layout(const CachedShader* shader, VkDescriptorSetLayo
     SetKey key;
     if (shader && !shader->bindings.entries.empty()) {
         key.stages = shader->stage;
-        for (const auto& e : shader->bindings.entries) {
+        for (size_t i = 0; i < shader->bindings.entries.size(); ++i) {
+            const auto& e = shader->bindings.entries[i];
             if (e.aux_flags & kSharedBinding) { continue; }
-            key.bindings.push_back({e.binding, static_cast<VkDescriptorType>(e.descriptor_type), e.descriptor_count});
+            key.bindings.push_back({e.binding, effective_descriptor_type(shader->bindings, i), e.descriptor_count});
         }
         std::sort(key.bindings.begin(), key.bindings.end());
     }
@@ -283,10 +306,11 @@ bool ShaderCache::materialize(const ShaderRef& shader, std::string& error) {
         !shader->bindings.entries.empty()) {
         VkDescriptorUpdateTemplateEntry entries[kTemplateSlots];
         uint32_t n = 0;
-        for (const auto& e : shader->bindings.entries) {
+        for (size_t i = 0; i < shader->bindings.entries.size(); ++i) {
+            const auto& e = shader->bindings.entries[i];
             if (e.aux_flags & kSharedBinding) { continue; }
             if (n == kTemplateSlots || e.descriptor_count != 1) { return true; }
-            entries[n] = {e.binding, 0, 1, static_cast<VkDescriptorType>(e.descriptor_type),
+            entries[n] = {e.binding, 0, 1, effective_descriptor_type(shader->bindings, i),
                           n * sizeof(DescriptorTemplateSlot), sizeof(DescriptorTemplateSlot)};
             ++n;
         }

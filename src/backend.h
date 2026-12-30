@@ -116,7 +116,13 @@ struct Slice {
     }
 };
 
+inline void split_dynamic_offset(VkDeviceSize raw, VkDeviceSize& base, uint32_t& offset) {
+    base = raw & ~VkDeviceSize{UINT32_MAX};
+    offset = uint32_t(raw - base);
+}
+
 struct Stage {
+    Span dyn_cb[asagiri_vk::kMaxDynamicCb]{};
     uint32_t memo_id = 0;
     asagiri_vk::ShaderRef shader;
     asagiri_vk::InterfaceKey interface_key;
@@ -149,8 +155,13 @@ public:
 class DescriptorPoolArena;
 
 struct StageMemo {
-    // Shader, write count, CB2 revision, render revision, pools and 31 address/size pairs.
-    using Key = std::array<uint64_t, 8 + 2 * (15 + 16)>;
+    uint32_t epoch = 0;
+    size_t writes = 0;
+    uint32_t tex_span_begin = 0, tex_span_count = 0;
+    uint8_t key_words = 0;
+    bool has_host_ubo = false;
+    // Shader, dynamic mask, draw bases, CB2, image revisions, pools and 31 bindings.
+    using Key = std::array<uint64_t, 9 + 2 * (15 + 16)>;
     Key key{};
     Slice<Descriptor> descriptors;
     asagiri_vk::InterfaceKey interface_key;
@@ -160,7 +171,6 @@ struct StageMemo {
 bool same_framebuffer(const asagiri_vk::FramebufferKey&, const asagiri_vk::FramebufferKey&);
 
 struct PrepareCache {
-    StageMemo stage_memo[2][64];
     struct DriverCbCache {
         uint32_t base_v = 0, base_i = 0;
         uint16_t mask[5]{};
@@ -189,9 +199,14 @@ struct PrepareCache {
 struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
-        return work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
+        return (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
+               memo_tex_spans.capacity() * sizeof(Span) + work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
                descriptors.capacity() * sizeof(Descriptor) + desc_samples.capacity() * sizeof(Sample);
     }
+    // Allocate each table on first use and keep it outside the per-batch reset.
+    std::vector<StageMemo> stage_memo[2];
+    uint32_t stage_memo_epoch = 1;
+    std::vector<Span> memo_tex_spans;
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1;
     StagingSlice zero_cb;
@@ -263,7 +278,7 @@ class DescriptorPoolArena {
     struct Chunk {
         VkDescriptorPool pool{};
         uint32_t sets = 0;
-        std::array<uint32_t, 5> remaining{}, capacity{};
+        std::array<uint32_t, 6> remaining{}, capacity{};
     };
     std::vector<Chunk> chunks_;
     size_t active_ = 0;
@@ -292,6 +307,9 @@ public:
 
 struct RecordContext {
     struct StageSetEntry {
+        uint8_t dyn_count = 0;
+        VkDescriptorBufferInfo dyn_info[asagiri_vk::kMaxDynamicCb]{};
+        uint32_t dyn_static_off[asagiri_vk::kMaxDynamicCb]{};
         uint64_t layout_rev = 0, shader_uid = 0, access_barrier = 0;
         const TextureImage* depth = nullptr;
         bool depth_ro = false;
@@ -439,7 +457,7 @@ private:
     bool bind_texel(Batch&, Descriptor&, VkCommandBuffer, VkBufferView& out, std::string& error);
     bool bind_storage(Batch&, Descriptor&, uint32_t flags, VkCommandBuffer, std::string& error);
     bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
-                         std::string& error, bool storage = false);
+                         std::string& error, bool storage = false, std::vector<Span>* out_spans = nullptr);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,

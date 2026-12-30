@@ -27,7 +27,17 @@ struct ShaderKey {
 
 inline constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0x310};
 
+inline constexpr uint32_t kMaxDynamicCb = 4;
+inline constexpr uint32_t kEntryLimit = 128;
 struct StageBindingMeta {
+    uint8_t dyn_cb_count = 0;
+    uint8_t dyn_cb_entries[kMaxDynamicCb]{};
+    std::array<uint8_t, kEntryLimit> dynamic_cb_slot = [] {
+        std::array<uint8_t, kEntryLimit> slots;
+        slots.fill(UINT8_MAX);
+        return slots;
+    }();
+    uint32_t static_ubo_mask = 0;
     bool memo_eligible = false;
     bool uses_bank0 = false, uses_bank2 = false, uses_tex = false, uses_indirect_tex = false;
     uint32_t ubo_mask = 0, ssbo_mask = 0;
@@ -35,6 +45,11 @@ struct StageBindingMeta {
     std::vector<asagiri_binding_entry> entries;
     std::vector<asagiri_binding_entry> indexed_tables;
 };
+
+inline VkDescriptorType effective_descriptor_type(const StageBindingMeta& meta, size_t index) {
+    return meta.dynamic_cb_slot[index] != UINT8_MAX ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC :
+           static_cast<VkDescriptorType>(meta.entries[index].descriptor_type);
+}
 
 struct InterfaceKey {
     uint32_t integer = 0, sign = 0;

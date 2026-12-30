@@ -136,7 +136,8 @@ struct PrepareTest {
         check(stage(first, 0).memo_id && stage(first, 0).memo_id == stage(third, 0).memo_id, "reuse uniform");
         state.bindings.set_buffer(0, 0, 0, kUniform + 256, 16);
         auto changed = prepare();
-        check(stage(changed, 0).memo_id != stage(first, 0).memo_id, "changed uniform");
+        check(stage(changed, 0).memo_id == stage(first, 0).memo_id &&
+              stage(changed, 0).dyn_cb[0].address == kUniform + 256, "changed uniform");
         asagiri_vk::update_queue_state(state, {kNvnOpBindTexture, BindTexture{1, 0, (1 << 20) | 1}});
         auto rebound = prepare();
         check(stage(rebound).memo_id != id, "CB2 revision");

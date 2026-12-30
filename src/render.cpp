@@ -94,6 +94,11 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     const auto stages = work.stages.view(batch.stages);
     auto visit = [&](bool publish, auto use) {
         for (auto& stage : stages) {
+            // A memo hit shares static descriptors, but each draw can read a different UBO.
+            const auto& meta = stage.shader->bindings;
+            for (unsigned d = 0; d < meta.dyn_cb_count; ++d) {
+                if (stage.dyn_cb[d].valid()) { use(stage.dyn_cb[d], false, false); }
+            }
             // Always check for hazards. Only deduplicate read-span publication.
             if (publish && stage.memo_id && !work.buffer_writer) {
                 auto& seen = stage_sets[stage.memo_id].access_barrier;
@@ -104,6 +109,8 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             const auto& entries = stage.shader->bindings.entries;
             for (size_t i = 0; i < entries.size(); ++i) {
                 const auto& e = entries[i];
+                const auto d = meta.dynamic_cb_slot[i];
+                if (d != UINT8_MAX && stage.dyn_cb[d].valid()) { continue; }
                 const auto span = bindings[i].device;
                 if (!span.valid()) { continue; }
                 const bool write = (e.kind == ASAGIRI_BINDING_SSBO && (e.aux_flags & 1)) ||

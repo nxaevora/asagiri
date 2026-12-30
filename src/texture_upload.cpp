@@ -243,12 +243,18 @@ void Sample::classify(bool d24s8) {
 }
 
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
-                              std::string& error, bool storage) {
+                              std::string& error, bool storage, std::vector<Span>* out_spans) {
     ProfileTimer timer(batch.plan.profile, &Profile::texture_prepare);
     const auto& texture = state.bindings.texture_pool;
     const auto& sampler = state.bindings.sampler_pool;
     auto& cached = batch.samples.lookup({texture.pool, sampler.pool, texture.generation, sampler.generation,
                                          handle, flags, storage});
+    auto remember_spans = [&] {
+        if (!out_spans) { return; }
+        for (auto span : {cached.tic, cached.tsc, cached.image}) {
+            if (span.size) { out_spans->push_back(span); }
+        }
+    };
     const auto writes = batch.plan.writes.size();
     auto changed = [&](Span span) {
         return span.size && batch.plan.owned.overlaps_gpu_written(span.address, span.size);
@@ -257,6 +263,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
         (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {
         cached.writes = writes;
         sample = cached.sample;
+        remember_spans();
         return true;
     }
     cached.tic = cached.tsc = cached.image = {};
@@ -271,6 +278,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
         cached.sample.upload.reset();
         cached.writes = writes;
         cached.valid = true;
+        remember_spans();
         return true;
     };
     sample = {};

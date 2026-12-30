@@ -44,6 +44,7 @@ struct RecordedStateShadow {
     bool indexed{}, read_only{}, discard{};
     VertexBindings bindings;
     VkDescriptorSet sets[5]{};
+    uint32_t dyn_count[5]{}, dyn_offsets[5][kMaxDynamicCb]{};
     VkPipelineLayout set_layout{};
     VkBuffer vertices[17]{}, index{};
     VkDeviceSize offsets[17]{}, index_offset{};

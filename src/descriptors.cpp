@@ -49,8 +49,9 @@ bool DescriptorPoolArena::allocate(const VulkanLoader& vk, VkDevice device, VkDe
     }
     constexpr uint32_t max_sets = 4096;
     constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
-    constexpr uint32_t defaults[] = {16384, 32768, 8192, 1024, 1024};
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC};
+    constexpr uint32_t defaults[] = {16384, 32768, 8192, 1024, 1024, 16384};
     std::array<uint32_t, std::size(types)> need{};
     for (auto& w : writes) {
         for (size_t i = 0; i < need.size(); ++i) {
@@ -297,15 +298,38 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         for (unsigned i = 0; i < 5; ++i) { if (b.ssbo_mask[i]) { return false; } }
         return true;
     };
+    auto bank_span = [&](uint32_t bank) -> Span {
+        if (bank == 1 && program.stage_cb_offset[stage] &&
+            program.shader_base <= UINT64_MAX - program.stage_cb_offset[stage]) {
+            return {program.shader_base + program.stage_cb_offset[stage], 65536};
+        }
+        return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
+    };
+    uint32_t dynamic_mask = 0, static_mask = meta.static_ubo_mask;
+    for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+        const auto& e = meta.entries[meta.dyn_cb_entries[d]];
+        auto span = bank_span(e.source_bank);
+        const auto bytes = std::clamp((e.source_offset + 15u) & ~15u, 16u, 65536u);
+        if (span.valid() && !(span.address & 255) && span.size >= e.source_offset) {
+            span.size = std::min<uint64_t>(span.size, bytes);
+            pass.dyn_cb[d] = span;
+            dynamic_mask |= 1u << d;
+        } else {
+            static_mask |= 1u << (e.source_bank - 3);
+        }
+    }
     // The shader fixes the number and order of the referenced slots. Compare
     // the complete packed key on a hit, including both halves of each binding.
     StageMemo::Key key;
     size_t words = 0;
     StageMemo* cached = nullptr;
-    if (stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || zero_driver())) {
+    const auto* masks = state.bindings.ssbo_mask;
+    if (stage < 2 && meta.memo_eligible &&
+        (!meta.uses_bank0 || (draw && std::none_of(masks, masks + 5, [](auto m) { return m; })))) {
         const auto& b = state.bindings;
         key[words++] = pass.shader->uid;
-        key[words++] = batch.plan.writes.size();
+        key[words++] = dynamic_mask;
+        if (meta.uses_bank0) { key[words++] = (uint64_t(base_v) << 32) | base_i; }
         if (meta.uses_bank2) { key[words++] = b.cb2_rev[stage]; }
         if (meta.uses_tex) {
             key[words++] = batch.render_rev;
@@ -321,12 +345,28 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 key[words++] = slot.size;
             }
         };
-        pack(meta.ubo_mask, b.ubo[stage]);
+        pack(static_mask, b.ubo[stage]);
         pack(meta.ssbo_mask, b.ssbo[stage]);
         uint64_t hash = 0;
         for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
-        cached = &batch.prep_cache.stage_memo[stage][hash >> 58];
-        if (cached->id && std::equal(key.begin(), key.begin() + words, cached->key.begin())) {
+        auto& table = batch.stage_memo[stage];
+        if (table.empty()) { table.resize(256); }
+        cached = &table[hash >> 56];
+        bool hit = cached->epoch == batch.stage_memo_epoch && cached->id && cached->key_words == words &&
+                   std::equal(key.begin(), key.begin() + words, cached->key.begin());
+        if (hit && cached->writes != batch.plan.writes.size()) {
+            hit = !cached->has_host_ubo;
+            for (uint32_t k = 0; hit && k < cached->tex_span_count; ++k) {
+                const auto span = batch.memo_tex_spans[cached->tex_span_begin + k];
+                if (batch.plan.owned.overlaps_gpu_written(span.address, span.size)) { hit = false; }
+            }
+            if (hit) { cached->writes = batch.plan.writes.size(); }
+        }
+        if (hit) {
+            for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+                if (pass.dyn_cb[d].valid() &&
+                    !buffers.stage(batch.plan, pass.dyn_cb[d], "UBO", callbacks_, user_, error)) { return false; }
+            }
             if (batch.plan.profile) { ++batch.prof_memo_hit; }
             pass.descriptors = cached->descriptors;
             pass.interface_key = cached->interface_key;
@@ -350,13 +390,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return true;
     };
-    auto bank_span = [&](uint32_t bank) -> Span {
-        if (bank == 1 && program.stage_cb_offset[stage] &&
-            program.shader_base <= UINT64_MAX - program.stage_cb_offset[stage]) {
-            return {program.shader_base + program.stage_cb_offset[stage], 65536};
-        }
-        return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
-    };
     bool stale = false;
     auto word = [&](uint32_t bank, uint64_t index) {
         if (bank == 2 && index < 512) { return state.bindings.cb2_words[stage][index]; }
@@ -376,6 +409,13 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         dst.sample_index = uint32_t(batch.desc_samples.size());
         return batch.desc_samples.emplace_back();
     };
+    // Only successfully memoized stages own the spans appended during this pass.
+    struct SpanRollback {
+        std::vector<Span>& spans;
+        size_t begin;
+        ~SpanRollback() { spans.resize(begin); }
+    } rollback{batch.memo_tex_spans, batch.memo_tex_spans.size()};
+    bool has_host_ubo = false;
     StagingSlice formats;
     auto* descs = &pass.descriptors.append(batch.descriptors, uint32_t(meta.entries.size()));
     for (size_t i = 0; i < meta.entries.size(); ++i) {
@@ -392,6 +432,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 if (((span.address & 255) || span.size < off) &&
                     !batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
                     StagingSlice slice;
+                    has_host_ubo = true;
                     if (!allocate_raw(bytes, slice)) { return false; }
                     bool mapped;
                     if (!asagiri_mem::copy_from_guest(callbacks_, user_, span.address, slice.mapped, span.size, &mapped)) {
@@ -490,7 +531,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             uint32_t handle = word(flags & (1u << 20) ? bank : 2, off);
             if (flags & (1u << 21)) { handle |= word(entry.aux_bank, flags & 0xffff); }
             auto& sample = add_sample(dst);
-            if (!prepare_texture(batch, state, sample, handle, flags, error)) { return false; }
+            if (!prepare_texture(batch, state, sample, handle, flags, error, false,
+                                 cached ? &batch.memo_tex_spans : nullptr)) { return false; }
             if (sample.upload) { cached = nullptr; }
         } else if (entry.kind == ASAGIRI_BINDING_IMG) {
             const uint32_t flags = entry.aux_flags;
@@ -540,6 +582,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
     }
     if (cached && batch.prep_cache.next_memo_id != UINT32_MAX) {
+        if (batch.memo_tex_spans.size() > UINT32_MAX) { throw std::bad_alloc(); }
+        cached->epoch = batch.stage_memo_epoch;
+        cached->key_words = uint8_t(words);
+        cached->writes = batch.plan.writes.size();
+        cached->has_host_ubo = has_host_ubo;
+        cached->tex_span_begin = uint32_t(rollback.begin);
+        cached->tex_span_count = uint32_t(batch.memo_tex_spans.size() - rollback.begin);
+        rollback.begin = batch.memo_tex_spans.size();
         std::copy_n(key.begin(), words, cached->key.begin());
         cached->descriptors = pass.descriptors;
         cached->interface_key = pass.interface_key;
@@ -550,19 +600,23 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
 
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                         const Image& depth, bool& read_only, std::string& error) {
-    auto bind = [&](uint32_t index, VkDescriptorSet set) {
+    auto bind = [&](uint32_t index, VkDescriptorSet set, const uint32_t* offsets, uint32_t count) {
         if (!compute) {
             auto& shadow = record_.shadow;
             if (shadow.set_layout != layout) {
                 shadow.set_layout = layout;
                 std::fill_n(shadow.sets, 5, VK_NULL_HANDLE);
+                std::fill_n(shadow.dyn_count, 5, 0);
             }
             auto& bound = shadow.sets[index];
-            if (bound == set) { return; }
+            if (bound == set && shadow.dyn_count[index] == count &&
+                std::equal(offsets, offsets + count, shadow.dyn_offsets[index])) { return; }
+            shadow.dyn_count[index] = count;
+            std::copy_n(offsets, count, shadow.dyn_offsets[index]);
             bound = set;
         }
         const auto point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
-        vk_->cmdBindDescriptorSets(cb, point, layout, index, 1, &set, 0, nullptr);
+        vk_->cmdBindDescriptorSets(cb, point, layout, index, 1, &set, count, count ? offsets : nullptr);
     };
     // Resolve storage views first so simultaneous sampled aliases can use the same GENERAL layout.
     batch.storage_images.clear();
@@ -578,13 +632,33 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         if (meta.entries.empty()) { continue; }
         auto* cached = !compute && stage.memo_id && batch.storage_images.empty()
                      ? &record_.stage_sets[stage.memo_id] : nullptr;
+        uint32_t offsets[asagiri_vk::kMaxDynamicCb]{};
         if (cached && cached->set && cached->layout_rev == record_.image_layout_rev &&
-            cached->shader_uid == stage.shader->uid && cached->depth == depth.get()) {
-            if (batch.plan.profile) { ++batch.prof_set_hit; }
-            read_only |= cached->depth_ro;
-            bind(meta.header.descriptor_set, cached->set);
-            continue;
+            cached->shader_uid == stage.shader->uid && cached->depth == depth.get() &&
+            cached->dyn_count == meta.dyn_cb_count) {
+            bool same = true;
+            for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+                const auto span = stage.dyn_cb[d];
+                if (!span.valid()) { offsets[d] = cached->dyn_static_off[d]; continue; }
+                const auto* buffer = buffers.resolve_raw(span);
+                if (!buffer) { error = "missing descriptor buffer"; return false; }
+                VkDeviceSize base;
+                split_dynamic_offset(span.address - buffer->start, base, offsets[d]);
+                const auto& info = cached->dyn_info[d];
+                if (info.buffer != buffer->buffer || info.offset != base || info.range != span.size) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) {
+                if (batch.plan.profile) { ++batch.prof_set_hit; }
+                read_only |= cached->depth_ro;
+                bind(meta.header.descriptor_set, cached->set, offsets, meta.dyn_cb_count);
+                continue;
+            }
         }
+        VkDescriptorBufferInfo local_bufs[asagiri_vk::kEntryLimit];
+        VkDescriptorBufferInfo dynamic[asagiri_vk::kMaxDynamicCb];
         if (batch.plan.profile) { ++batch.prof_set_miss; }
         bool stage_ro = false;
         VkDescriptorSet set{};
@@ -607,7 +681,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             const auto& e = meta.entries[i];
             if (e.aux_flags & kSharedBinding) { continue; }
             auto& binding = stage.descriptors.view(batch.descriptors)[i];
-            const auto type = static_cast<VkDescriptorType>(e.descriptor_type);
+            const auto type = effective_descriptor_type(meta, i);
             if (tmpl) { types[n] = type; }
             else {
                 auto& write = writes.emplace_back();
@@ -637,15 +711,18 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     slots[n].image.imageLayout = binding.image.imageLayout;
                 } else { writes.back().pImageInfo = &binding.image; }
             } else {
+                auto& info = tmpl ? slots[n].buffer : local_bufs[n];
+                info = binding.host;
                 if (e.kind == ASAGIRI_BINDING_AUX) {
-                    if (e.binding == kRs) { binding.host = {constants_, 65536, 32}; }
-                    if (e.binding == kSmap) { binding.host = {constants_, 65792, 256}; }
+                    if (e.binding == kRs) { info = {constants_, 65536, 32}; }
+                    if (e.binding == kSmap) { info = {constants_, 65792, 256}; }
                 }
-                const auto span = binding.device;
+                const auto ds = meta.dynamic_cb_slot[i];
+                const auto span = ds != UINT8_MAX && stage.dyn_cb[ds].valid() ? stage.dyn_cb[ds] : binding.device;
                 if (span.size) {
                     auto buffer = buffers.resolve_raw(span);
                     if (!buffer) { error = "missing descriptor buffer"; return false; }
-                    binding.host = {buffer->buffer, span.address - buffer->start, span.size};
+                    info = {buffer->buffer, span.address - buffer->start, span.size};
                     if (e.kind == ASAGIRI_BINDING_CB && ((span.address & 255) || span.size < e.source_offset)) {
                         cached = nullptr;
                         // The source can contain a prior GPU update. Copy on-device and pad a short binding with zeros.
@@ -667,7 +744,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                                                         0, 1, &ready, 0, nullptr, 0, nullptr);
                             }
                         }
-                        const VkBufferCopy copy{binding.host.offset, offset, span.size};
+                        const VkBufferCopy copy{info.offset, offset, span.size};
                         vk_->cmdCopyBuffer(cb, buffer->buffer, aligned->buffer, 1, &copy);
                         record_.sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
                         ready.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
@@ -677,11 +754,14 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                                                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
                         vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, stages,
                                                 0, 1, &ready, 0, nullptr, 0, nullptr);
-                        binding.host = {aligned->buffer, offset, bytes};
+                        info = {aligned->buffer, offset, bytes};
                     }
                 }
-                if (tmpl) { slots[n].buffer = binding.host; }
-                else { writes.back().pBufferInfo = &binding.host; }
+                if (ds != UINT8_MAX) {
+                    split_dynamic_offset(info.offset, info.offset, offsets[ds]);
+                    dynamic[ds] = info;
+                }
+                if (!tmpl) { writes.back().pBufferInfo = &info; }
             }
             ++n;
         }
@@ -695,9 +775,12 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             cached->shader_uid = stage.shader->uid;
             cached->depth = depth.get();
             cached->depth_ro = stage_ro;
+            cached->dyn_count = meta.dyn_cb_count;
+            std::copy_n(dynamic, meta.dyn_cb_count, cached->dyn_info);
+            std::copy_n(offsets, meta.dyn_cb_count, cached->dyn_static_off);
             cached->set = set;
         }
-        bind(meta.header.descriptor_set, set);
+        bind(meta.header.descriptor_set, set, offsets, meta.dyn_cb_count);
     }
     return true;
 }

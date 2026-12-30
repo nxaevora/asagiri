@@ -15,7 +15,7 @@ struct RecordCounts {
     unsigned begin{}, end{}, graphics{}, viewport{}, scissor{}, cull{}, allocate{}, update{}, vertex{}, index{};
     unsigned read_only{}, feedback_barriers{}, in_pass_barriers{}, from_color{};
     unsigned pools{}, buffers{}, freed{}, sets{}, destroyed{}, images{}, released{};
-    unsigned device_buffers{}, fills{}, global_barriers{}, transfer_dependencies{};
+    unsigned graphics_to_transfer{}, device_buffers{}, fills{}, global_barriers{}, transfer_dependencies{};
     bool open{};
 };
 inline RecordCounts counts;
@@ -79,6 +79,8 @@ inline void observe(asagiri* instance) {
         if (n && (mem->srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) &&
             (mem->dstAccessMask & VK_ACCESS_TRANSFER_READ_BIT) &&
             (mem->dstAccessMask & VK_ACCESS_SHADER_READ_BIT)) { ++counts.transfer_dependencies; }
+        if (n && (src & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) &&
+            (mem->dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT)) { ++counts.graphics_to_transfer; }
         if (counts.open) { ++counts.in_pass_barriers; }
         for (uint32_t j = 0; j < i; ++j) {
             if (images[j].oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) { ++counts.from_color; }
