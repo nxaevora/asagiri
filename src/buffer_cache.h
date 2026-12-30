@@ -98,7 +98,7 @@ struct BufferPlan {
         StagingSlice source;
     };
     Profile* profile = nullptr;
-    uint64_t digest_gen = 0;
+    std::vector<uint64_t> erased_pages;
     std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
     uint64_t sync_token = 0;
@@ -111,7 +111,7 @@ struct BufferPlan {
     PageSet staged_pages;
     std::vector<Upload> uploads;
     bool has_fallback = false, has_large_write = false;
-    uint64_t hash_bytes = 0, upload_bytes = 0;
+    uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, span_hits = 0;
     struct Write {
         Span span;
         uint8_t inline_len = 0;
@@ -125,10 +125,10 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
-        digest_gen = 0;
+        erased_pages.clear();
         reverified_pages.clear();
         serial = sync_token = last_req_start = last_req_end = 0;
-        hash_bytes = upload_bytes = 0;
+        hash_bytes = upload_bytes = clean_skip_bytes = span_hits = 0;
         has_fallback = has_large_write = migrated = false;
         owned.clear();
         staged_subpages.clear();
@@ -163,7 +163,8 @@ public:
     void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
     void set_trust_write_notify(bool on) noexcept;
-    uint64_t invalid_gen();
+    void begin_prepare();
+    void end_prepare() noexcept;
     void erase_digests(uint64_t address, uint64_t size);
     void seed_digests(std::span<const PendingDigest> pages, const RangeTable& live);
     void commit(const BufferPlan& plan);
@@ -185,7 +186,11 @@ private:
     std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
     bool trust_write_notify_ = false;
-    uint64_t invalid_gen_ = 0;
+    bool in_prepare_ = false, in_prepare_clear_all_ = false;
+    std::vector<OwnedSpans::Interval> in_prepare_invalidated_;
+    static constexpr size_t kMaxPrepareInvalidations = 4096;
+    void record_prepare_invalidation_locked(uint64_t address, uint64_t end) noexcept;
+    void reset_prepare_locked(bool active) noexcept;
     PageDigestTable digests_;
 
     // Recorder only. Keep the last region index valid across vector reallocations.

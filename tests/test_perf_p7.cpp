@@ -123,6 +123,8 @@ void profile() {
     p.draws = 24;
     p.memo_hit = 12;
     p.hash_bytes = 4096;
+    p.clean_skip_bytes = 8192;
+    p.span_hits = 6;
     p.rec_passes = 4;
     p.rb_wait = 7000;
     p.rb_copy = 11000;
@@ -138,6 +140,7 @@ void profile() {
     check(line.contains("prep_stage_us=3.0 prep_total_us=4.5 submit_commit_us=5.5") &&
           !p.prep_stage && !p.prep_total && !p.submit_commit, "preparation averages and reset");
     check(line.contains("memo=6.0/0.0 rec_set=0.0/0.0 hash_kb=2.0 up_kb=0.0 vk_upd=0.0 passes=2.0") &&
+          line.contains("clean_skip_kb=4.0 span_hit=3.0") && !p.clean_skip_bytes && !p.span_hits &&
           !p.memo_hit && !p.hash_bytes && !p.rec_passes, "batch counters");
     check(line.starts_with("ASAGIRI_PROFILE frames=2 decode_us=2.5") && line.contains("draws=12.0") &&
           !p.draws && !p.decode && !p.frames, "five second averages and reset");

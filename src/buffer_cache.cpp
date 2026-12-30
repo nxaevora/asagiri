@@ -378,6 +378,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         }
         for (size_t i = 0; i < count; ++i) {
             if (trust && clean[i]) {
+                if (plan.profile) { plan.clean_skip_bytes += kPage; }
                 unchanged[i] = true;
                 continue;
             }
@@ -456,7 +457,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 }
                 const auto len = (it == spans.end() ? limit : std::min(limit, it->start)) - cursor;
                 plan.written_pages.insert(page);
-                erase_digests(cursor, len);
+                plan.erased_pages.push_back(page);
                 const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, len));
                 if (bytes) { has_data = true; }
                 else {
@@ -495,29 +496,57 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
 void BufferCache::set_trust_write_notify(bool on) noexcept {
     std::lock_guard lock(digest_mutex_);
     if (on == trust_write_notify_) { return; }
-    ++invalid_gen_;
+    record_prepare_invalidation_locked(0, UINT64_MAX);
     trust_write_notify_ = on;
     digests_.mark_dirty_range(0, UINT64_MAX);
 }
 
-uint64_t BufferCache::invalid_gen() {
+void BufferCache::reset_prepare_locked(bool active) noexcept {
+    in_prepare_ = active;
+    in_prepare_clear_all_ = false;
+    in_prepare_invalidated_.clear();
+}
+
+void BufferCache::begin_prepare() {
     std::lock_guard lock(digest_mutex_);
-    return invalid_gen_;
+    reset_prepare_locked(true);
+}
+
+void BufferCache::end_prepare() noexcept {
+    std::lock_guard lock(digest_mutex_);
+    reset_prepare_locked(false);
+}
+
+// A write notification cannot fail after the caller has modified guest memory.
+void BufferCache::record_prepare_invalidation_locked(uint64_t address, uint64_t end) noexcept {
+    if (!in_prepare_ || in_prepare_clear_all_ || end <= address) { return; }
+    if ((address || end != UINT64_MAX) && in_prepare_invalidated_.size() < kMaxPrepareInvalidations) {
+        const auto mask = kPage - 1;
+        const auto hi = end > UINT64_MAX - mask ? UINT64_MAX : (end + mask) & ~mask;
+        try {
+            in_prepare_invalidated_.push_back({address & ~mask, hi});
+            return;
+        } catch (const std::bad_alloc&) {
+            // Recheck every page next time if the invalidation log cannot grow.
+        }
+    }
+    in_prepare_clear_all_ = true;
+    in_prepare_invalidated_.clear();
 }
 
 void BufferCache::invalidate(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
-    ++invalid_gen_;
     const auto end = address + std::min(size, UINT64_MAX - address);
     if (trust_write_notify_) { digests_.mark_dirty_range(address, end); }
     else { digests_.erase_range(address, end); }
+    record_prepare_invalidation_locked(address, end);
 }
 
 void BufferCache::erase_digests(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
-    ++invalid_gen_;
     const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
     digests_.erase_range(address, end);
+    record_prepare_invalidation_locked(address, end);
 }
 
 void BufferCache::seed_digests(std::span<const PendingDigest> pages, const RangeTable& live) {
@@ -533,17 +562,37 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
 void BufferCache::commit(const BufferPlan& plan) {
     std::lock_guard lock(digest_mutex_);
     // An invalidation during preparation must survive publication of this snapshot.
-    const bool mark_clean = trust_write_notify_ && invalid_gen_ == plan.digest_gen;
+    auto& dirty = in_prepare_invalidated_;
+    if (dirty.size() > 1) {
+        std::sort(dirty.begin(), dirty.end(), [](auto a, auto b) { return a.start < b.start; });
+        size_t count = 0;
+        for (auto span : dirty) {
+            if (count && dirty[count - 1].end >= span.start) {
+                dirty[count - 1].end = std::max(dirty[count - 1].end, span.end);
+            } else {
+                dirty[count++] = span;
+            }
+        }
+        dirty.resize(count);
+    }
+    auto can_mark_clean = [&](uint64_t page) {
+        if (!trust_write_notify_ || in_prepare_clear_all_) { return false; }
+        if (dirty.empty()) { return true; }
+        auto it = std::lower_bound(dirty.begin(), dirty.end(), page,
+                                   [](auto e, uint64_t at) { return e.end <= at; });
+        return it == dirty.end() || it->start >= page + kPage;
+    };
+    for (auto page : plan.erased_pages) { digests_.erase_range(page, page + kPage); }
     for (const auto& w : plan.writes) {
         const auto span = w.span;
         if (span.size <= 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
     }
     for (const auto& [address, digest] : plan.digests) {
-        if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest, mark_clean); }
+        if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest, can_mark_clean(address)); }
     }
-    if (mark_clean) {
+    if (trust_write_notify_ && !in_prepare_clear_all_) {
         for (auto address : plan.reverified_pages) {
-            if (!plan.written_pages.contains(address)) { digests_.mark_clean(address); }
+            if (!plan.written_pages.contains(address) && can_mark_clean(address)) { digests_.mark_clean(address); }
         }
     }
     // Large writes bypass the page index and must also remove any newly staged digests.
@@ -551,6 +600,7 @@ void BufferCache::commit(const BufferPlan& plan) {
         const auto span = w.span;
         if (span.size > 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
     }
+    reset_prepare_locked(false);
 }
 
 Buffer BufferCache::create(uint64_t start, uint64_t end, std::string& error) {

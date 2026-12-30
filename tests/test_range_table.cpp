@@ -1824,6 +1824,23 @@ void test_two_chunk_readback(bool interrupt) {
     expect_result("destroy chunked reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_invalidation_gaps() {
+    RangeTable table;
+    const RangeWrite spans[] = {{100, 10, 1, 0, kDeviceBufferA, 0, {}, 1},
+                                {120, 10, 1, 0, kDeviceBufferA, 20, {}, 1},
+                                {140, 10, 1, 0, kDeviceBufferA, 40, {}, 1}};
+    table.mark_gpu_written_batch(spans);
+    table.invalidate(100, 30);
+    table.invalidate(1, 99);
+    table.invalidate(150, 8);
+    table.invalidate(105, 20);
+    const auto& v = table.entries();
+    expect_true("no-op invalidations preserve gaps", v.size() == 3 &&
+                v[0].start == 100 && v[0].end == 110 && v[0].state == RangeState::INVALIDATED &&
+                v[1].start == 120 && v[1].end == 130 && v[1].state == RangeState::INVALIDATED &&
+                v[2].start == 140 && v[2].end == 150 && v[2].state == RangeState::GPU_WRITTEN);
+}
+
 void test_readback_reconciliation() {
     RangeTable table;
     RangeWrite old{100, 100, 1, 0, kDeviceBufferA, 0, {}, 31};
@@ -2166,6 +2183,7 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
 }
 
 int main() {
+    test_invalidation_gaps();
     test_interface_contract();
     test_submission_snapshots();
     test_clear_writer_fence();

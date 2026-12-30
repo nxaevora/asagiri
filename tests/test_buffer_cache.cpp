@@ -465,7 +465,7 @@ void staging(Fixture& f) {
         watched.reset();
         watched.serial = ++serial;
         watched.profile = &profile;
-        watched.digest_gen = cache.invalid_gen();
+        cache.begin_prepare();
     };
     auto probe = [&](uint64_t bytes, size_t uploads, const char* why) {
         start();
@@ -496,7 +496,44 @@ void staging(Fixture& f) {
     start();
     watched.owned.mark_gpu_written(base + 256, 16);
     check(cache.stage(watched, {base, 64}, "partial", callbacks, &f, error), "partial upload");
-    probe(4096, 1, "partial upload erases digest");
+    cache.end_prepare();
+    probe(0, 0, "rejected partial upload preserves digest");
+    cache.commit(watched);
+    cache.erase_digests(base + 4096, 4096);
+    start();
+    stage(watched, 4096);
+    watched.owned.mark_gpu_written(base + 256, 16);
+    stage(watched, 0);
+    check(watched.erased_pages.size() == 1 && watched.erased_pages.front() == base, "local erasure queued");
+    cache.commit(watched);
+    start();
+    stage(watched, 4096);
+    check(watched.clean_skip_bytes == 4096 && !watched.hash_bytes, "partial upload leaves static page clean");
+    stage(watched, 0);
+    check(watched.hash_bytes == 4096 && watched.uploads.size() == 1, "partial upload erases digest");
+    cache.commit(watched);
+    for (bool all : {false, true}) {
+        cache.erase_digests(base, 8192);
+        start();
+        stage(watched, 0);
+        stage(watched, 4096);
+        std::thread dirty([&] {
+            if (all) { cache.invalidate(0, UINT64_MAX); }
+            else {
+                cache.invalidate(base + 4096, 4096);
+                cache.invalidate(base + 4097, 1);
+            }
+        });
+        dirty.join();
+        cache.commit(watched);
+        start();
+        stage(watched, 0);
+        check(watched.clean_skip_bytes == (all ? 0 : 4096), "static page survives only local invalidation");
+        stage(watched, 4096);
+        check(watched.hash_bytes == (all ? 8192 : 4096), "invalidated pages rechecked");
+        cache.commit(watched);
+    }
+    probe(0, 0, "clean after recheck");
     cache.commit(watched);
     cache.invalidate(base, 1);
     probe(4096, 0, "reverify before large write");

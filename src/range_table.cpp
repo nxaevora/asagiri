@@ -121,6 +121,7 @@ auto compact(auto first, auto last, Update update) {
 // A CPU write invalidates covered bytes. A readback only retires its own writer.
 // Gaps in the table stay gaps, and only the two boundary entries can split.
 void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, const RangeEntry* writer) {
+    if (entries.empty() || end <= entries.front().start || start >= entries.back().end) { return; }
     auto first = first_after(entries, start);
     if (first == entries.end() || first->start >= end) { return; }
     auto last = std::lower_bound(first, entries.end(), end,
@@ -130,7 +131,7 @@ void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, 
         return e.state == RangeState::GPU_WRITTEN && e.writer_sync_token == writer->writer_sync_token &&
                e.writer_serial == writer->writer_serial;
     };
-    if (last == first + 1 && !matches(*first)) { return; }
+    if (std::none_of(first, last, matches)) { return; }
 
     const bool left = first->start < start && matches(*first);
     const bool right = last[-1].end > end && matches(last[-1]);

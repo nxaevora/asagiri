@@ -1364,7 +1364,12 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             });
         }
         backend.drain_invalidations(*batch);
-        batch->plan.digest_gen = backend.buffers.invalid_gen();
+        struct PrepareDigestGuard {
+            asagiri_res::BufferCache& buffers;
+            bool active = true;
+            explicit PrepareDigestGuard(asagiri_res::BufferCache& cache) : buffers(cache) { buffers.begin_prepare(); }
+            ~PrepareDigestGuard() { if (active) { buffers.end_prepare(); } }
+        } guard(backend.buffers);
         batch->initial = candidate.state;
         const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
         if (result != ASAGIRI_RESULT_OK) { return result; }
@@ -1402,12 +1407,15 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             // Invalidate before publishing the submission. A fast readback may already refresh these pages.
             try {
                 backend.buffers.commit(batch->plan);
+                guard.active = false;
             } catch (const std::bad_alloc&) {
                 backend.buffers.erase_digests(0, UINT64_MAX);
             }
         }
         if (instance->profile) {
             instance->profile->uploads.fetch_add(batch->plan.uploads.size(), std::memory_order_relaxed);
+            instance->profile->clean_skip_bytes.fetch_add(batch->plan.clean_skip_bytes, std::memory_order_relaxed);
+            instance->profile->span_hits.fetch_add(batch->plan.span_hits, std::memory_order_relaxed);
         }
         // No allocation or refusal is possible after the range table commits.
         {
