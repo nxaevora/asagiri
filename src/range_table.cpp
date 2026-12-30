@@ -28,13 +28,15 @@ uint64_t clipped_device_offset(const RangeEntry& entry, uint64_t piece_start) {
     return entry.device_offset + (piece_start - entry.start);
 }
 
-bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
+bool can_merge(const RangeEntry& left, const RangeEntry& right) {
     if (left.inline_len || right.inline_len) { return false; }
     // Adjacent pending writes can resolve to distinct device buffers.
     if (left.writer_serial && !left.device_buffer) { return false; }
-    if (left.end != right.start || !same_metadata(left, right) || !device_contiguous(left, right.device_offset)) {
-        return false;
-    }
+    return left.end == right.start && same_metadata(left, right) && device_contiguous(left, right.device_offset);
+}
+
+bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
+    if (!can_merge(left, right)) { return false; }
     left.end = right.end;
     return true;
 }
@@ -101,6 +103,80 @@ RangeEntry clipped(RangeEntry entry, uint64_t start, uint64_t end) {
     return entry;
 }
 
+// Fold a sorted window, moving owners only after the first merge.
+template <class Update>
+auto compact(auto first, auto last, Update update) {
+    auto out = first;
+    for (auto it = first; it != last; ++it) {
+        update(*it);
+        if (out != first && merge_adjacent(out[-1], *it)) { continue; }
+        if (out != it) { *out = std::move(*it); }
+        ++out;
+    }
+    return out;
+}
+
+// A CPU write invalidates covered bytes. A readback only retires its own writer.
+// Gaps in the table stay gaps, and only the two boundary entries can split.
+void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, const RangeEntry* writer) {
+    auto first = first_after(entries, start);
+    if (first == entries.end() || first->start >= end) { return; }
+    auto last = std::lower_bound(first, entries.end(), end,
+                                 [](const RangeEntry& e, uint64_t at) { return e.start < at; });
+    auto matches = [&](const RangeEntry& e) {
+        if (!writer) { return e.state != RangeState::INVALIDATED; }
+        return e.state == RangeState::GPU_WRITTEN && e.writer_sync_token == writer->writer_sync_token &&
+               e.writer_serial == writer->writer_serial;
+    };
+    if (last == first + 1 && !matches(*first)) { return; }
+
+    const bool left = first->start < start && matches(*first);
+    const bool right = last[-1].end > end && matches(last[-1]);
+    auto replacement = [&](const RangeEntry& e) -> RangeEntry {
+        const auto lo = std::max(start, e.start);
+        const auto hi = std::min(end, e.end);
+        return {lo, hi, writer ? RangeState::CLEAN : RangeState::INVALIDATED, 0, 0,
+                writer ? e.device_buffer : 0, writer ? clipped_device_offset(e, lo) : 0, {}};
+    };
+
+    // Include adjacent neighbors in the fold without copying their owners.
+    if (!left && first != entries.begin()) { --first; }
+    if (!right && last != entries.end()) { ++last; }
+    auto changes = [&](const RangeEntry& e) { return e.end > start && e.start < end && matches(e); };
+    // A split may be paid for by a merge. Allocate only for net growth, before
+    // touching live entries, and shift the unrelated suffix at most once.
+    auto preview = [&](const RangeEntry& e, RangeEntry& temp) -> const RangeEntry& {
+        if (!changes(e)) { return e; }
+        temp = replacement(e);
+        return temp;
+    };
+    size_t growth = left + right;
+    for (auto it = first + 1; growth && it != last; ++it) {
+        RangeEntry a, b;
+        if (can_merge(preview(it[-1], a), preview(*it, b))) { --growth; }
+    }
+    if (growth) {
+        const auto index = first - entries.begin();
+        const auto count = last - first;
+        entries.insert(last, growth, RangeEntry{});
+        first = entries.begin() + index;
+        last = first + count;
+    }
+    RangeEntry prefix, suffix;
+    if (left) { prefix = clipped(*first, first->start, start); }
+    if (right) { suffix = clipped(last[-1], end, last[-1].end); }
+    auto out = compact(first, last, [&](RangeEntry& e) {
+        if (changes(e)) { e = replacement(e); }
+    });
+    if (left) {
+        std::move_backward(first, out, out + 1);
+        *first = std::move(prefix);
+        ++out;
+    }
+    if (right) { *out++ = std::move(suffix); }
+    if (out != last + growth) { entries.erase(out, last + growth); }
+}
+
 } // namespace
 
 void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
@@ -138,14 +214,7 @@ void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t wr
     // Fold adjoining pieces and immediate neighbors without reallocating the table.
     auto begin = entries_.begin() + (index ? index - 1 : 0);
     auto stop = entries_.begin() + std::min(entries_.size(), index + n + 1);
-    auto out = begin + 1;
-    for (auto it = out; it != stop; ++it) {
-        if (!merge_adjacent(out[-1], *it)) {
-            if (out != it) { *out = std::move(*it); }
-            ++out;
-        }
-    }
-    entries_.erase(out, stop);
+    entries_.erase(compact(begin, stop, [](RangeEntry&) {}), stop);
 }
 
 #ifdef ASAGIRI_TEST_PUBLICATION
@@ -261,14 +330,11 @@ void RangeTable::patch_device_binding(const RangeWrite& w) noexcept {
 
 void RangeTable::clear_writer_fence(uint64_t writer_sync_token, uint64_t serial) noexcept {
     // Clearing can only merge entries. Compact in place so completion never needs to allocate.
-    auto out = entries_.begin();
-    for (RangeEntry entry : entries_) {
+    auto out = compact(entries_.begin(), entries_.end(), [&](RangeEntry& entry) {
         if (entry.writer_sync_token == writer_sync_token && (!entry.writer_serial || entry.writer_serial == serial)) {
             entry.writer_fence = 0;
         }
-        if (out != entries_.begin() && merge_adjacent(out[-1], entry)) { continue; }
-        *out++ = entry;
-    }
+    });
     entries_.erase(out, entries_.end());
 }
 
@@ -285,7 +351,12 @@ void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writ
 void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
     // Reconcile the snapshot with live ownership in one pass. A concurrent CPU
     // invalidation or a newer submission can split or replace any old writer.
-    if (completed.empty()) { return; }
+    if (completed.size() <= 16) {
+        for (const auto& entry : completed) {
+            if (entry.start < entry.end) { transition(entries_, entry.start, entry.end, &entry); }
+        }
+        return;
+    }
     std::vector<RangeEntry> out;
     out.reserve(entries_.size() + 2);
     auto next = completed.begin();
@@ -310,21 +381,7 @@ void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
 
 void RangeTable::invalidate(uint64_t address, uint64_t length) {
     if (!range_ok(address, length)) { return; }
-    const uint64_t end = address + length;
-    std::vector<RangeEntry> out;
-    out.reserve(entries_.size() + 2);
-    for (const RangeEntry& entry : entries_) {
-        if (entry.end <= address || entry.start >= end) {
-            push_clipped(out, entry, entry.start, entry.end);
-            continue;
-        }
-        if (entry.start < address) { push_clipped(out, entry, entry.start, address); }
-        const uint64_t mid_start = std::max(entry.start, address);
-        const uint64_t mid_end = std::min(entry.end, end);
-        push_entry(out, mid_start, mid_end, RangeState::INVALIDATED, 0, 0, 0, 0);
-        if (entry.end > end) { push_clipped(out, entry, end, entry.end); }
-    }
-    entries_.swap(out);
+    transition(entries_, address, address + length, nullptr);
 }
 
 void RangeTable::clear() { entries_.clear(); }

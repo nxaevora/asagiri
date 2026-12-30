@@ -6,6 +6,7 @@
 #include "vulkan_loader.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1031,6 +1033,114 @@ void test_failed_command_buffers(bool fail_begin) {
     expect_true("pool owns the primary", g_loader_state.freed_command_buffers.empty());
 }
 
+void test_local_updates() {
+    RangeTable table;
+    for (uint64_t i = 0; i < 1500; ++i) { table.mark_gpu_written(i * 32, 16, i, 1, 3, i * 32); }
+    const auto* storage = table.entries().data();
+    table.invalidate(16, 16);
+    table.invalidate(64, 16);
+    table.mark_read_back(96, 16, 3);
+    table.clear_writer_fence(4);
+    expect_true("local transitions keep storage", table.entries().data() == storage &&
+                table.entries().size() == 1500 && table.entries()[2].state == RangeState::INVALIDATED &&
+                table.entries()[3].state == RangeState::CLEAN && !table.entries()[4].writer_fence);
+
+    // A split and a merge cancel out without growing a full vector.
+    RangeTable pair;
+    pair.mark_gpu_written(0, 8, 1, 1, 3, 0);
+    pair.mark_gpu_written(8, 8, 2, 1, 3, 8);
+    pair.mark_read_back(0, 8, 1);
+    storage = pair.entries().data();
+    pair.mark_read_back(8, 4, 2);
+    expect_true("partial read merges left without reallocating", pair.entries().data() == storage &&
+                pair.entries().size() == 2 && pair.entries()[0].end == 12 && pair.entries()[1].device_offset == 12);
+    pair.invalidate(12, 4);
+    pair.invalidate(6, 8);
+    expect_true("partial invalidation merges right", pair.entries().data() == storage &&
+                pair.entries().size() == 2 && pair.entries()[1].start == 6 && pair.entries()[1].end == 16);
+}
+
+void test_range_differential() {
+    // A byte model has no splitting, merging or device offset adjustments.
+    struct Byte {
+        RangeState state{};
+        uint64_t token{}, serial{}, fence{}, buffer{}, offset{};
+        int payload = -1;
+        bool present = false;
+        bool operator==(const Byte&) const = default;
+    };
+    std::array<Byte, 128> model{};
+    RangeTable table;
+    std::mt19937 rng(0x913);
+    for (unsigned trial = 0; trial < 10000; ++trial) {
+        const auto start = rng() % model.size();
+        const auto end = std::min(model.size(), start + 1 + rng() % 32);
+        const uint64_t token = 1 + rng() % 4, serial = rng() % 3;
+        switch (rng() % 6) {
+        case 0:
+        case 1: {
+            RangeWrite w{start, end - start, token, 8, rng() % 3 + 1, start + 32, {}, serial};
+            if (w.length <= kRangeInlineMaxBytes && rng() % 2) {
+                w.inline_len = uint8_t(w.length);
+                for (auto& byte : w.inline_data) { byte = uint8_t(rng()); }
+            }
+            table.mark_gpu_written_batch({&w, 1});
+            for (auto i = start; i < end; ++i) {
+                model[i] = {RangeState::GPU_WRITTEN, token, serial, 8, w.device_buffer, i + 32,
+                            w.inline_len ? w.inline_data[i - start] : -1, true};
+            }
+            break;
+        }
+        case 2:
+            table.invalidate(start, end - start);
+            for (auto i = start; i < end; ++i) {
+                if (model[i].present) { model[i] = {RangeState::INVALIDATED, 0, 0, 0, 0, 0, -1, true}; }
+            }
+            break;
+        case 3:
+            table.clear_writer_fence(token, serial);
+            for (auto& b : model) {
+                if (b.token == token && (!b.serial || b.serial == serial)) { b.fence = 0; }
+            }
+            break;
+        default: {
+            std::vector<RangeEntry> reads;
+            table.query_gpu_written(start, end - start, reads);
+            const bool stale = rng() % 3 == 0;
+            if (stale) { for (auto& e : reads) { ++e.writer_serial; } }
+            table.mark_read_back(reads);
+            for (auto i = start; !stale && i < end; ++i) {
+                auto& b = model[i];
+                if (b.state == RangeState::GPU_WRITTEN) {
+                    b = {RangeState::CLEAN, 0, 0, 0, b.buffer, b.offset, -1, true};
+                }
+            }
+            break;
+        }
+        }
+        std::array<Byte, 128> actual{};
+        uint64_t previous = 0;
+        for (const auto& e : table.entries()) {
+            if (e.start < previous || e.end <= e.start || e.end > actual.size() ||
+                (e.inline_len && (e.inline_len != e.end - e.start || e.inline_len > kRangeInlineMaxBytes))) {
+                expect_true("valid differential intervals", false);
+                return;
+            }
+            for (auto i = e.start; i < e.end; ++i) {
+                actual[i] = {e.state, e.writer_sync_token, e.writer_serial, e.writer_fence, e.device_buffer,
+                             e.device_buffer ? e.device_offset + i - e.start : 0,
+                             e.inline_len ? e.inline_data[i - e.start] : -1, true};
+            }
+            previous = e.end;
+        }
+        if (actual != model) {
+            std::fprintf(stderr, "range differential mismatch at trial %u\n", trial);
+            ++failures;
+            return;
+        }
+    }
+}
+
 void test_range_table_split_and_merge() {
     RangeTable table;
     table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA, 0, 0);
@@ -2020,6 +2130,8 @@ int main() {
     test_fence_retirement(VK_ERROR_DEVICE_LOST);
     test_failed_command_buffers(true);
     test_failed_command_buffers(false);
+    test_local_updates();
+    test_range_differential();
     test_range_table_split_and_merge();
     test_range_table_read_back_guard();
     test_public_range_rejects_invalid_arguments();
