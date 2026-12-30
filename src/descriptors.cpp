@@ -350,8 +350,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         uint64_t hash = 0;
         for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
         auto& table = batch.stage_memo[stage];
-        if (table.empty()) { table.resize(256); }
-        cached = &table[hash >> 56];
+        if (table.empty()) { table.resize(1024); }
+        cached = &table[hash >> 54];
         bool hit = cached->epoch == batch.stage_memo_epoch && cached->id && cached->key_words == words &&
                    std::equal(key.begin(), key.begin() + words, cached->key.begin());
         if (hit && cached->writes != batch.plan.writes.size()) {
@@ -415,6 +415,15 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         size_t begin;
         ~SpanRollback() { spans.resize(begin); }
     } rollback{batch.memo_tex_spans, batch.memo_tex_spans.size()};
+    auto read_tex_handle_word = [&](uint32_t bank, uint64_t index) {
+        if (cached && bank != 2) {
+            const auto span = bank_span(bank);
+            if (span.valid() && index < span.size / 4) {
+                batch.memo_tex_spans.push_back({span.address + index * 4, 4});
+            }
+        }
+        return word(bank, index);
+    };
     bool has_host_ubo = false;
     StagingSlice formats;
     auto* descs = &pass.descriptors.append(batch.descriptors, uint32_t(meta.entries.size()));
@@ -528,8 +537,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
         } else if (entry.kind == ASAGIRI_BINDING_TEX) {
             const uint32_t flags = entry.aux_flags;
-            uint32_t handle = word(flags & (1u << 20) ? bank : 2, off);
-            if (flags & (1u << 21)) { handle |= word(entry.aux_bank, flags & 0xffff); }
+            uint32_t handle = read_tex_handle_word(flags & (1u << 20) ? bank : 2, off);
+            if (flags & (1u << 21)) { handle |= read_tex_handle_word(entry.aux_bank, flags & 0xffff); }
             auto& sample = add_sample(dst);
             if (!prepare_texture(batch, state, sample, handle, flags, error, false,
                                  cached ? &batch.memo_tex_spans : nullptr)) { return false; }

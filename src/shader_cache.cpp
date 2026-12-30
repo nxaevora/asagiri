@@ -117,11 +117,16 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         } else if (e.kind == ASAGIRI_BINDING_TEX) {
             meta.uses_tex = true;
             meta.uses_bank2 = true;
-            if (e.aux_flags & ((1u << 20) | (1u << 21))) {
+            auto handle_bank = [&](uint32_t source) {
                 meta.uses_indirect_tex = true;
-                meta.memo_eligible = false;
-                if (bank >= 3 && bank <= 17) { meta.ubo_mask |= 1u << (bank - 3); }
-            }
+                if (source >= 3 && source <= 17) {
+                    const auto bit = uint16_t(1u << (source - 3));
+                    meta.tex_handle_ubo_mask |= bit;
+                    meta.ubo_mask |= bit;
+                }
+            };
+            if (e.aux_flags & (1u << 20)) { handle_bank(bank); }
+            if (e.aux_flags & (1u << 21)) { handle_bank(e.aux_bank); }
         } else if (e.kind == ASAGIRI_BINDING_IMG || e.binding == kFmt) {
             meta.memo_eligible = false;
         }
@@ -155,7 +160,8 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
             meta.dynamic_cb_slot[i] = d;
             meta.static_ubo_mask &= ~(1u << (meta.entries[i].source_bank - 3));
         }
-        if (meta.uses_indirect_tex) { meta.static_ubo_mask = meta.ubo_mask; }
+        // A dynamic offset alone cannot identify the texture selected by a handle.
+        meta.static_ubo_mask |= meta.tex_handle_ubo_mask;
     }
     shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
     shader.stage = kStages[h.stage];

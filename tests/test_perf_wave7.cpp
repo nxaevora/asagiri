@@ -72,6 +72,109 @@ Bindings<6> layout(uint32_t stage) {
     return result;
 }
 
+// glslang -V -Os -g0 mat.frag
+#if 0
+#version 450
+layout(location=0) in vec2 uv;
+layout(location=0) out vec4 color;
+layout(set=1,binding=3) uniform Tint { vec4 tint; };
+layout(set=1,binding=34) uniform sampler2D tex;
+void main() { color = texture(tex, uv) * tint; }
+#endif
+constexpr uint32_t kMaterial[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x0000001d, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x0007000f, 0x00000004, 0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00000011, 0x00030010,
+    0x00000004, 0x00000007, 0x00040047, 0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000d,
+    0x00000021, 0x00000022, 0x00040047, 0x0000000d, 0x00000022, 0x00000001, 0x00040047, 0x00000011,
+    0x0000001e, 0x00000000, 0x00030047, 0x00000014, 0x00000002, 0x00050048, 0x00000014, 0x00000000,
+    0x00000023, 0x00000000, 0x00040047, 0x00000016, 0x00000021, 0x00000003, 0x00040047, 0x00000016,
+    0x00000022, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
+    0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
+    0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00090019, 0x0000000a,
+    0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000000, 0x0003001b,
+    0x0000000b, 0x0000000a, 0x00040020, 0x0000000c, 0x00000000, 0x0000000b, 0x0004003b, 0x0000000c,
+    0x0000000d, 0x00000000, 0x00040017, 0x0000000f, 0x00000006, 0x00000002, 0x00040020, 0x00000010,
+    0x00000001, 0x0000000f, 0x0004003b, 0x00000010, 0x00000011, 0x00000001, 0x0003001e, 0x00000014,
+    0x00000007, 0x00040020, 0x00000015, 0x00000002, 0x00000014, 0x0004003b, 0x00000015, 0x00000016,
+    0x00000002, 0x00040015, 0x00000017, 0x00000020, 0x00000001, 0x0004002b, 0x00000017, 0x00000018,
+    0x00000000, 0x00040020, 0x00000019, 0x00000002, 0x00000007, 0x00050036, 0x00000002, 0x00000004,
+    0x00000000, 0x00000003, 0x000200f8, 0x00000005, 0x0004003d, 0x0000000b, 0x0000000e, 0x0000000d,
+    0x0004003d, 0x0000000f, 0x00000012, 0x00000011, 0x00050057, 0x00000007, 0x00000013, 0x0000000e,
+    0x00000012, 0x00050041, 0x00000019, 0x0000001a, 0x00000016, 0x00000018, 0x0004003d, 0x00000007,
+    0x0000001b, 0x0000001a, 0x00050085, 0x00000007, 0x0000001c, 0x00000013, 0x0000001b, 0x0003003e,
+    0x00000009, 0x0000001c, 0x000100fd, 0x00010038,
+};
+
+void bindless_material() {
+    Fixture f;
+    check(f.init(), "material fixture");
+    setup(f);
+    // Both handle banks also have dynamic descriptors. Their addresses must stay in the memo key.
+    constexpr Bindings<4> fs{
+        {sizeof(asagiri_binding_layout), kVersion, 1, 1, 4, sizeof(asagiri_binding_entry), 1, 1},
+        {{3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 16, 0, 0},
+         {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 4, 16, 0, 0},
+         {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 5, 16, 0, 0},
+         {34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX, 4, 2, 5,
+          (1u << 16) | (1u << 20) | (1u << 21) | 3}},
+    };
+    f.shaders[1] = {sizeof(asagiri_shader), kVersion, kMaterial, std::size(kMaterial), &fs, sizeof(fs)};
+    constexpr uint32_t second = kTexture + 4096;
+    auto& table = f.memory[kTexTable];
+    std::memcpy(table.data(), table.data() + 32, 32);
+    std::memcpy(table.data() + 4, &second, 4);
+    f.memory[kTexture].assign(64, 255);
+    f.memory[second].assign(64, 0);
+    for (unsigned i = 3; i < 64; i += 4) { f.memory[second][i] = 255; }
+
+    constexpr uint32_t red = 0x600000, green = red + 256, m1 = green + 256, m2 = m1 + 256, sampler = m2 + 256;
+    for (auto addr : {red, green, m1, m2, sampler}) { f.memory[addr].resize(256); }
+    const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}};
+    std::memcpy(f.memory[red].data(), colors[0], 16);
+    std::memcpy(f.memory[green].data(), colors[1], 16);
+    f.memory[m1][8] = 1;
+    f.memory[sampler][14] = 16;
+
+    auto list = draw(0, kFloat);
+    const Words indexed(list.end() - 14, list.end());
+    list.resize(list.size() - 14);
+    auto bind = [&](uint32_t slot, uint32_t addr) {
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 1, slot, 0, addr, 0, 256, 0});
+    };
+    auto issue = [&](uint32_t x) {
+        list.insert(list.end(), {kNvnOpSetScissor, 24, 24, 0, 0, x, 0, 16, kSide, 0});
+        list.insert(list.end(), indexed.begin(), indexed.end());
+    };
+    bind(0, red);
+    bind(1, m1);
+    bind(2, sampler);
+    issue(0); // First use uploads the texture.
+    issue(16);
+    bind(0, green);
+    issue(32);
+    const auto original = list;
+    bind(1, m2);
+    issue(48);
+    check(f.submit(list, kTarget), "draw bindless materials");
+    asagiri_test_wait_retired(f.instance);
+    const auto* profile = asagiri_test_profile(f.instance);
+    check(profile && profile->memo_hit == 4 && profile->rec_set_hit >= 4, "reuse material with new tint");
+    check(f.pixels.size() == kSide * kSide * 4, "material pixels");
+    for (unsigned i = 0; i < kSide * kSide; ++i) {
+        const auto x = i % kSide;
+        const Pixel expected = x < 32 ? Pixel{255, 0, 0, 255} : x < 48 ? Pixel{0, 255, 0, 255} : Pixel{0, 0, 0, 255};
+        check(!std::memcmp(f.pixels.data() + 4 * i, expected.data(), 4), "material address or tint changed");
+    }
+    for (auto addr : {m1, sampler}) {
+        list = original;
+        const auto offset = addr == m1 ? 8u : 12u;
+        list.insert(list.end(), {kNvnOpUpdateUniform, 32, 32, 0, addr, 0, 256, offset, 1, 0, 0, 0});
+        issue(48);
+        check(!f.submit(list), "reject GPU-written bindless handle");
+    }
+}
+
 void texture_writes() {
     static unsigned reads;
     constexpr uint32_t alternate = kTexture + 4096;
@@ -219,6 +322,7 @@ int main() {
     uint32_t offset;
     asagiri_res::split_dynamic_offset(0x200000100ull, base, offset);
     check(base == 0x200000000ull && offset == 256, "large device offset");
+    bindless_material();
     texture_writes();
     dynamic_ubo(true);
     dynamic_ubo(false);

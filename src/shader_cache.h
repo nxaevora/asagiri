@@ -38,6 +38,7 @@ struct StageBindingMeta {
         return slots;
     }();
     uint32_t static_ubo_mask = 0;
+    uint16_t tex_handle_ubo_mask = 0;
     bool memo_eligible = false;
     bool uses_bank0 = false, uses_bank2 = false, uses_tex = false, uses_indirect_tex = false;
     uint32_t ubo_mask = 0, ssbo_mask = 0;
