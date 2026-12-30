@@ -868,6 +868,12 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
 
+VulkanLoader& asagiri_test_loader(asagiri* instance) { return instance->loader; }
+
+VkViewport asagiri_test_viewport(asagiri* instance) {
+    return asagiri_vk::upper_left_viewport(instance->backend.queue.state.viewports[0]);
+}
+
 asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance) { return instance->objects; }
 
 // Internal range table entry points used by host tests.

@@ -3,20 +3,155 @@
 #include "backend.h"
 
 #include <algorithm>
+#include <bit>
 
 namespace asagiri_res {
+
+namespace {
+// Sorted, disjoint guest intervals since the last dependency. Adjacent streams collapse
+// into one entry, but adjacent draws do not count as overlapping writes.
+auto first_candidate(std::vector<Span>& spans, Span span) {
+    return std::lower_bound(spans.begin(), spans.end(), span.address,
+                            [](Span s, uint64_t address) { return s.address + s.size < address; });
+}
+
+bool overlaps(std::vector<Span>& spans, Span span) {
+    auto it = first_candidate(spans, span);
+    if (it != spans.end() && it->address + it->size == span.address) { ++it; }
+    return it != spans.end() && it->address < span.address + span.size;
+}
+
+void include(std::vector<Span>& spans, Span span) {
+    auto first = first_candidate(spans, span);
+    auto end = span.address + span.size;
+    auto last = first;
+    while (last != spans.end() && last->address <= end) {
+        span.address = std::min(span.address, last->address);
+        end = std::max(end, last->address + last->size);
+        ++last;
+    }
+    if (first == last) { spans.insert(first, span); }
+    else {
+        *first = {span.address, end - span.address};
+        spans.erase(first + 1, last);
+    }
+}
+} // namespace
+
+void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
+    pass.end(vk, cb);
+    if (!sources) { return; }
+    VkMemoryBarrier dependency{};
+    dependency.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    dependency.srcAccessMask = writes;
+    dependency.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                               VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if (vk.has_transform_feedback) {
+        dst |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+        dependency.dstAccessMask |= VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+                                    VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
+                                    VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+    }
+    vk.cmdPipelineBarrier(cb, sources, dst, 0, 1, &dependency, 0, nullptr, 0, nullptr);
+    written.clear();
+    read.clear();
+    sources = writes = 0;
+    storage_written = counters_written = false;
+}
+
+void RecordContext::transfer(Span dst, Span src) {
+    if (!dst.valid()) { return; }
+    sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    include(written, dst);
+    if (src.valid()) { include(read, src); }
+}
+
+void RecordContext::access(Batch& batch, Work& work, const State& state, const asagiri_op::Draw* draw,
+                           const VulkanLoader& vk, VkCommandBuffer cb) {
+    // Check the complete draw before publishing any of its aliases. Otherwise an SSBO
+    // read and write in the same draw would create a dependency on the draw itself.
+    const auto stages = work.stages.view(batch.stages);
+    auto visit = [&](auto use) {
+        for (auto& stage : stages) {
+            auto bindings = stage.descriptors.view(batch.descriptors);
+            const auto& entries = stage.shader->bindings.entries;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const auto& e = entries[i];
+                const auto span = bindings[i].device;
+                if (!span.valid()) { continue; }
+                const bool write = (e.kind == ASAGIRI_BINDING_SSBO && (e.aux_flags & 1)) ||
+                                   e.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                use(span, write, false);
+            }
+        }
+        if (!draw) { return; }
+        const auto mask = stages.front().shader->bindings.header.in_mask;
+        const auto& layout = state.pipeline.vertex_layout;
+        for (uint32_t i = 0; i < layout.attrib_count; ++i) {
+            const auto& a = layout.attribs[i];
+            if (!a.enabled || !(mask & (1u << i))) { continue; }
+            if (const auto* b = state.bindings.find_buffer(2, 0, a.stream_index)) {
+                if (b->addr && b->size) { use(Span{b->addr, b->size}, false, false); }
+            }
+        }
+        if (draw->kind >= asagiri_vk::kDrawKindIndexed && !work.indices.valid()) {
+            use(Span{draw->address, uint64_t(draw->count) << draw->type}, false, false);
+        }
+        for (unsigned i = 0; i < asagiri_op::kMaxXfbStreams; ++i) {
+            if (work.feedback_mask & (1u << i)) {
+                const auto& b = state.bindings.xfb[i];
+                use(Span{b.addr, b.size}, true, true);
+            }
+        }
+    };
+    bool hazard = (work.feedback_mask && counters_written) || (work.storage && storage_written);
+    if (!written.empty() || ((work.buffer_writer || work.feedback_mask) && !read.empty())) {
+        visit([&](Span span, bool write, bool) {
+            if (write) { hazard |= overlaps(written, span) || overlaps(read, span); }
+            else { hazard |= overlaps(written, span); }
+        });
+    }
+    if (hazard) { barrier(vk, cb); }
+    if (work.storage) {
+        storage_written = true;
+        sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        writes |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    // In a read-only batch there can be no later buffer writer. Only the execution
+    // dependency across command buffers is needed, not a list of individual reads.
+    if (batch.plan.writes.empty()) {
+        sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        return;
+    }
+    visit([&](Span span, bool write, bool capture) {
+        include(write ? written : read, span);
+        if (capture) {
+            counters_written = true;
+            sources |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+            writes |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+        } else {
+            sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            if (write) { writes |= VK_ACCESS_SHADER_WRITE_BIT; }
+        }
+    });
+}
 
 Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error) {
     const auto found = batch.objects.find(id);
     if (found == batch.objects.end()) { error = "missing texture descriptor"; return {}; }
     auto image = textures_.resolve(std::get<asagiri_texture_desc>(*found->second), error, id.generation);
-    if (image) { batch.images.push_back(image); }
+    if (image) { batch.pin(image); }
     return image;
 }
 
 bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const ImageViewKey& view,
                    VkImageLayout layout, std::string& error) {
-    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
     switch (layout) {
         case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -28,6 +163,7 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
             access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
             break;
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+            stage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
             access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
@@ -41,7 +177,14 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
             break;
         default: break;
     }
-    if (batch.layouts.try_emplace(image.get(), image->layout).second) { batch.images.push_back(image); }
+    if (!image->layout.needs_update(view.aspect, view.base_mip, view.mip_count, view.base_layer, view.layer_count,
+                                    layout, stage, access)) { return true; }
+    record_.pass.end(*vk_, cb);
+    if (image->touched_serial != batch.plan.serial) {
+        batch.pin(image);
+        batch.layout_rollback.emplace_back(image.get(), image->layout);
+        image->touched_serial = batch.plan.serial;
+    }
     if (!image->layout.transition(cb, vk_->cmdPipelineBarrier, image->image, view.aspect, view.base_mip,
                                   view.mip_count, view.base_layer, view.layer_count, layout, stage, access)) {
         error = "invalid image subresource transition";
@@ -51,22 +194,26 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
 }
 
 bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
-                     asagiri_vk::PushState& push, std::string& error) {
+                     std::string& error) {
     using namespace asagiri_vk;
+    auto& pass = record_.pass;
+    auto& shadow = record_.shadow;
+    const auto clears = pass.clear_serial();
     VkPipelineLayout layout{};
     if (op.code == asagiri_op::kNvnOpDispatch) {
         const auto& d = std::get<asagiri_op::Dispatch>(op.value);
         if (!d.x || !d.y || !d.z) { return true; }
+        record_.barrier(*vk_, cb);
+        shadow.invalidate_graphics();
+        record_.access(batch, work, state, nullptr, *vk_, cb);
         VkPipeline pipeline{};
         auto& stage = work.stages.view(batch.stages).front();
         if (!shaders_.specialize(stage.shader, stage.interface_key, error) ||
             !shaders_.compute_pipeline(stage.shader, layout, pipeline, error)) { return false; }
         bool read_only = false;
         if (!bind_sets(batch, work, cb, layout, true, {}, read_only, error)) { return false; }
-        memory_barrier(*vk_, cb);
         vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vk_->cmdDispatch(cb, d.x, d.y, d.z);
-        memory_barrier(*vk_, cb);
         return true;
     }
     const auto* draw = std::get_if<asagiri_op::Draw>(&op.value);
@@ -116,6 +263,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
 
     GraphicsShaders shaders;
     if (draw) {
+        record_.access(batch, work, state, draw, *vk_, cb);
         // ABI v3 shader_get has no draw state. Match the interface to the consumed
         // attributes and the actual attachment slots, including holes in the MRT.
         for (auto& stage : work.stages.view(batch.stages)) {
@@ -140,32 +288,41 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             if (!shaders_.specialize(shader, key, error)) { return false; }
             shaders[shader->key.stage] = shader;
         }
+        // Resolve descriptors first. Each image transition or scratch copy closes an
+        // open scope before recording commands. This also establishes depth_read_only.
         if (!shaders_.graphics_layout(shaders, layout, error) ||
             !bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only, error)) { return false; }
-        if (!batch.plan.writes.empty()) { memory_barrier(*vk_, cb); }
     }
+    VertexBindings bindings;
+    if (draw) {
+        if (!pipelines_.bind(cb, targets, state, *draw, shaders, layout, bindings, error, &shadow)) { return false; }
+        state.dirty_mask = 0;
+        for (auto scale : bindings.scale) {
+            if (scale != VertexScale::None) { pass.end(*vk_, cb); break; }
+        }
+    }
+    const bool continuing = pass.matches(targets);
+    if (!continuing) { pass.end(*vk_, cb); }
     for (uint32_t i = 0; i < targets.color_count; ++i) {
         if (draw && batch.storage_images.contains(images[i].get())) {
             error = "simultaneous storage and color attachment writes";
             return false;
         }
-        if (images[i] && !move(batch, cb, images[i], views[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error)) {
+        if (!continuing && images[i] && !move(batch, cb, images[i], views[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error)) {
             return false;
         }
     }
     const auto depth_layout = targets.depth_read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
                                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    if (images[8] && !move(batch, cb, images[8], views[8], depth_layout, error)) { return false; }
+    if (!continuing && images[8] && !move(batch, cb, images[8], views[8], depth_layout, error)) { return false; }
 
-    RenderPassController pass;
     bool ok;
     if (draw) {
-        VertexBindings bindings;
-        if (!pipelines_.bind(cb, targets, state, *draw, shaders, layout, bindings, error)) { return false; }
+        uint32_t changed = 0;
         for (uint32_t slot = 0; slot < 17; ++slot) {
             if (!bindings.used[slot]) { continue; }
-            VkBuffer vertex = batch.zero.buffer;
-            VkDeviceSize offset = batch.zero.offset + 65504;
+            VkBuffer vertex = constants_;
+            VkDeviceSize offset = 65504;
             if (slot != 16) {
                 if (const auto* binding = state.bindings.find_buffer(2, 0, bindings.source[slot])) {
                     const auto& b = *binding;
@@ -179,21 +336,40 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                     }
                 }
             }
-            vk_->cmdBindVertexBuffers(cb, slot, 1, &vertex, &offset);
+            if (vertex != shadow.vertices[slot] || offset != shadow.offsets[slot]) {
+                changed |= 1u << slot;
+                shadow.vertices[slot] = vertex;
+                shadow.offsets[slot] = offset;
+            }
+        }
+        while (changed) {
+            const uint32_t first = std::countr_zero(changed);
+            const uint32_t count = std::countr_one(changed >> first);
+            vk_->cmdBindVertexBuffers(cb, first, count, shadow.vertices + first, shadow.offsets + first);
+            changed &= ~(((1u << count) - 1) << first);
         }
         if (draw->kind >= kDrawKindIndexed) {
+            auto bind = [&](VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
+                if (shadow.index == buffer && shadow.index_offset == offset && shadow.index_type == type) { return; }
+                vk_->cmdBindIndexBuffer(cb, buffer, offset, type);
+                shadow.index = buffer;
+                shadow.index_offset = offset;
+                shadow.index_type = type;
+            };
             if (work.indices.valid()) {
-                vk_->cmdBindIndexBuffer(cb, work.indices.buffer, work.indices.offset, VK_INDEX_TYPE_UINT16);
+                bind(work.indices.buffer, work.indices.offset, VK_INDEX_TYPE_UINT16);
             } else {
                 auto index = buffers.resolve({draw->address, uint64_t(draw->count) << draw->type});
                 if (!index) { error = "missing index stream"; return false; }
-                vk_->cmdBindIndexBuffer(cb, index->buffer, draw->address - index->start,
-                                        draw->type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                bind(index->buffer, draw->address - index->start,
+                     draw->type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
             }
         }
-        push_constants(*vk_, cb, layout, state.pipeline, *draw, push);
+        push_constants(*vk_, cb, layout, state.pipeline, *draw, shadow.push);
         if (!pass.begin(*vk_, cb, targets, error)) { return false; }
         if (work.feedback_mask) {
+            if (!feedback_counters_) { error = "missing capture counters"; return false; }
+            batch.plan.pin(feedback_counters_);
             ok = capture_draw(cb, state, op, work.feedback_mask, error);
         } else {
             const auto result = record_command_list({cb, vk_->commands}, state, &op, 1);
@@ -206,9 +382,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         const auto& clear = std::get<asagiri_op::ClearDepthStencil>(op.value);
         ok = pass.clear_depth_stencil(*vk_, cb, targets, state, clear, pipelines_, error);
     }
-    pass.end(*vk_, cb);
-    if (work.feedback_mask) { feedback_barrier(cb); }
-    if (pass.clear_serial()) { push.valid = false; }
+    if (pass.clear_serial() != clears) { shadow.invalidate_graphics(); }
     return ok;
 }
 

@@ -86,6 +86,7 @@ bool Backend::bind_texel(Batch& batch, Descriptor& descriptor, VkCommandBuffer c
         const auto buffer = buffers.scratch(batch.plan, info.range, error);
         if (!buffer) { return false; }
         info.buffer = buffer->buffer;
+        record_.pass.end(*vk_, cb);
         vk_->cmdFillBuffer(cb, info.buffer, 0, info.range, 0);
         memory_barrier(*vk_, cb);
     }

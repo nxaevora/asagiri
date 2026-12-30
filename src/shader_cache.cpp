@@ -152,6 +152,7 @@ bool ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, voi
     // Reserve a slot before calling into the engine without the mutex. An object removal
     // erases it before freeing the borrowed words, so check its identity before reading.
     auto shader = std::make_shared<CachedShader>();
+    shader->uid = next_uid_.fetch_add(1, std::memory_order_relaxed);
     shader->key = key;
     live_.emplace(key, shader);
     lock.unlock();
@@ -225,6 +226,7 @@ bool ShaderCache::specialize(ShaderRef& shader, InterfaceKey key, std::string& e
         ShaderRef variant;
         if (!words.empty()) {
             variant = std::make_shared<CachedShader>();
+            variant->uid = next_uid_.fetch_add(1, std::memory_order_relaxed);
             variant->key = shader->key;
             variant->stage = shader->stage;
             variant->bindings = shader->bindings;

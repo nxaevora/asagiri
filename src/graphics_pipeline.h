@@ -30,6 +30,28 @@ struct VertexBindings {
     VertexScale scale[16] = {};
 };
 
+// Graphics state belongs to one command buffer. Never carry a binding across a reset.
+struct RecordedStateShadow {
+    VkPipeline pipeline{};
+    VkPipelineLayout layout{};
+    uint64_t shader_uids[5]{};
+    uint32_t mode{};
+    VkPrimitiveTopology topology{};
+    bool indexed{}, read_only{}, discard{};
+    VertexBindings bindings;
+    VkDescriptorSet sets[5]{};
+    VkPipelineLayout set_layout{};
+    VkBuffer vertices[17]{}, index{};
+    VkDeviceSize offsets[17]{}, index_offset{};
+    VkIndexType index_type{};
+    PushState push;
+
+    // Store the exact arguments last sent to each dynamic command, including float bits.
+    bool dynamic_valid = false;
+    std::array<std::array<uint32_t, 6>, 25> dynamic{};
+    void invalidate_graphics() { *this = {}; }
+};
+
 class GraphicsPipelineCache {
 public:
     GraphicsPipelineCache();
@@ -40,9 +62,10 @@ public:
     void init(const VulkanLoader& loader, VkDevice device);
     void reset();
 
-    // Reapply all dynamic state, even after a masked clear or a command buffer boundary.
+    // A null or invalidated shadow emits all dynamic state on the next bind.
     bool bind(VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state, const asagiri_op::Draw& draw,
-              const GraphicsShaders& shaders, VkPipelineLayout layout, VertexBindings& bindings, std::string& error);
+              const GraphicsShaders& shaders, VkPipelineLayout layout, VertexBindings& bindings, std::string& error,
+              RecordedStateShadow* shadow = nullptr);
 
 private:
     friend class RenderPassController;

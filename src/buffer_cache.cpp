@@ -292,7 +292,7 @@ Buffer BufferCache::create(uint64_t start, uint64_t end, std::string& error) {
 
 Buffer BufferCache::scratch(BufferPlan& plan, VkDeviceSize bytes, std::string& error) {
     auto result = create(0, bytes, error);
-    if (result) { plan.pins.push_back(result); }
+    if (result) { plan.pin(result); }
     return result;
 }
 
@@ -332,6 +332,7 @@ void BufferCache::flush_uploads(VkCommandBuffer cb) {
     barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
                             VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (vk_->has_transform_feedback) { barrier.dstAccessMask |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT; }
     vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
                             VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
@@ -345,7 +346,7 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
     if (synchronized) { memory_barrier(*vk_, cb); }
     for (const auto& [first, last] : plan.requests) {
         if (auto existing = resolve({first, last - first})) {
-            plan.pins.push_back(existing);
+            plan.pin(existing);
             continue;
         }
         uint64_t start = first, end = last;
@@ -367,14 +368,14 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
         }
         for (auto it = begin; it != stop; ++it) {
             const auto& old = *it;
-            plan.pins.push_back(old);
+            plan.pin(old);
             const VkBufferCopy copy{0, old->start - start, old->end - old->start};
             vk_->cmdCopyBuffer(cb, old->buffer, buffer->buffer, 1, &copy);
         }
         if (begin != stop) { memory_barrier(*vk_, cb); }
         last_resolved_ = SIZE_MAX;
         regions_.insert(regions_.erase(begin, stop), buffer);
-        plan.pins.push_back(buffer);
+        plan.pin(buffer);
     }
     for (const auto& upload : plan.uploads) {
         const auto dst = resolve({upload.address, upload.source.size});

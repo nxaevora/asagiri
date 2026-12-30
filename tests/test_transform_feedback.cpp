@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "render_fixture.h"
+#include "record_counts.h"
 #include "xfb_shaders.h"
 
 #include <algorithm>
@@ -170,7 +171,7 @@ bool verify(Fixture& f) {
     return true;
 }
 
-int run(bool split) {
+int run(bool split, bool hazards = false) {
     Fixture f;
     if (!f.init()) { return 1; }
     if (!f.ctx.transformFeedback) { return 77; }
@@ -181,6 +182,32 @@ int run(bool split) {
     f.shaders[1] = {sizeof(asagiri_shader), kVersion, kSkinnedFragment, std::size(kSkinnedFragment), &kFs, sizeof(kFs)};
     Commands capture;
     capture.pass(kCapture);
+    if (hazards) {
+        observe(f.instance);
+        for (unsigned i = 0; i < 16; ++i) {
+            const uint32_t address = kOutput + i * 256;
+            f.memory[address].resize(kBytes);
+            capture.buffer(3, address);
+            capture.feedback(0, 0);
+            capture.draw(3, 3);
+            capture.feedback(1, 0);
+        }
+        // Overwrite the first capture, then immediately consume the second writer's vertices.
+        capture.buffer(3, kOutput);
+        capture.feedback(0, 0);
+        capture.draw(0, 6);
+        capture.feedback(1, 0);
+        capture.pass(kDisplay);
+        capture.append(kNvnOpClearColor, {0, 15, 0, 0, 0, bits(1)});
+        capture.draw(0, 6);
+        // Two capture scopes, then the color clear and the dependent vertex fetch.
+        if (!f.submit(capture.list, kTarget) || counts.begin != 4 || counts.end != 4 ||
+            counts.feedback_barriers != 2 || counts.in_pass_barriers) {
+            std::fprintf(stderr, "capture scopes %u/%u barriers %u\n", counts.begin, counts.end, counts.feedback_barriers);
+            return 1;
+        }
+        return verify(f) ? 0 : 1;
+    }
     capture.buffer(3, kOutput);
     capture.feedback(0, kControl); // Begin
     capture.draw(0, 3);
@@ -254,6 +281,7 @@ int points() {
 } // namespace
 
 int main() {
+    if (const int result = run(false, true)) { return result; }
     if (const int result = run(false)) { return result; }
     if (const int result = run(true)) { return result; }
     return points();

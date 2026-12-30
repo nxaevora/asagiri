@@ -52,6 +52,8 @@ Batch::~Batch() {
 }
 
 Backend::~Backend() {
+    if (constants_) { vk_->destroyBuffer(device_, constants_, nullptr); }
+    if (constants_memory_) { memory_.free_host_dedicated(constants_memory_); }
     pipelines_.reset();
     shaders_.shutdown();
     presents_.clear();
@@ -181,12 +183,6 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     if (op.code != kNvnOpDraw) { return true; }
     const auto& draw = std::get<Draw>(op.value);
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
-    if (!batch.zero.valid()) {
-        if (!staging.allocate(batch.plan.serial, 65536, 256, batch.zero, error)) { return false; }
-        std::memset(batch.zero.mapped, 0, 65536);
-        const uint32_t constant[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
-        std::memcpy(batch.zero.mapped + 65504, constant, sizeof(constant));
-    }
     if (draw.kind >= kDrawKindIndexed) {
         if (!draw.type) {
             if (batch.plan.owned.overlaps_gpu_written(draw.address, draw.count)) {
@@ -231,29 +227,92 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     return true;
 }
 
+// All offsets satisfy the maximum Vulkan uniform buffer alignment. No submission rewrites this storage.
+bool Backend::init_constants(std::string& error) {
+    if (constants_) { return true; }
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = 66560;
+    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VkBuffer buffer{};
+    if (vk_->createBuffer(device_, &info, nullptr, &buffer) != VK_SUCCESS) {
+        return fail(error, "constant buffer creation failed");
+    }
+    VkMemoryRequirements req{};
+    vk_->getBufferMemoryRequirements(device_, buffer, &req);
+    VkDeviceMemory memory{};
+    void* ptr = nullptr;
+    bool ok = memory_.allocate_host_dedicated(req, memory, error) &&
+              vk_->bindBufferMemory(device_, buffer, memory, 0) == VK_SUCCESS &&
+              vk_->mapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &ptr) == VK_SUCCESS;
+    if (ok) {
+        auto* bytes = static_cast<uint8_t*>(ptr);
+        std::memset(bytes, 0, info.size);
+        constexpr uint32_t vertex[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
+        constexpr float rs[] = {1.f, 1.f, 1.f, 0.f};
+        std::memcpy(bytes + 65504, vertex, sizeof(vertex));
+        std::memcpy(bytes + 65536, rs, sizeof(rs));
+        std::memset(bytes + 65792, 0xff, 64);
+        bytes[66304] = 1;
+        if (!memory_.host_coherent()) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = memory;
+            range.size = VK_WHOLE_SIZE;
+            ok = vk_->flushMappedMemoryRanges(device_, 1, &range) == VK_SUCCESS;
+        }
+        vk_->unmapMemory(device_, memory);
+    }
+    if (!ok) {
+        vk_->destroyBuffer(device_, buffer, nullptr);
+        if (memory) { memory_.free_host_dedicated(memory); }
+        return fail(error, "constant buffer initialization failed");
+    }
+    constants_ = buffer;
+    constants_memory_ = memory;
+    return true;
+}
+
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     batch.vk = vk_;
     batch.device = device_;
+    sets_.clear();
+    batch.previous_counters = feedback_counters_;
+    batch.previous_offset = counter_offset_;
+    batch.recording_started = true;
     shaders_.collect();
-    return allocate_pool(batch, error) && buffers.upload(batch.plan, cb, error);
+    if (!init_constants(error) || !allocate_pool(batch, error) || !buffers.upload(batch.plan, cb, error)) { return false; }
+    if (batch.counter_slices) {
+        const VkDeviceSize bytes = VkDeviceSize(batch.counter_slices) * 2 * kMaxXfbStreams * sizeof(uint32_t);
+        batch.counters = buffers.scratch(batch.plan, bytes, error);
+        if (!batch.counters) { return false; }
+        vk_->cmdFillBuffer(cb, batch.counters->buffer, 0, bytes, 0);
+        memory_barrier(*vk_, cb);
+    }
+    return hoist_uploads(batch, cb, error);
 }
 
 bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const DecodedStream& stream,
                      DecodedListRange list, std::string& error) {
-    PushState push;
+    record_.shadow.invalidate_graphics();
+    struct Close {
+        RecordContext& ctx;
+        const VulkanLoader& vk;
+        VkCommandBuffer cb;
+        ~Close() { ctx.barrier(vk, cb); }
+    } close{record_, *vk_, cb};
     const VkRecordContext context{cb, vk_->commands};
     Op op;
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
         compact.expand(stream, op);
         if (no_work(state, op)) { continue; }
         if (compact.work_index == kNoWorkIndex) {
-            // The pipeline re-emits all draw state for viewport zero. Avoid multiViewport state on single-view devices.
-            if ((op.code == kNvnOpSetViewport && std::get<Viewport>(op.value).index) ||
-                (op.code == kNvnOpSetDepthRange && std::get<DepthRange>(op.value).index) ||
-                (op.code == kNvnOpSetScissor && std::get<Scissor>(op.value).index)) {
+            if (op.code != kNvnOpBarrier) {
                 update_queue_state(state, op);
                 continue;
             }
+            record_.barrier(*vk_, cb);
             const auto result = record_command_list(context, state, &op, 1, false);
             if (result.code == VkRecordResultCode::Ok) { continue; }
             error = result.error;
@@ -262,10 +321,19 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             if (op.code == kNvnOpTransformFeedback) {
                 if (record_feedback(batch, cb, work, std::get<TransformFeedback>(op.value), error)) { continue; }
             } else if (buffer_op(op.code)) {
-                if (record_buffer_op(op, work.buffer, buffers, batch.plan, *vk_, cb, error)) { continue; }
+                record_.barrier(*vk_, cb);
+                if (record_buffer_op(op, work.buffer, buffers, batch.plan, *vk_, cb, error)) {
+                    Span src;
+                    if (const auto* copy = std::get_if<CopyBuffer>(&op.value)) {
+                        src = {copy->src, work.buffer.dst.size};
+                    }
+                    record_.transfer(work.buffer.dst, src);
+                    continue;
+                }
             } else if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
+                record_.barrier(*vk_, cb);
                 if (transfer(batch, work, cb, op, error)) { continue; }
-            } else if (render(batch, work, cb, state, op, push, error)) {
+            } else if (render(batch, work, cb, state, op, error)) {
                 continue;
             }
         }
@@ -278,10 +346,15 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
 
 void Backend::finish(Batch& batch, bool submitted) {
     textures_.finish_recording(submitted);
-    if (!submitted) {
-        for (auto& [image, layout] : batch.layouts) { image->layout = std::move(layout); }
+    if (!submitted && batch.recording_started) {
+        for (auto it = batch.layout_rollback.rbegin(); it != batch.layout_rollback.rend(); ++it) {
+            it->first->layout = std::move(it->second);
+        }
+        feedback_counters_ = batch.previous_counters;
+        counter_offset_ = batch.previous_offset;
     }
-    batch.layouts.clear();
+    batch.layout_rollback.clear();
+    sets_.clear();
     buffers.finish(batch.plan, submitted);
 }
 

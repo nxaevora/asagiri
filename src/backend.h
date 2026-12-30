@@ -7,11 +7,12 @@
 #include "texture_cache.h"
 
 #include <algorithm>
-#include <span>
 #include <condition_variable>
+#include <exception>
 #include <functional>
 #include <list>
 #include <set>
+#include <span>
 
 namespace asagiri_res {
 
@@ -91,6 +92,7 @@ struct Work {
     Slice<Stage> stages;
     StagingSlice indices;
     uint32_t feedback_mask = 0;
+    bool storage = false, buffer_writer = false;
 };
 
 struct Batch {
@@ -119,13 +121,26 @@ struct Batch {
     std::vector<Sample> indexed_samples;
     std::vector<UploadLevel> upload_levels;
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
-    StagingSlice zero, rs, smap;
-    StagingSlice scale_modes[2];
+    uint32_t counter_slices = 0;
+    Buffer counters, previous_counters;
+    VkDeviceSize previous_offset = 0;
+    bool recording_started = false;
+    VkDeviceSize counter_cursor = 0;
     std::vector<Image> images;
     std::set<TextureImage*> storage_images;
     std::vector<VkBufferView> texel_views;
     std::vector<Sampler> samplers;
-    std::map<TextureImage*, ImageLayoutTracker> layouts;
+    std::vector<std::pair<TextureImage*, ImageLayoutTracker>> layout_rollback;
+    void pin(const Image& image) {
+        if (image->pinned_serial == plan.serial) { return; }
+        images.push_back(image);
+        image->pinned_serial = plan.serial;
+    }
+    void pin(const Sampler& sampler) {
+        if (sampler->pinned_serial == plan.serial) { return; }
+        samplers.push_back(sampler);
+        sampler->pinned_serial = plan.serial;
+    }
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
@@ -142,6 +157,35 @@ struct Batch {
     std::condition_variable cv;
     bool recorded = false;
     std::string error;
+};
+
+class DescriptorSetCache {
+    struct Entry {
+        uint64_t hash;
+        size_t offset, length;
+        VkDescriptorSet set;
+    };
+    std::vector<Entry> slots_;
+    std::vector<uint8_t> arena_, key_;
+    size_t used_ = 0;
+    void grow();
+public:
+    void clear();
+    bool resolve(const VulkanLoader&, VkDevice, const VkDescriptorSetAllocateInfo&,
+                 std::span<VkWriteDescriptorSet>, VkDescriptorSet&, std::string&);
+};
+
+struct RecordContext {
+    asagiri_vk::RenderPassController pass;
+    asagiri_vk::RecordedStateShadow shadow;
+    std::vector<Span> written, read;
+    VkPipelineStageFlags sources = 0;
+    VkAccessFlags writes = 0;
+    bool storage_written = false, counters_written = false;
+
+    void barrier(const VulkanLoader&, VkCommandBuffer);
+    void transfer(Span dst, Span src);
+    void access(Batch&, Work&, const State&, const asagiri_op::Draw*, const VulkanLoader&, VkCommandBuffer);
 };
 
 class Backend {
@@ -183,6 +227,16 @@ private:
     asagiri_vk::ShaderCache shaders_;
     asagiri_vk::ShaderRef scale_shader_;
     Buffer feedback_counters_;
+    VkDeviceSize counter_offset_ = 0;
+    RecordContext record_;
+    DescriptorSetCache sets_;
+    std::vector<VkWriteDescriptorSet> writes_;
+    std::vector<VkBufferView> texels_;
+    std::vector<VkDescriptorImageInfo> colors_, shadows_;
+    VkBuffer constants_{};
+    VkDeviceMemory constants_memory_{};
+    bool init_constants(std::string& error);
+    bool hoist_uploads(Batch&, VkCommandBuffer, std::string&);
     asagiri_vk::GraphicsPipelineCache pipelines_;
     std::mutex present_mutex_;
     std::list<Present> presents_;
@@ -193,7 +247,6 @@ private:
     bool prepare_capture(Batch&, Work&, const State&, std::string&);
     bool record_feedback(Batch&, VkCommandBuffer, const Work&, const asagiri_op::TransformFeedback&, std::string&);
     bool capture_draw(VkCommandBuffer, State&, const Op&, uint32_t mask, std::string&);
-    void feedback_barrier(VkCommandBuffer);
     bool prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
                         const asagiri_vk::BufferBinding& binding, std::string& error);
     bool scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
@@ -216,7 +269,7 @@ private:
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  VkDescriptorImageInfo& out, std::string& error);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
-                asagiri_vk::PushState& push, std::string& error);
+                std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
     Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error);
     bool move(Batch& batch, VkCommandBuffer cb, const Image& image, const ImageViewKey& view,

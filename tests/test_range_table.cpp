@@ -33,6 +33,8 @@ extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t
                                        asagiri_vulkan_handle* writer_fence, asagiri_vulkan_handle* device_buffer,
                                        uint64_t* device_offset);
 
+VkViewport asagiri_test_viewport(asagiri* instance);
+
 namespace {
 
 constexpr uint64_t kBaseAddress = 0x100000;
@@ -914,8 +916,10 @@ void test_submission_snapshots() {
     {
         std::lock_guard<std::mutex> lock(g_loader_state.mutex);
         const auto& calls = g_loader_state.viewports;
-        expect_true("recorder combines NVN state across lists", calls.size() == 1 && calls[0].width == 1280.0f &&
-                    calls[0].height == -720.0f && calls[0].minDepth == 0.25f && calls[0].maxDepth == 0.75f);
+        expect_true("defer viewport until a draw", calls.empty());
+        const auto vp = asagiri_test_viewport(instance);
+        expect_true("recorder combines NVN state across lists", vp.width == 1280.0f &&
+                    vp.height == -720.0f && vp.minDepth == 0.25f && vp.maxDepth == 0.75f);
         g_loader_state.waited_fences.clear();
         g_loader_state.pause_first_wait = true;
     }

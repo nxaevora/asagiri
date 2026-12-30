@@ -256,7 +256,7 @@ bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& o
         // GENERAL alone cannot legalize overlapping copy regions. Pin a snapshot through the batch fence.
         auto snapshot = textures_.create_private(desc(copy.src), error);
         if (!snapshot) { return false; }
-        batch.images.push_back(snapshot);
+        batch.pin(snapshot);
         if (!move(batch, cb, snapshot, from.view, kDst, error) ||
             !copy_region(*vk_, cb, *src, from, *snapshot, from, 0, error) ||
             !move(batch, cb, snapshot, from.view, kSrc, error)) { return false; }

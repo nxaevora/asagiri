@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "render_fixture.h"
+#include "record_counts.h"
 #include "sparse_shaders.h"
 #include "village_shaders.h"
 
@@ -188,15 +189,17 @@ bool resolve_pixels(Fixture& f, uint32_t program, const asagiri_shader& fragment
     f.shaders[1] = fragment;
     Commands resolve;
     resolve.program(f, program);
-    resolve.targets({kDisplay}, false);
+    resolve.targets({kDisplay}, true);
     resolve.depth_state(false, false);
     resolve.scissor(0, kWidth);
     // A skipped second draw must not inherit the first resolve's pixels.
     resolve.append(kNvnOpClearColor, {0, 15, 0, 0, 0, 0});
     resolve.append(kNvnOpSetTexturePool, {kPool, 0, 1, 0});
     for (uint32_t i = 0; i < 3; ++i) { resolve.append(kNvnOpBindTexture, {1, i, i + 1, 0, 0, 0}); }
-    resolve.draw();
-    return f.submit(resolve.list, kDisplay);
+    for (unsigned i = 0; i < 5; ++i) { resolve.draw(); }
+    counts = {};
+    return f.submit(resolve.list, kDisplay) && counts.begin == 2 && counts.end == 2 &&
+           counts.read_only == 1 && counts.in_pass_barriers == 0;
 }
 
 bool verify(const Fixture& f) {
@@ -227,6 +230,7 @@ int main() {
     Fixture f;
     if (!f.init()) { return 1; }
     setup(f);
+    observe(f.instance);
     if (!draw(f) || !resolve_pixels(f, 0x9000, shader(kResolveFragment, kResolveFs)) || !verify(f)) { return 1; }
     // Only binding 34 should change type, though bindings 35 and 36 share its original float image type.
     return resolve_pixels(f, 0xb000, shader(kResolveFloatFragment, kResolveFs)) && verify(f) ? 0 : 1;

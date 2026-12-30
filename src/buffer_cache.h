@@ -13,6 +13,7 @@
 namespace asagiri_res {
 
 struct DeviceBuffer {
+    uint64_t pinned_serial = 0;
     VkDevice device{};
     const VulkanLoader* vk = nullptr;
     DeviceMemoryAllocator* allocator = nullptr;
@@ -64,6 +65,11 @@ struct BufferPlan {
     std::vector<Buffer> original;
     bool migrated = false;
 
+    void pin(const Buffer& buffer) {
+        if (serial && buffer->pinned_serial == serial) { return; }
+        pins.push_back(buffer);
+        buffer->pinned_serial = serial;
+    }
     bool request(Span span, std::string& error);
     bool write(Span span, std::string& error);
 };

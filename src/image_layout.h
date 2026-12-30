@@ -36,6 +36,8 @@ public:
     // The consumer has finished using the acquired subresource. Adopt its final layout without recording a command.
     bool set_external_layout(uint32_t mip, uint32_t layer, VkImageLayout layout);
 
+    bool needs_update(VkImageAspectFlags aspect, uint32_t mip, uint32_t levels, uint32_t layer, uint32_t layers,
+                      VkImageLayout layout, VkPipelineStageFlags stage, VkAccessFlags access) const noexcept;
     bool uniform() const { return per_sub_.empty(); }
     const SubresourceState* state(uint32_t mip, uint32_t layer) const;
 

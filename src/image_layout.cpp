@@ -117,6 +117,20 @@ bool ImageLayoutTracker::set_external_layout(uint32_t mip, uint32_t layer, VkIma
     return true;
 }
 
+bool ImageLayoutTracker::needs_update(VkImageAspectFlags aspect, uint32_t mip, uint32_t levels,
+                                      uint32_t layer, uint32_t layers, VkImageLayout layout,
+                                      VkPipelineStageFlags stage, VkAccessFlags access) const noexcept {
+    const SubresourceState next{layout, stage, access};
+    if (!stage || !valid({aspect, mip, levels, layer, layers}, layout) || (access & kWriteAccessMask)) { return true; }
+    if (uniform()) { return uniform_state_ != next; }
+    for (uint32_t m = mip; m < mip + levels; ++m) {
+        for (uint32_t l = layer; l < layer + layers; ++l) {
+            if (*state(m, l) != next) { return true; }
+        }
+    }
+    return false;
+}
+
 bool ImageLayoutTracker::transition(VkCommandBuffer cb, PFN_vkCmdPipelineBarrier barrier_fn, VkImage image,
                                     VkImageAspectFlags aspect, uint32_t base_mip, uint32_t mip_count,
                                     uint32_t base_layer, uint32_t layer_count, VkImageLayout new_layout,

@@ -6,6 +6,7 @@
 #include "vulkan_loader.h"
 
 #include <array>
+#include <atomic>
 #include <compare>
 #include <map>
 #include <memory>
@@ -37,6 +38,7 @@ struct InterfaceKey {
 };
 
 struct CachedShader {
+    uint64_t uid = 0;
     ShaderKey key;
     StageBindingMeta bindings;
     std::vector<uint32_t> spirv;
@@ -126,6 +128,7 @@ private:
     void destroy_module(CachedShader& shader);
 
     std::mutex mutex_;
+    std::atomic<uint64_t> next_uid_{1}; // Capture and specialization run on different threads.
     ShaderSnapshot live_;
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;

@@ -273,20 +273,47 @@ bool Backend::upload_image(Batch& batch, VkCommandBuffer cb, const Image& image,
                            std::span<const UploadLevel> upload, std::string& error) {
     if (!image) { return fail(error, "missing upload destination"); }
     if (upload.empty()) { return true; }
-    batch.images.push_back(image);
+    batch.pin(image);
     return record_upload(*vk_, cb, image, upload, 0, [&](const ImageViewKey& key) {
         return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
     }, error);
 }
 
+bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error) {
+    for (auto& [words, levels] : batch.uploads) {
+        const auto tic = decode_tic(words.data());
+        if (batch.was_rendered(tic.gva)) { continue; }
+        uint32_t layer = 0;
+        auto image = textures_.resolve(tic, layer, error);
+        if (!image) { return false; }
+        batch.pin(image);
+        auto transfer = [&](const ImageViewKey& key) {
+            return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
+        };
+        if (!record_upload(*vk_, cb, image, *levels, layer, transfer, error)) { return false; }
+        auto key = sampled_range(tic, layer, image->levels);
+        key.aspect = image->format.aspect;
+        if (!move(batch, cb, image, key, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, error)) { return false; }
+        levels->clear();
+    }
+    return true;
+}
+
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                       VkDescriptorImageInfo& out, std::string& error) {
     const auto& tic = sample.tic;
-    if (!tic.gva || !tic.tic0) { return textures_.null_sampled(cb, sample.type, sample.shadow, out, error); }
+    if (!tic.gva || !tic.tic0) {
+        auto image = textures_.fallback(sample.shadow ? FormatKind::Depth : FormatKind::Unorm, sample.type, error);
+        if (!image) { return false; }
+        if (image->layout.state(0, 0)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+            record_.pass.end(*vk_, cb);
+        }
+        return textures_.null_sampled(cb, sample.type, sample.shadow, out, error);
+    }
     uint32_t base_layer = 0;
     auto image = textures_.resolve(tic, base_layer, error);
     if (!image) { return false; }
-    batch.images.push_back(image);
+    batch.pin(image);
     if (sample.upload) {
         auto transfer = [&](const ImageViewKey& key) {
             return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
@@ -315,7 +342,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     if (!view) { return false; }
     auto sampler = textures_.sampler(sample.sampler, error);
     if (!sampler) { return false; }
-    batch.samplers.push_back(sampler);
+    batch.pin(sampler);
     // A sampled descriptor can share a resource with a storage descriptor in the same draw.
     const auto layout = batch.storage_images.contains(image.get()) ? VK_IMAGE_LAYOUT_GENERAL :
                         image == depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL

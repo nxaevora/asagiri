@@ -68,11 +68,6 @@ bool Backend::prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& la
     if (!buffers.stage(batch.plan, {binding.addr, binding.size}, "vertex", callbacks_, user_, error)) { return false; }
     for (uint32_t mode = 0; mode < 2; ++mode) {
         if (!convert[mode]) { continue; }
-        auto& param = batch.scale_modes[mode];
-        if (!param.valid()) {
-            if (!staging.allocate(batch.plan.serial, 16, 256, param, error)) { return false; }
-            std::memcpy(param.mapped, &mode, sizeof(mode));
-        }
         const auto chunks = static_cast<uint32_t>(1 + (binding.size - 1) / kScaleChunk);
         batch.sets += chunks;
         batch.count(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) += chunks;
@@ -84,6 +79,7 @@ bool Backend::prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& la
 bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
                            VkBuffer& vertex, VkDeviceSize& offset, std::string& error) {
     using namespace asagiri_vk;
+    record_.pass.end(*vk_, cb);
     if (!scale_shader_) {
         auto shader = std::make_shared<CachedShader>();
         shader->key.stage = 5;
@@ -108,7 +104,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
     vk_->cmdCopyBuffer(cb, vertex, scratch->buffer, 1, &copy);
     memory_barrier(*vk_, cb);
     vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    const auto& mode = batch.scale_modes[scale == VertexScale::Signed];
+    const VkDeviceSize mode = scale == VertexScale::Signed ? 66304 : 66048;
     for (VkDeviceSize base = 0; base < size; base += kScaleChunk) {
         const VkDeviceSize bytes = std::min(kScaleChunk, size - base);
         VkDescriptorSetAllocateInfo alloc{};
@@ -121,7 +117,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
             error = "vertex conversion descriptor allocation failed";
             return false;
         }
-        const VkDescriptorBufferInfo info[] = {{scratch->buffer, base, bytes}, {mode.buffer, mode.offset, mode.size}};
+        const VkDescriptorBufferInfo info[] = {{scratch->buffer, base, bytes}, {constants_, mode, 16}};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i = 0; i < 2; ++i) {
             auto& write = writes[i];

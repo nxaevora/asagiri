@@ -202,7 +202,6 @@ bool record_buffer_op(const DecodedOp& op, BufferOp& data, BufferCache& cache, B
     const auto dst = cache.resolve(data.dst);
     if (!dst) { return fail(error, "missing buffer operation destination"); }
     const auto offset = data.dst.address - dst->start;
-    memory_barrier(vk, cb);
     if (op.code == kNvnOpCopyBuffer) {
         const auto& c = std::get<CopyBuffer>(op.value);
         const auto src = cache.resolve({c.src, size});
@@ -232,7 +231,6 @@ bool record_buffer_op(const DecodedOp& op, BufferOp& data, BufferCache& cache, B
             vk.cmdUpdateBuffer(cb, dst->buffer, offset, size, words);
         }
     }
-    memory_barrier(vk, cb);
     return true;
 }
 

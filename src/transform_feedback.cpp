@@ -42,6 +42,7 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
     auto& control = work.buffer;
     switch (op.kind) {
         case kBegin: {
+            ++batch.counter_slices;
             candidate.capturing = candidate.feedback_initialized = true;
             if (!op.address) { return true; }
             // The begin macro stores stream zero's stride in word zero. The shader decorations
@@ -65,6 +66,7 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
             if (!candidate.feedback_initialized) { return fail(error, "missing transform feedback begin"); }
             return batch.plan.write(control.dst, error);
         case kResume:
+            if (op.address) { ++batch.counter_slices; }
             if (!op.address && !candidate.feedback_initialized) {
                 return fail(error, "missing transform feedback counters");
             }
@@ -96,27 +98,31 @@ bool Backend::prepare_capture(Batch& batch, Work& work, const State& state, std:
 
 bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work, const TransformFeedback& op,
                               std::string& error) {
-    if (!feedback_counters_) {
-        // The logical NVN queue outlives command buffers and submission fences. Use its own
-        // counters, with a separate scratch word per inactive slot for sparse bindings.
-        feedback_counters_ = buffers.scratch(batch.plan, 2 * kCounts, error);
-        if (!feedback_counters_) { return false; }
+    // Independent captures use disjoint counter words. A resume continues the previous slice,
+    // even when a queue submission boundary separates the pause from the resume.
+    if (op.kind == kBegin || (op.kind == kResume && op.address)) {
+        feedback_counters_ = batch.counters;
+        counter_offset_ = batch.counter_cursor;
+        batch.counter_cursor += 2 * kCounts;
+        record_.counters_written = false;
     }
+    if (!op.address) { return true; }
+    if (!feedback_counters_) { return fail(error, "missing transform feedback counters"); }
+    batch.plan.pin(feedback_counters_);
+    record_.barrier(*vk_, cb);
     const auto counters = feedback_counters_->buffer;
     const auto span = work.buffer.dst;
-    if (!span.size && op.kind != kBegin) { return true; }
-    const auto control = span.size ? buffers.resolve(span) : Buffer{};
-    if (span.size && !control) { return fail(error, "missing transform feedback control buffer"); }
-    const auto offset = control ? span.address - control->start : 0;
+    const auto control = buffers.resolve(span);
+    if (!control) { return fail(error, "missing transform feedback control buffer"); }
+    const auto offset = span.address - control->start;
     memory_barrier(*vk_, cb);
     if (op.kind == kBegin) {
-        vk_->cmdFillBuffer(cb, counters, 0, kCounts, 0);
-        if (control) { vk_->cmdUpdateBuffer(cb, control->buffer, offset, kWord, work.buffer.words); }
+        vk_->cmdUpdateBuffer(cb, control->buffer, offset, kWord, work.buffer.words);
     } else if (op.kind == kResume) {
-        const VkBufferCopy region{offset, 0, kCounts};
+        const VkBufferCopy region{offset, counter_offset_, kCounts};
         vk_->cmdCopyBuffer(cb, control->buffer, counters, 1, &region);
     } else {
-        const VkBufferCopy region{0, offset, kCounts};
+        const VkBufferCopy region{counter_offset_, offset, kCounts};
         vk_->cmdCopyBuffer(cb, counters, control->buffer, 1, &region);
     }
     memory_barrier(*vk_, cb);
@@ -130,7 +136,7 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
     for (uint32_t slot = 0; slot < count; ++slot) {
         if (mask & (1u << slot)) { continue; }
         outputs[slot] = feedback_counters_->buffer;
-        offsets[slot] = kCounts + slot * kWord;
+        offsets[slot] = counter_offset_ + kCounts + slot * kWord;
         sizes[slot] = kWord;
     }
     for (unsigned bits = mask & state.bindings.xfb_mask; bits; bits &= bits - 1) {
@@ -142,10 +148,9 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
         offsets[slot] = b.addr - dst->start;
         sizes[slot] = b.size;
         counters[slot] = feedback_counters_->buffer;
-        counter_offsets[slot] = slot * kWord;
+        counter_offsets[slot] = counter_offset_ + slot * kWord;
     }
-    // Each draw has a separate dynamic rendering scope. End inside it, then resume from
-    // the GPU byte counts for the next draw, even across lists and submissions.
+    // Pause inside the pass so another draw can resume from the GPU byte counts.
     vk_->cmdBindTransformFeedbackBuffersEXT(cb, 0, count, outputs, offsets, sizes);
     vk_->cmdBeginTransformFeedbackEXT(cb, 0, count, counters, counter_offsets);
     const auto result = asagiri_vk::record_command_list({cb, vk_->commands}, state, &op, 1);
@@ -153,22 +158,6 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
     if (result.code == asagiri_vk::VkRecordResultCode::Ok) { return true; }
     error = result.error;
     return false;
-}
-
-void Backend::feedback_barrier(VkCommandBuffer cb) {
-    VkMemoryBarrier barrier{};
-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    barrier.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
-                            VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-    barrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                            VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
-                            VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT |
-                            VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
-    vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
-                            VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
-                            0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
 } // namespace asagiri_res

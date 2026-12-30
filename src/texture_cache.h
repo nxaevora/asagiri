@@ -35,6 +35,7 @@ struct ImageViewKey {
 ImageViewKey sampled_range(const asagiri_tex::DecodedTic& tic, uint32_t base_layer, uint32_t levels);
 
 struct TextureImage {
+    uint64_t pinned_serial = 0, touched_serial = 0; // Recorder only.
     TextureImage() = default;
     ~TextureImage();
     TextureImage(const TextureImage&) = delete;
@@ -60,6 +61,7 @@ private:
 };
 
 struct TextureSampler {
+    uint64_t pinned_serial = 0;
     TextureSampler() = default;
     ~TextureSampler();
     TextureSampler(const TextureSampler&) = delete;

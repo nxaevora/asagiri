@@ -114,6 +114,7 @@ struct TestContext {
     uint32_t queueFamily = 0;
     bool transformFeedback = false;
     bool depthBiasClamp = false;
+    bool vertexStores = false;
 };
 
 inline bool queryOptionalFeatures(TestContext& ctx, std::string& error) {
@@ -141,6 +142,7 @@ inline bool queryOptionalFeatures(TestContext& ctx, std::string& error) {
     ctx.vk.getPhysicalDeviceFeatures2(ctx.physicalDevice, &available);
     ctx.transformFeedback = feedback.transformFeedback;
     ctx.depthBiasClamp = available.features.depthBiasClamp;
+    ctx.vertexStores = available.features.vertexPipelineStoresAndAtomics;
     return true;
 }
 
@@ -221,6 +223,7 @@ inline bool createTestContext(TestContext& ctx, std::string& error) {
     VkPhysicalDeviceFeatures core{};
     core.independentBlend = VK_TRUE;
     core.depthBiasClamp = ctx.depthBiasClamp;
+    core.vertexPipelineStoresAndAtomics = ctx.vertexStores;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback{};
     const char* extension = VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME;
     if (ctx.transformFeedback) {

@@ -227,7 +227,9 @@ void pin_and_layout() {
     f.cache.collect();
     check(f.modules == 1, "last snapshot retirement");
     f.words[3] = 7;
-    check(f.capture(0) != stages[0] && f.queries == 3, "recapture after change");
+    const auto fresh = f.capture(0);
+    check(stages[0]->uid && fresh->uid > stages[0]->uid && fresh != stages[0] && f.queries == 3,
+          "recapture after change assigns a new shader identity");
     stages = {};
     f.cache.collect();
     check(!f.modules, "deferred module destruction");

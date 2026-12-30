@@ -1,12 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "guest_memory.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstring>
 
 namespace asagiri_res {
+
+void DescriptorSetCache::clear() {
+    if (used_) { std::fill(slots_.begin(), slots_.end(), Entry{}); }
+    arena_.clear();
+    used_ = 0;
+}
+
+void DescriptorSetCache::grow() {
+    std::vector<Entry> table(std::max<size_t>(4096, slots_.size() * 2));
+    const size_t mask = table.size() - 1;
+    for (const auto& entry : slots_) {
+        if (!entry.set) { continue; }
+        size_t i = entry.hash & mask;
+        while (table[i].set) { i = (i + 1) & mask; }
+        table[i] = entry;
+    }
+    slots_.swap(table);
+}
+
+bool DescriptorSetCache::resolve(const VulkanLoader& vk, VkDevice device, const VkDescriptorSetAllocateInfo& alloc,
+                                 std::span<VkWriteDescriptorSet> writes, VkDescriptorSet& set, std::string& error) {
+    // Serialize values only. Neither stack pointers nor struct padding identify a binding.
+    key_.clear();
+    auto append = [&](const auto& value) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&value);
+        key_.insert(key_.end(), p, p + sizeof(value));
+    };
+    append(*alloc.pSetLayouts);
+    append(static_cast<uint32_t>(writes.size()));
+    uint32_t total = 0;
+    for (const auto& w : writes) { total += w.descriptorCount; }
+    append(total);
+    for (const auto& w : writes) {
+        append(w.dstBinding);
+        append(w.descriptorType);
+        append(w.descriptorCount);
+        for (uint32_t i = 0; i < w.descriptorCount; ++i) {
+            if (w.pBufferInfo) {
+                append(w.pBufferInfo[i].buffer);
+                append(w.pBufferInfo[i].offset);
+                append(w.pBufferInfo[i].range);
+            } else if (w.pImageInfo) {
+                append(w.pImageInfo[i].sampler);
+                append(w.pImageInfo[i].imageView);
+                append(w.pImageInfo[i].imageLayout);
+            } else {
+                append(w.pTexelBufferView[i]);
+            }
+        }
+    }
+    if (used_ * 2 >= slots_.size()) { grow(); }
+    const auto hash = asagiri_mem::hash_bytes_128(key_.data(), key_.size()).lo;
+    const size_t mask = slots_.size() - 1;
+    size_t i = hash & mask;
+    while (slots_[i].set) {
+        const auto& entry = slots_[i];
+        if (entry.hash == hash && entry.length == key_.size() &&
+            !std::memcmp(arena_.data() + entry.offset, key_.data(), key_.size())) {
+            set = entry.set;
+            return true;
+        }
+        i = (i + 1) & mask;
+    }
+    if (vk.allocateDescriptorSets(device, &alloc, &set) != VK_SUCCESS) {
+        error = "vkAllocateDescriptorSets failed";
+        return false;
+    }
+    for (auto& w : writes) { w.dstSet = set; }
+    vk.updateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    const auto offset = arena_.size();
+    arena_.insert(arena_.end(), key_.begin(), key_.end());
+    slots_[i] = {hash, offset, key_.size(), set};
+    ++used_;
+    return true;
+}
+
 namespace {
 constexpr uint32_t kSharedBinding = 1u << 22;
 constexpr uint32_t kRs = 106, kFmt = 107, kSmap = 108;
@@ -142,20 +219,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 return false;
             }
         } else if (entry.kind == ASAGIRI_BINDING_AUX) {
-            if (entry.binding == kRs) {
-                if (!batch.rs.valid()) {
-                    if (!allocate(32, batch.rs)) { return false; }
-                    const float rs[] = {1.f, 1.f, 1.f, 0.f};
-                    std::memcpy(batch.rs.mapped, rs, sizeof(rs));
-                }
-                dst.host = host_info(batch.rs, 32);
-            } else if (entry.binding == kSmap) {
-                if (!batch.smap.valid()) {
-                    if (!allocate(256, batch.smap)) { return false; }
-                    std::memset(batch.smap.mapped, 0xff, 16 * sizeof(uint32_t));
-                }
-                dst.host = host_info(batch.smap, 256);
-            } else if (entry.binding == kFmt) {
+            if (entry.binding == kRs || entry.binding == kSmap) { continue; }
+            if (entry.binding == kFmt) {
                 if (!allocate(320 * sizeof(uint32_t), formats)) { return false; }
                 dst.host = host_info(formats, formats.size);
             } else {
@@ -183,8 +248,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             const auto& tic = dst.sample.tic;
             if (entry.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
                 if (!prepare_texel(batch, dst, tic, flags, error)) { return false; }
+                work.buffer_writer |= dst.device.valid();
                 continue;
             }
+            work.storage = true;
             if (tic.gva && tic.tic0) { batch.mark_rendered(tic.gva); }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
@@ -222,8 +289,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             std::memcpy(formats.mapped + (8 + slot) * 16, &cls, 4);
             std::memcpy(formats.mapped + (48 + slot) * 16, &bytes, 4);
         }
-        if (entry.kind == ASAGIRI_BINDING_SSBO && (entry.aux_flags & 1) && span.size &&
-            !batch.plan.write(span, error)) { return false; }
+        if (entry.kind == ASAGIRI_BINDING_SSBO && (entry.aux_flags & 1) && span.size) {
+            work.buffer_writer = true;
+            if (!batch.plan.write(span, error)) { return false; }
+        }
     }
     return true;
 }
@@ -267,14 +336,15 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         alloc.descriptorSetCount = 1;
         alloc.pSetLayouts = &stage.shader->set_layout;
         VkDescriptorSet set{};
-        if (vk_->allocateDescriptorSets(device_, &alloc, &set) != VK_SUCCESS) {
-            error = "vkAllocateDescriptorSets failed";
-            return false;
-        }
-        std::vector<VkWriteDescriptorSet> writes;
+        auto& writes = writes_;
+        auto& texels = texels_;
+        auto& colors = colors_;
+        auto& shadows = shadows_;
+        writes.clear();
         writes.reserve(meta.entries.size());
-        std::vector<VkBufferView> texels(meta.entries.size());
-        std::vector<VkDescriptorImageInfo> colors, shadows;
+        texels.resize(meta.entries.size());
+        colors.clear();
+        shadows.clear();
         if (!bind_indexed(batch, stage, cb, depth, read_only, colors, shadows, error)) { return false; }
         for (size_t i = 0; i < meta.entries.size(); ++i) {
             const auto& e = meta.entries[i];
@@ -299,6 +369,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 if (!sampled(batch, cb, binding.sample, depth, read_only, binding.image, error)) { return false; }
                 write.pImageInfo = &binding.image;
             } else {
+                if (e.kind == ASAGIRI_BINDING_AUX) {
+                    if (e.binding == kRs) { binding.host = {constants_, 65536, 32}; }
+                    if (e.binding == kSmap) { binding.host = {constants_, 65792, 256}; }
+                }
                 const auto span = binding.device;
                 if (span.size) {
                     auto buffer = buffers.resolve(span);
@@ -309,6 +383,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                         const uint32_t bytes = std::clamp((e.source_offset + 15u) & ~15u, 16u, 65536u);
                         auto aligned = buffers.scratch(batch.plan, bytes, error);
                         if (!aligned) { return false; }
+                        record_.pass.end(*vk_, cb);
                         memory_barrier(*vk_, cb);
                         if (span.size < bytes) {
                             vk_->cmdFillBuffer(cb, aligned->buffer, 0, bytes, 0);
@@ -323,7 +398,17 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 write.pBufferInfo = &binding.host;
             }
         }
-        vk_->updateDescriptorSets(device_, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        if (!sets_.resolve(*vk_, device_, alloc, writes, set, error)) { return false; }
+        if (!compute) {
+            auto& shadow = record_.shadow;
+            if (shadow.set_layout != layout) {
+                shadow.set_layout = layout;
+                std::fill_n(shadow.sets, 5, VK_NULL_HANDLE);
+            }
+            auto& bound = shadow.sets[meta.header.descriptor_set];
+            if (bound == set) { continue; }
+            bound = set;
+        }
         const auto point = compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
         vk_->cmdBindDescriptorSets(cb, point, layout, meta.header.descriptor_set, 1, &set, 0, nullptr);
     }

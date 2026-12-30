@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "render_fixture.h"
+#include "record_counts.h"
 
 #include <bit>
 
@@ -77,9 +78,14 @@ int main() {
     auto masked = clear(3);
     masked[5] = 1;
     rejected.insert(rejected.end(), masked.begin(), masked.end());
+    render_test::observe(f.instance);
     if (f.submit(rejected, kAddress)) { return 9; }
     if (f.frame == f.serial || f.done == f.serial) { return 10; }
-    if (!f.submit({}, kAddress) || !matches(f, 6)) { return 11; }
+    if (render_test::counts.begin != 1 || render_test::counts.end != 1) { return 13; }
+    // The previous successful present left the source in TRANSFER_SRC. A leaked
+    // COLOR_ATTACHMENT layout would cause a spurious transition on this retry.
+    render_test::counts = {};
+    if (!f.submit({}, kAddress) || !matches(f, 6) || render_test::counts.from_color) { return 11; }
     const asagiri_range write{sizeof(write), ASAGIRI_INTERFACE_VERSION, kGva + 1, 1};
     if (asagiri_range_need_write(f.instance, &write) != ASAGIRI_RESULT_OK ||
         !f.submit({}, kAddress) || !matches(f, 7)) { return 7; }
