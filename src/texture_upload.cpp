@@ -171,7 +171,7 @@ bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, std::ve
 }
 
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
-                              std::string& error) {
+                              std::string& error, bool storage) {
     sample = {};
     sample.type = shader_view_type(flags);
     sample.shadow = flags & (1u << 19);
@@ -196,7 +196,9 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     sample.tic = decode_tic(tic.data());
     const auto& t = sample.tic;
     if (!t.tic0 || !t.gva) { return true; }
-    if (!entry(state.bindings.sampler_pool, ASAGIRI_POOL_SAMPLER, handle >> 20, tsc)) { return false; }
+    // Storage descriptors have a TIC but no sampler. Buffer TICs use a VkBufferView instead of an image.
+    if (storage && t.header_version == 0 && t.tex_type == 6) { return true; }
+    if (!storage && !entry(state.bindings.sampler_pool, ASAGIRI_POOL_SAMPLER, handle >> 20, tsc)) { return false; }
     sample.type = tic_view_type(t.tex_type);
     const auto format = map_tic_format(t.tic0, t.srgb, true);
     if (sample.type == VK_IMAGE_VIEW_TYPE_MAX_ENUM || t.header_version < 2 || t.header_version > 4 ||
@@ -312,7 +314,9 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     auto sampler = textures_.sampler(sample.sampler, error);
     if (!sampler) { return false; }
     batch.samplers.push_back(sampler);
-    const auto layout = image == depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+    // A sampled descriptor can share a resource with a storage descriptor in the same draw.
+    const auto layout = batch.storage_images.contains(image.get()) ? VK_IMAGE_LAYOUT_GENERAL :
+                        image == depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (image == depth) { read_only = true; }
     if (!move(batch, cb, image, key, layout, error)) { return false; }

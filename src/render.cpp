@@ -119,6 +119,10 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         if (!batch.plan.writes.empty()) { memory_barrier(*vk_, cb); }
     }
     for (uint32_t i = 0; i < targets.color_count; ++i) {
+        if (draw && batch.storage_images.contains(images[i].get())) {
+            error = "simultaneous storage and color attachment writes";
+            return false;
+        }
         if (images[i] && !move(batch, cb, images[i], views[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error)) {
             return false;
         }

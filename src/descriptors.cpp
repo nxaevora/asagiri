@@ -7,6 +7,9 @@
 
 namespace asagiri_res {
 namespace {
+constexpr uint32_t kSharedBinding = 1u << 22;
+constexpr uint32_t kRs = 106, kFmt = 107, kSmap = 108;
+constexpr uint32_t kArray = 117, kFuncs = 118, kDepth = 119, kMap = 120;
 constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0x310};
 
 Span binding(const State& state, uint32_t stage, uint32_t kind, uint32_t slot) {
@@ -83,10 +86,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return value;
     };
+    if (!prepare_indexed(batch, pass, state, word, error)) { return false; }
+    if (stale) { error = "indexed table depends on GPU-written bytes"; return false; }
+    StagingSlice formats;
     for (const auto& entry : meta.entries) {
-        if (entry.descriptor_count != 1) { error = "indexed descriptor array"; return false; }
-        ++batch.counts[static_cast<VkDescriptorType>(entry.descriptor_type)];
         auto& dst = pass.descriptors.emplace_back();
+        if (entry.aux_flags & kSharedBinding) { continue; }
+        batch.counts[static_cast<VkDescriptorType>(entry.descriptor_type)] += entry.descriptor_count;
+        if (entry.binding == kArray || entry.binding == kDepth) { continue; }
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
@@ -131,31 +138,50 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 return false;
             }
         } else if (entry.kind == ASAGIRI_BINDING_AUX) {
-            if (entry.binding == 106) {
+            if (entry.binding == kRs) {
                 if (!batch.rs.valid()) {
                     if (!allocate(32, batch.rs)) { return false; }
                     const float rs[] = {1.f, 1.f, 1.f, 0.f};
                     std::memcpy(batch.rs.mapped, rs, sizeof(rs));
                 }
                 dst.host = host_info(batch.rs, 32);
-            } else if (entry.binding == 108) {
+            } else if (entry.binding == kSmap) {
                 if (!batch.smap.valid()) {
                     if (!allocate(256, batch.smap)) { return false; }
                     std::memset(batch.smap.mapped, 0xff, 16 * sizeof(uint32_t));
                 }
                 dst.host = host_info(batch.smap, 256);
+            } else if (entry.binding == kFmt) {
+                if (!allocate(320 * sizeof(uint32_t), formats)) { return false; }
+                dst.host = host_info(formats, formats.size);
             } else {
-                error = "unsupported auxiliary descriptor " + std::to_string(entry.binding);
-                return false;
+                auto& slice = entry.binding == kFuncs ? pass.funcs : pass.texmap;
+                if (!slice.valid() || (entry.binding != kFuncs && entry.binding != kMap)) {
+                    error = "inconsistent indexed texture table metadata";
+                    return false;
+                }
+                dst.host = host_info(slice, slice.size);
             }
         } else if (entry.kind == ASAGIRI_BINDING_TEX) {
             const uint32_t flags = entry.aux_flags;
             uint32_t handle = word(flags & (1u << 20) ? bank : 2, off);
             if (flags & (1u << 21)) { handle |= word(entry.aux_bank, flags & 0xffff); }
             if (!prepare_texture(batch, state, dst.sample, handle, flags, error)) { return false; }
-        } else {
-            error = "storage image descriptors are unsupported";
-            return false;
+        } else if (entry.kind == ASAGIRI_BINDING_IMG) {
+            const uint32_t flags = entry.aux_flags;
+            const uint32_t source = (flags & 4u) ? bank : 2u;
+            const uint32_t handle = word(source, off);
+            if (stale) { error = "image handle depends on GPU-written bytes"; return false; }
+            // An absent CB2 image binding cannot implicitly select an unrelated texture at TIC index zero.
+            const bool bound = handle || source != 2 || (std::any_of(state.bindings.images.begin(),
+                state.bindings.images.end(), [&](const auto& b) { return b.stage == stage && 72 + 2 * b.slot == off; }));
+            if (bound && !prepare_texture(batch, state, dst.sample, handle, flags, error, true)) { return false; }
+            const auto& tic = dst.sample.tic;
+            if (entry.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                if (!prepare_texel(batch, dst, tic, flags, error)) { return false; }
+                continue;
+            }
+            if (tic.gva && tic.tic0) { batch.rendered.insert(tic.gva); }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
         if (dst.device.size && !buffers.stage(batch.plan, dst.device, callbacks_, user_, error)) { return false; }
@@ -164,6 +190,20 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     for (size_t i = 0; i < meta.entries.size(); ++i) {
         const auto& entry = meta.entries[i];
         auto span = pass.descriptors[i].device;
+        if (formats.valid() && entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
+            // SNX_FMT has four std140 arrays of 8, 32, 8 and 32 scalar elements respectively.
+            const auto& tic = pass.descriptors[i].sample.tic;
+            const auto fmt = asagiri_tex::map_tic_format(tic.tic0, tic.srgb, true);
+            const auto f = fmt.vk_format;
+            const bool half = f == VK_FORMAT_R16G16B16A16_SFLOAT || f == VK_FORMAT_R16G16_SFLOAT ||
+                              f == VK_FORMAT_R16_SFLOAT;
+            const bool integer = fmt.kind == asagiri_tex::FormatKind::Uint || fmt.kind == asagiri_tex::FormatKind::Sint;
+            const uint32_t cls = !tic.gva ? 0 : half ? 1 : fmt.bytes_per_block == 4 && !integer ? 2 : 0;
+            const uint32_t bytes = tic.gva && fmt.bytes_per_block ? fmt.bytes_per_block : 4;
+            const uint32_t slot = entry.binding - 34;
+            std::memcpy(formats.mapped + (8 + slot) * 16, &cls, 4);
+            std::memcpy(formats.mapped + (48 + slot) * 16, &bytes, 4);
+        }
         if (entry.kind == ASAGIRI_BINDING_SSBO && (entry.aux_flags & 1) && span.size &&
             !batch.plan.write(span, error)) { return false; }
     }
@@ -188,6 +228,15 @@ bool Backend::allocate_pool(Batch& batch, std::string& error) {
 
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                         const Image& depth, bool& read_only, std::string& error) {
+    // Resolve storage views first so simultaneous sampled aliases can use the same GENERAL layout.
+    batch.storage_images.clear();
+    for (auto& stage : work.stages) {
+        const auto& entries = stage.shader->bindings.entries;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (entries[i].descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+                !bind_storage(batch, stage.descriptors[i], entries[i].aux_flags, cb, error)) { return false; }
+        }
+    }
     for (auto& stage : work.stages) {
         const auto& meta = stage.shader->bindings;
         if (meta.entries.empty()) { continue; }
@@ -201,20 +250,33 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             error = "vkAllocateDescriptorSets failed";
             return false;
         }
-        std::vector<VkWriteDescriptorSet> writes(meta.entries.size());
-        std::vector<VkDescriptorImageInfo> images(writes.size());
-        for (size_t i = 0; i < writes.size(); ++i) {
+        std::vector<VkWriteDescriptorSet> writes;
+        writes.reserve(meta.entries.size());
+        std::vector<VkBufferView> texels(meta.entries.size());
+        std::vector<VkDescriptorImageInfo> colors, shadows;
+        if (!bind_indexed(batch, stage, cb, depth, read_only, colors, shadows, error)) { return false; }
+        for (size_t i = 0; i < meta.entries.size(); ++i) {
             const auto& e = meta.entries[i];
+            if (e.aux_flags & kSharedBinding) { continue; }
             auto& binding = stage.descriptors[i];
-            auto& write = writes[i];
+            auto& write = writes.emplace_back();
             write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             write.dstSet = set;
             write.dstBinding = e.binding;
             write.descriptorType = static_cast<VkDescriptorType>(e.descriptor_type);
-            write.descriptorCount = 1;
-            if (e.kind == ASAGIRI_BINDING_TEX) {
-                if (!sampled(batch, cb, binding.sample, depth, read_only, images[i], error)) { return false; }
-                write.pImageInfo = &images[i];
+            write.descriptorCount = e.descriptor_count;
+            if (e.binding == kArray || e.binding == kDepth) {
+                const auto& array = e.binding == kDepth ? shadows : colors;
+                if (array.size() != e.descriptor_count) { error = "invalid indexed texture array"; return false; }
+                write.pImageInfo = array.data();
+            } else if (e.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                if (!bind_texel(batch, binding, cb, texels[i], error)) { return false; }
+                write.pTexelBufferView = &texels[i];
+            } else if (e.kind == ASAGIRI_BINDING_IMG) {
+                write.pImageInfo = &binding.image;
+            } else if (e.kind == ASAGIRI_BINDING_TEX) {
+                if (!sampled(batch, cb, binding.sample, depth, read_only, binding.image, error)) { return false; }
+                write.pImageInfo = &binding.image;
             } else {
                 const auto span = binding.device;
                 if (span.size) {

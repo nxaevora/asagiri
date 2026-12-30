@@ -51,6 +51,9 @@ add_library(asagiri STATIC
     src/transfer.cpp
     src/image_layout.cpp
     src/staging_ring.cpp
+    src/storage_image.cpp
+    src/texel_buffer.cpp
+    src/indexed_textures.cpp
     src/vk_memory.cpp
     src/object_cache.cpp
     src/op_decode.cpp
@@ -131,6 +134,8 @@ if(ASAGIRI_BUILD_TESTS)
     asagiri_vulkan_test(texture_decode)
     asagiri_vulkan_test(buffer_cache tests/render_fixture.cpp)
     asagiri_vulkan_test(compute_dispatch tests/render_fixture.cpp)
+    asagiri_vulkan_test(storage_image tests/render_fixture.cpp)
+    asagiri_vulkan_test(texel_buffer tests/render_fixture.cpp)
     asagiri_vulkan_test(textured_draw tests/render_fixture.cpp)
     asagiri_vulkan_test(sparse_draw tests/render_fixture.cpp)
     asagiri_vulkan_test(texture_transfer tests/render_fixture.cpp)

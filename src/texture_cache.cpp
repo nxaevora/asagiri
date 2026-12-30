@@ -67,7 +67,10 @@ VkImageUsageFlags image_usage(const FormatInfo& format) {
     usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     const bool packed = format.vk_format >= VK_FORMAT_R4G4B4A4_UNORM_PACK16 &&
                         format.vk_format <= VK_FORMAT_A1R5G5B5_UNORM_PACK16;
-    if (!packed && format.kind != FormatKind::Srgb) { usage |= VK_IMAGE_USAGE_STORAGE_BIT; }
+    // Mutable sRGB surfaces can expose their linear twin to storage descriptors. Views restrict their own usage.
+    if (!packed && (format.kind != FormatKind::Srgb || color32(format.srgb_twin))) {
+        usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    }
     return usage;
 }
 

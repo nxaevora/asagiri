@@ -52,6 +52,7 @@ bool vertex_used(const VertexLayoutKey& layout, uint32_t slot, uint32_t mask) {
 
 Batch::~Batch() {
     if (pool) { vk->destroyDescriptorPool(device, pool, nullptr); }
+    for (auto view : texel_views) { vk->destroyBufferView(device, view, nullptr); }
 }
 
 Backend::~Backend() {

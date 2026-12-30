@@ -7,6 +7,7 @@
 #include "texture_cache.h"
 
 #include <condition_variable>
+#include <functional>
 #include <list>
 #include <set>
 
@@ -47,12 +48,16 @@ struct Sample {
 struct Descriptor {
     VkDescriptorBufferInfo host{};
     Span device;
+    VkFormat texel_format{};
+    VkDescriptorImageInfo image{};
     Sample sample;
 };
 
 struct Stage {
     asagiri_vk::ShaderRef shader;
     std::vector<Descriptor> descriptors;
+    std::vector<Sample> table, shadows;
+    StagingSlice texmap, funcs;
 };
 
 struct Work {
@@ -79,6 +84,8 @@ struct Batch {
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
     StagingSlice zero, rs, smap;
     std::vector<Image> images;
+    std::set<TextureImage*> storage_images;
+    std::vector<VkBufferView> texel_views;
     std::vector<Sampler> samplers;
     std::map<TextureImage*, ImageLayoutTracker> layouts;
     std::list<Present> present;
@@ -134,8 +141,16 @@ private:
     bool pin(Batch& batch, asagiri_objects::Identity id, std::string& error);
     bool prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage, const asagiri_op::Draw* draw,
                        std::string& error);
-    bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
+    bool prepare_indexed(Batch&, Stage&, const State&, const std::function<uint32_t(uint32_t, uint64_t)>& word,
                          std::string& error);
+    bool bind_indexed(Batch&, Stage&, VkCommandBuffer, const Image& depth, bool& read_only,
+                      std::vector<VkDescriptorImageInfo>& colors, std::vector<VkDescriptorImageInfo>& shadows,
+                      std::string& error);
+    bool prepare_texel(Batch&, Descriptor&, const asagiri_tex::DecodedTic&, uint32_t flags, std::string& error);
+    bool bind_texel(Batch&, Descriptor&, VkCommandBuffer, VkBufferView& out, std::string& error);
+    bool bind_storage(Batch&, Descriptor&, uint32_t flags, VkCommandBuffer, std::string& error);
+    bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
+                         std::string& error, bool storage = false);
     bool allocate_pool(Batch& batch, std::string& error);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::string& error);
