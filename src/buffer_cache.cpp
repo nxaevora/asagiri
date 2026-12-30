@@ -518,17 +518,21 @@ Buffer BufferCache::scratch(BufferPlan& plan, VkDeviceSize bytes, std::string& e
 }
 
 Buffer BufferCache::resolve(Span span) const {
+    return resolve_raw(span) ? regions_[last_resolved_] : Buffer{};
+}
+
+const DeviceBuffer* BufferCache::resolve_raw(Span span) const {
     if (!span.valid()) { return {}; }
     const uint64_t end = span.address + span.size;
     if (last_resolved_ < regions_.size()) {
         const auto& last = regions_[last_resolved_];
-        if (last->start <= span.address && end <= last->end) { return last; }
+        if (last->start <= span.address && end <= last->end) { return last.get(); }
     }
     auto it = std::upper_bound(regions_.begin(), regions_.end(), span.address,
                                [](uint64_t address, const Buffer& b) { return address < b->start; });
     if (it == regions_.begin() || (*--it)->end < end) { return {}; }
     last_resolved_ = size_t(it - regions_.begin());
-    return *it;
+    return it->get();
 }
 
 void BufferCache::flush_uploads(VkCommandBuffer cb) {

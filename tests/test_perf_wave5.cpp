@@ -83,6 +83,14 @@ struct PrepareTest {
             ++updates;
             update(device, n, writes, count, list);
         };
+        static const auto update_template = vk.updateDescriptorSetWithTemplate;
+        if (update_template) {
+            vk.updateDescriptorSetWithTemplate = [](VkDevice dev, VkDescriptorSet set,
+                                                      VkDescriptorUpdateTemplate tmpl, const void* data) {
+                ++updates;
+                update_template(dev, set, tmpl, data);
+            };
+        }
         asagiri_create_info info{};
         info.host_memory_type_index = f.host_type;
         info.user_data = &f;
@@ -193,6 +201,25 @@ struct PrepareTest {
               hit.layout_rev == r.image_layout_rev && !hit.depth, "prime depth key");
         check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, depth, ro, error) &&
               hit.depth == depth.get(), "depth key");
+        auto depth_desc = f.textures[kTarget];
+        depth_desc.address = 0x900000;
+        depth_desc.format = 0x35;
+        depth_desc.width = depth_desc.height = 32;
+        auto z = backend.textures_.resolve(depth_desc, error);
+        check(bool(z), "depth image");
+        Sample sampled_depth{};
+        sampled_depth.cache_id = uint32_t(r.resolved_samples.size());
+        r.resolved_samples.emplace_back();
+        sampled_depth.type = VK_IMAGE_VIEW_TYPE_2D;
+        sampled_depth.tic.header_version = 3;
+        sampled_depth.tic.gva = depth_desc.address;
+        sampled_depth.tic.tic0 = 0x0d;
+        sampled_depth.tic.width = sampled_depth.tic.height = 32;
+        VkDescriptorImageInfo info_z{};
+        check(backend.sampled(b, cb, sampled_depth, {}, ro, info_z, error) && !ro &&
+              r.resolved_samples.back().raw_image == z.get(), "sample detached depth");
+        check(backend.sampled(b, cb, sampled_depth, z, ro, info_z, error) && ro &&
+              info_z.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, "depth alias recheck");
         r.barrier(vk, cb);
         check(vk.endCommandBuffer(cb) == VK_SUCCESS, "end");
         VkSubmitInfo si{};

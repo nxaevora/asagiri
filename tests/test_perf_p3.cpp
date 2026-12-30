@@ -64,11 +64,28 @@ void watch(Fixture& f) {
     };
 }
 
-void frames() {
+void frames(bool templates) {
     Fixture f;
     check(f.init(), "init");
     setup(f);
+    auto& loader = asagiri_test_loader(f.instance);
+    if (!templates) {
+        loader.createDescriptorUpdateTemplate = nullptr;
+        loader.updateDescriptorSetWithTemplate = nullptr;
+        loader.destroyDescriptorUpdateTemplate = nullptr;
+    }
     watch(f);
+    static unsigned template_updates;
+    static PFN_vkUpdateDescriptorSetWithTemplate update;
+    template_updates = 0;
+    update = loader.updateDescriptorSetWithTemplate;
+    if (update) {
+        loader.updateDescriptorSetWithTemplate = [](VkDevice device, VkDescriptorSet set,
+                                                     VkDescriptorUpdateTemplate handle, const void* payload) {
+            ++template_updates;
+            update(device, set, handle, payload);
+        };
+    }
     auto list = draw(0, kFloat);
     Words last(list.end() - 14, list.end());
     list.resize(list.size() - last.size());
@@ -85,10 +102,11 @@ void frames() {
             pooled = batch;
         }
     }
+    check(counts.update && (template_updates != 0) == (update != nullptr), "template and fallback updates");
     check(counts.begin == 176 && counts.end == 176, "one pass per four lists");
     check(!counts.pools && !counts.buffers && !counts.freed && !counts.sets && !counts.destroyed &&
           !counts.images && !counts.released, "steady-state allocation");
-    check(resets == 176 && set_resets == 176, "one reset per pool");
+    check(resets == 176 && set_resets == 0 && counts.allocate == 0, "steady descriptor stock");
 }
 
 void overflow() {
@@ -105,8 +123,12 @@ void overflow() {
                                  kNvnOpDispatch, 16, 16, 0, 1, 1, 1, 0});
     }
     check(f.submit(list) && counts.sets >= 2 && counts.allocate > 4096, "descriptor pool overflow");
-    for (int i = 0; i < 30; ++i) { check(f.submit(increment::commands(false)), "reuse after overflow"); }
-    check(set_resets > resets, "reset both chunks");
+    const auto chunks = counts.sets;
+    asagiri_test_wait_retired(f.instance);
+    check(f.submit(increment::commands(false)), "reclaim overflow");
+    check(set_resets == chunks && set_resets > resets, "reset both chunks");
+    for (int i = 1; i < 30; ++i) { check(f.submit(increment::commands(false)), "reuse after overflow"); }
+    check(set_resets == chunks, "reuse reclaimed stock without further resets");
 }
 
 PFN_vkCreateCommandPool create_pool;
@@ -351,7 +373,8 @@ int main() {
     failure(false);
     failure(true);
     abandon();
-    frames();
+    frames(true);
+    frames(false);
     torture();
     overflow();
 }

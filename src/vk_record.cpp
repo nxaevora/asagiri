@@ -595,14 +595,7 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             state.pipeline.draw_mode = value.mode;
             state.pipeline.index_type = value.type;
             if (!context.command_buffer || empty_draw(value)) { break; }
-            const uint32_t count = instanced(value) ? value.instances : 1;
-            const uint32_t base = instanced(value) ? value.base_instance : 0;
-            if (value.kind <= kDrawKindArraysInstanced) {
-                context.functions.draw(context.command_buffer, value.count, count, value.first, base);
-            } else {
-                const int32_t vertex = value.kind == kDrawKindIndexed ? 0 : static_cast<int32_t>(value.base_vertex);
-                context.functions.draw_indexed(context.command_buffer, value.count, count, 0, vertex, base);
-            }
+            emit_draw(context.functions, context.command_buffer, value);
             break;
         }
         case kNvnOpClearDepthStencil: {

@@ -422,6 +422,7 @@ std::shared_ptr<TextureImage> TextureCache::find_tic(const DecodedTic& tic, cons
     auto it = by_gva_.upper_bound(tic.gva);
     while (it != by_gva_.begin()) {
         --it;
+        if (tic.gva - it->first >= max_storage_size_) { break; }
         if (fits(*it->second.image, tic, format, alias_base_layer)) { return it->second.image; }
     }
     return {};

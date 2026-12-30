@@ -245,6 +245,26 @@ void pipelines(bool dynamic) {
     p.raster.discard = 1;
     check(bind() && capture.discard && !capture.bias && !capture.blend[1].blendEnable && capture.blend[2].blendEnable,
           "rasterizer discard, polygon mode bias and integer target blend suppression");
+    if (dynamic) {
+        RecordedStateShadow shadow;
+        auto tracked = [&] { return cache.bind(cb, t, state, draw, shaders, layout, used, error, &shadow); };
+        p.raster.discard = 0;
+        draw.mode = 5;
+        check(tracked() && capture.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, "prime dynamic topology");
+        state.dirty_mask = 0;
+        draw.mode = 4;
+        check(tracked() && capture.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, "refresh changed mode");
+        state.dirty_mask = kDirtyProgram;
+        const auto views = mock.viewports.size();
+        check(tracked() && mock.viewports.size() == views, "unchanged dynamic state");
+        state.dirty_mask = kDirtyTargets;
+        t.depth.extent.height = 400;
+        t.depth_read_only = false;
+        check(tracked() && shadow.extent.height == 400 && !shadow.read_only, "refresh target extent and depth");
+        draw.kind = 0;
+        state.dirty_mask = 0;
+        check(tracked() && !shadow.indexed, "refresh index state");
+    }
     cache.reset();
     check(capture.destroy == capture.create - 1 && capture.destroyed_caches == 1, "pipeline lifetime");
 }

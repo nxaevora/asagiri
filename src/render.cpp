@@ -477,7 +477,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             if (slot != 16) {
                 if (const auto* binding = state.bindings.find_buffer(2, 0, bindings.source[slot])) {
                     const auto& b = *binding;
-                    const auto buffer = buffers.resolve({b.addr, b.size});
+                    const auto buffer = buffers.resolve_raw({b.addr, b.size});
                     if (!buffer) { error = "missing vertex stream"; return false; }
                     vertex = buffer->buffer;
                     offset = b.addr - buffer->start;
@@ -510,7 +510,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             if (work.indices.valid()) {
                 bind(work.indices.buffer, work.indices.offset, VK_INDEX_TYPE_UINT16);
             } else {
-                auto index = buffers.resolve({draw->address, uint64_t(draw->count) << draw->type});
+                auto index = buffers.resolve_raw({draw->address, uint64_t(draw->count) << draw->type});
                 if (!index) { error = "missing index stream"; return false; }
                 bind(index->buffer, draw->address - index->start,
                      draw->type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
@@ -523,9 +523,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             batch.plan.pin(feedback_counters_);
             ok = capture_draw(cb, state, op, work.feedback_mask, error);
         } else {
-            const auto result = record_command_list({cb, vk_->commands}, state, &op, 1);
-            ok = result.code == VkRecordResultCode::Ok;
-            if (!ok) { error = result.error; }
+            emit_draw(vk_->commands, cb, *draw);
+            ok = true;
         }
     } else if (auto* color = std::get_if<asagiri_op::ClearColor>(&op.value)) {
         ok = pass.clear_color(*vk_, cb, targets, state, *color, pipelines_, error);

@@ -13,6 +13,7 @@
 #include <list>
 #include <set>
 #include <span>
+#include <unordered_map>
 
 namespace asagiri_res {
 
@@ -246,7 +247,19 @@ struct Batch {
     std::string error;
 };
 
+using asagiri_vk::DescriptorTemplateSlot;
+
 class DescriptorPoolArena {
+    struct SetStock {
+        std::vector<VkDescriptorSet> sets;
+        size_t cursor = 0;
+    };
+    std::unordered_map<VkDescriptorSetLayout, SetStock> stocks_;
+    size_t total_sets_ = 0;
+    static constexpr size_t kMaxRecycledSets = 4096;
+    bool resolve_key(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, std::span<VkWriteDescriptorSet>,
+                     VkDescriptorUpdateTemplate, std::span<const DescriptorTemplateSlot>,
+                     std::span<const VkDescriptorType>, VkDescriptorSet&, std::string&);
     struct Chunk {
         VkDescriptorPool pool{};
         uint32_t sets = 0;
@@ -255,7 +268,7 @@ class DescriptorPoolArena {
     std::vector<Chunk> chunks_;
     size_t active_ = 0;
     bool allocate(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, std::span<VkWriteDescriptorSet>,
-                  VkDescriptorSet&, std::string&);
+                  std::span<const VkDescriptorType>, VkDescriptorSet&, std::string&);
     struct Entry {
         uint64_t hash;
         size_t offset, length;
@@ -266,6 +279,9 @@ class DescriptorPoolArena {
     size_t used_ = 0;
     void grow();
 public:
+    bool resolve_template(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, VkDescriptorUpdateTemplate,
+                          std::span<const DescriptorTemplateSlot>, std::span<const VkDescriptorType>,
+                          VkDescriptorSet&, std::string&);
     uint64_t updates = 0;
     std::vector<VkBufferView> views;
     bool reset(const VulkanLoader&, VkDevice);
@@ -283,6 +299,13 @@ struct RecordContext {
     };
     uint64_t image_layout_rev = 1, barrier_serial = 1;
     std::vector<StageSetEntry> stage_sets;
+    struct ResolvedSampleEntry {
+        uint64_t layout_rev = 0;
+        const TextureImage* raw_image = nullptr;
+        VkDescriptorImageInfo info{};
+        bool is_depth = false, is_fallback = false, valid = false;
+    };
+    std::vector<ResolvedSampleEntry> resolved_samples;
     struct Memo {
         bool valid = false, discard = false;
         uint64_t tex_gen = 0;
@@ -301,7 +324,7 @@ struct RecordContext {
 
     asagiri_vk::RenderPassController pass;
     asagiri_vk::RecordedStateShadow shadow;
-    struct DeferredXfbUpdate { VkBuffer dst; VkDeviceSize offset; uint32_t word; };
+    struct DeferredXfbUpdate { VkBuffer dst; VkDeviceSize offset; uint32_t size, words[4]; };
     struct DeferredXfbCopy {
         VkBuffer src, dst;
         VkDeviceSize src_offset, dst_offset;

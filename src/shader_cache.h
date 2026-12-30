@@ -42,7 +42,17 @@ struct InterfaceKey {
     auto operator<=>(const InterfaceKey&) const = default;
 };
 
+union DescriptorTemplateSlot {
+    VkDescriptorBufferInfo buffer;
+    VkDescriptorImageInfo image;
+    VkBufferView texel_view;
+};
+static_assert(sizeof(DescriptorTemplateSlot) == 24);
+inline constexpr uint32_t kTemplateSlots = 64;
+
 struct CachedShader {
+    VkDescriptorUpdateTemplate update_template{};
+    uint32_t template_slot_count = 0;
     uint64_t uid = 0;
     ShaderKey key;
     StageBindingMeta bindings;

@@ -210,6 +210,9 @@ bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
         if (!proc) { proc = getDeviceProcAddr(device, alias); }
         out = reinterpret_cast<Function>(proc);
     };
+    optional("vkCreateDescriptorUpdateTemplate", "vkCreateDescriptorUpdateTemplateKHR", createDescriptorUpdateTemplate);
+    optional("vkDestroyDescriptorUpdateTemplate", "vkDestroyDescriptorUpdateTemplateKHR", destroyDescriptorUpdateTemplate);
+    optional("vkUpdateDescriptorSetWithTemplate", "vkUpdateDescriptorSetWithTemplateKHR", updateDescriptorSetWithTemplate);
     optional("vkCmdSetCullMode", "vkCmdSetCullModeEXT", cmdSetCullMode);
     optional("vkCmdSetFrontFace", "vkCmdSetFrontFaceEXT", cmdSetFrontFace);
     optional("vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveTopologyEXT", cmdSetPrimitiveTopology);

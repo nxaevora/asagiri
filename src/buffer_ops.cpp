@@ -222,12 +222,12 @@ bool record_buffer_op(const DecodedOp& op, BufferOp& data, BufferCache& cache, B
     }
     const auto size = data.dst.size;
     if (!size) { return true; }
-    const auto dst = cache.resolve(data.dst);
+    const auto dst = cache.resolve_raw(data.dst);
     if (!dst) { return fail(error, "missing buffer operation destination"); }
     const auto offset = data.dst.address - dst->start;
     if (op.code == kNvnOpCopyBuffer) {
         const auto& c = std::get<CopyBuffer>(op.value);
-        const auto src = cache.resolve({c.src, size});
+        const auto src = cache.resolve_raw({c.src, size});
         if (!src) { return fail(error, "missing copy source"); }
         const auto from = c.src - src->start;
         if (src == dst && from < offset + size && offset < from + size) {

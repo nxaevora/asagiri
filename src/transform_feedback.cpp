@@ -136,7 +136,7 @@ void RecordContext::flush_xfb_control(const VulkanLoader& vk, VkCommandBuffer cb
         counters_to_transfer(vk, cb);
     }
     for (const auto& u : pending_xfb_updates) {
-        vk.cmdUpdateBuffer(cb, u.dst, u.offset, kWord, &u.word);
+        vk.cmdUpdateBuffer(cb, u.dst, u.offset, u.size, u.words);
     }
     std::array<VkBufferCopy, 64> regions;
     for (size_t i = 0; i < pending_xfb_copies.size();) {
@@ -177,14 +177,14 @@ bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work
     batch.plan.pin(feedback_counters_);
     const auto counters = feedback_counters_->buffer;
     const auto span = work.buffer.dst;
-    const auto control = buffers.resolve(span);
+    const auto control = buffers.resolve_raw(span);
     if (!control) { return fail(error, "missing transform feedback control buffer"); }
     const auto offset = span.address - control->start;
     if (op.kind == kBegin || op.kind == kEnd) {
         if (!record_.overlaps_any(span)) {
             record_.defer_control(span);
             if (op.kind == kBegin) {
-                record_.pending_xfb_updates.push_back({control->buffer, offset, work.buffer.words[0]});
+                record_.pending_xfb_updates.push_back({control->buffer, offset, kWord, {work.buffer.words[0]}});
             } else {
                 record_.pending_xfb_copies.push_back({counters, control->buffer, counter_offset_, offset,
                                                       record_.counters_written});
@@ -243,7 +243,7 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
     for (unsigned bits = mask & state.bindings.xfb_mask; bits; bits &= bits - 1) {
         const auto slot = std::countr_zero(bits);
         const auto& b = state.bindings.xfb[slot];
-        const auto dst = buffers.resolve({b.addr, b.size});
+        const auto dst = buffers.resolve_raw({b.addr, b.size});
         if (!dst) { return fail(error, "missing transform feedback buffer"); }
         outputs[slot] = dst->buffer;
         offsets[slot] = b.addr - dst->start;
@@ -254,11 +254,9 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
     // Pause inside the pass so another draw can resume from the GPU byte counts.
     vk_->cmdBindTransformFeedbackBuffersEXT(cb, 0, count, outputs, offsets, sizes);
     vk_->cmdBeginTransformFeedbackEXT(cb, 0, count, counters, counter_offsets);
-    const auto result = asagiri_vk::record_command_list({cb, vk_->commands}, state, &op, 1);
+    asagiri_vk::emit_draw(vk_->commands, cb, std::get<asagiri_op::Draw>(op.value));
     vk_->cmdEndTransformFeedbackEXT(cb, 0, count, counters, counter_offsets);
-    if (result.code == asagiri_vk::VkRecordResultCode::Ok) { return true; }
-    error = result.error;
-    return false;
+    return true;
 }
 
 } // namespace asagiri_res

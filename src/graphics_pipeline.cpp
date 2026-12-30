@@ -221,15 +221,48 @@ struct GraphicsPipelineKey {
     Stream streams[17]{};
     Attrib attribs[32]{};
     Raster fallback;
-    auto operator<=>(const GraphicsPipelineKey&) const = default;
+    bool operator==(const GraphicsPipelineKey& k) const {
+        return layout == k.layout && std::equal(shaders, shaders + 5, k.shaders) &&
+               formats.count == k.formats.count && formats.depth == k.formats.depth &&
+               formats.stencil == k.formats.stencil && formats.samples == k.formats.samples &&
+               std::equal(formats.color, formats.color + formats.count, k.formats.color) &&
+               topology == k.topology && polygon == k.polygon && logic == k.logic && dynamic == k.dynamic &&
+               depth_clamp == k.depth_clamp && alpha_coverage == k.alpha_coverage && patches == k.patches &&
+               stream_count == k.stream_count && attrib_count == k.attrib_count &&
+               std::equal(blend, blend + formats.count, k.blend) &&
+               std::equal(streams, streams + stream_count, k.streams) &&
+               std::equal(attribs, attribs + attrib_count, k.attribs) && (dynamic || fallback == k.fallback);
+    }
 };
 
-// All fields after the handles are 32-bit scalars. Exclude trailing alignment padding.
 struct KeyHash {
-    size_t operator()(const GraphicsPipelineKey& key) const noexcept {
-        constexpr auto bytes = offsetof(GraphicsPipelineKey, fallback) + sizeof(Raster);
-        static_assert(std::is_trivially_copyable_v<GraphicsPipelineKey>);
-        return asagiri_mem::hash_bytes_128(reinterpret_cast<const uint8_t*>(&key), bytes).lo;
+    size_t operator()(const GraphicsPipelineKey& k) const noexcept {
+        uint64_t h = 0;
+        auto mix = [&](const void* data, size_t n) {
+            auto* p = static_cast<const uint8_t*>(data);
+            while (n) {
+                uint64_t w = 0;
+                const auto bytes = std::min(n, sizeof(w));
+                std::memcpy(&w, p, bytes);
+                h = (h ^ w) * 0x9e3779b185ebca87ull;
+                h ^= h >> 29;
+                n -= bytes;
+                p += bytes;
+            }
+        };
+        // Handles and contiguous 32-bit fields. Skip unused array tails.
+        mix(k.shaders, sizeof(k.shaders));
+        mix(&k.layout, sizeof(k.layout));
+        mix(&k.formats.count, sizeof(k.formats.count));
+        mix(k.formats.color, k.formats.count * sizeof(VkFormat));
+        mix(&k.formats.depth, 3 * sizeof(uint32_t));
+        mix(&k.topology, 7 * sizeof(uint32_t));
+        mix(k.blend, k.formats.count * sizeof(Blend));
+        mix(&k.stream_count, 2 * sizeof(uint32_t));
+        mix(k.streams, k.stream_count * sizeof(Stream));
+        mix(k.attribs, k.attrib_count * sizeof(Attrib));
+        if (!k.dynamic) { mix(&k.fallback, sizeof(Raster)); }
+        return h;
     }
 };
 
@@ -552,6 +585,7 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
         if (changed(23, raster.depth_bias)) { vk.cmdSetDepthBiasEnable(cb, raster.depth_bias); }
         if (changed(24, raster.restart)) { vk.cmdSetPrimitiveRestartEnable(cb, raster.restart); }
     }
+    shadow.extent = extent;
     shadow.dynamic_valid = true;
 }
 
@@ -680,7 +714,11 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
         return false;
     }
     if (last.pipeline != pipeline) { vk.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); }
-    set_dynamic(vk, cb, state, raster, area.extent, targets.depth_read_only, last);
+    const bool unchanged = vk.has_vk13_dynamic_state && last.dynamic_valid &&
+        !(dirty & (kDirtyDynamicState | kDirtyTargets)) && last.mode == draw.mode && last.indexed == indexed &&
+        last.read_only == targets.depth_read_only && last.discard == bool(state.pipeline.raster.discard) &&
+        last.extent.width == area.extent.width && last.extent.height == area.extent.height;
+    if (!unchanged) { set_dynamic(vk, cb, state, raster, area.extent, targets.depth_read_only, last); }
     last.pipeline = pipeline;
     last.layout = layout;
     last.mode = draw.mode;

@@ -43,6 +43,7 @@ inline void observe(asagiri* instance) {
     if (vk.cmdSetCullMode) { count<&RecordCounts::cull>(vk.cmdSetCullMode); }
     count<&RecordCounts::allocate>(vk.allocateDescriptorSets);
     count<&RecordCounts::update>(vk.updateDescriptorSets);
+    if (vk.updateDescriptorSetWithTemplate) { count<&RecordCounts::update>(vk.updateDescriptorSetWithTemplate); }
     count<&RecordCounts::vertex>(vk.cmdBindVertexBuffers);
     count<&RecordCounts::index>(vk.cmdBindIndexBuffer);
     static PFN_vkCmdBeginRendering begin;

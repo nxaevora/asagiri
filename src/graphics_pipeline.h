@@ -35,6 +35,7 @@ struct VertexBindings {
 
 // Graphics state belongs to one command buffer. Never carry a binding across a reset.
 struct RecordedStateShadow {
+    VkExtent2D extent{};
     VkPipeline pipeline{};
     VkPipelineLayout layout{};
     uint64_t shader_uids[5]{};

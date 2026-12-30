@@ -163,6 +163,8 @@ public:
     bool upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error);
     void finish(BufferPlan& plan, bool submitted);
     Buffer resolve(Span span) const;
+    // The recording batch already pins the backing region.
+    const DeviceBuffer* resolve_raw(Span span) const;
     Buffer scratch(BufferPlan& plan, VkDeviceSize bytes, std::string& error);
 
 private:

@@ -68,6 +68,9 @@ struct VulkanLoader {
     PFN_vkDestroyDescriptorPool destroyDescriptorPool = nullptr;
     PFN_vkResetDescriptorPool resetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets allocateDescriptorSets = nullptr;
+    PFN_vkCreateDescriptorUpdateTemplate createDescriptorUpdateTemplate = nullptr;
+    PFN_vkDestroyDescriptorUpdateTemplate destroyDescriptorUpdateTemplate = nullptr;
+    PFN_vkUpdateDescriptorSetWithTemplate updateDescriptorSetWithTemplate = nullptr;
     PFN_vkUpdateDescriptorSets updateDescriptorSets = nullptr;
 
     PFN_vkCreateShaderModule createShaderModule = nullptr;

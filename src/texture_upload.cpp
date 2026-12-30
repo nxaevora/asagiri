@@ -418,6 +418,14 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
 
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                       VkDescriptorImageInfo& out, std::string& error) {
+    auto* cached = sample.cache_id && !sample.upload && batch.storage_images.empty() &&
+                   sample.cache_id < record_.resolved_samples.size() ? &record_.resolved_samples[sample.cache_id] : nullptr;
+    if (cached && cached->valid && cached->layout_rev == record_.image_layout_rev &&
+        (cached->is_fallback || (cached->raw_image == depth.get()) == cached->is_depth)) {
+        out = cached->info;
+        read_only |= cached->is_depth;
+        return true;
+    }
     const auto& tic = sample.tic;
     if (!tic.gva || !tic.tic0) {
         auto image = textures_.fallback(sample.shadow ? FormatKind::Depth : FormatKind::Unorm, sample.type, error);
@@ -425,7 +433,9 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         if (image->layout.state(0, 0)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             record_.pass.end(*vk_, cb);
         }
-        return textures_.null_sampled(cb, sample.type, sample.shadow, out, error);
+        if (!textures_.null_sampled(cb, sample.type, sample.shadow, out, error)) { return false; }
+        if (cached) { *cached = {record_.image_layout_rev, nullptr, out, false, true, true}; }
+        return true;
     }
     uint32_t base_layer = 0;
     auto image = textures_.resolve(tic, base_layer, error);
@@ -451,6 +461,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     if (image == depth) { read_only = true; }
     if (!move(batch, cb, image, key, layout, error)) { return false; }
     out = {sampler->sampler, view, layout};
+    if (cached) { *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true}; }
     return true;
 }
 

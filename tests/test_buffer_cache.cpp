@@ -347,6 +347,18 @@ void staging(Fixture& f) {
     for (unsigned i = 0; i < 64; ++i) { stage(first, i * 4096); }
     check(first.uploads.size() == 64 && ring.flush_submission(first.serial, error) &&
           cache.upload(first, cb, error), "64 dirty pages");
+    check(transfers == 1 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
+    BufferPlan ordered;
+    ordered.serial = first.serial;
+    check(ordered.request({base, 8192}, error), "request fallback destinations");
+    ordered.has_fallback = true;
+    ordered.written_pages.insert(base);
+    auto slice = first.uploads.front().source;
+    slice.size = 64;
+    ordered.uploads = {{base, slice}, {base + 128, slice}, {base + 4096, slice}, {base + 32, slice}};
+    check(cache.upload(ordered, cb, error) && transfers == 3 && regions == 68 && barriers == 3,
+          "flush only on overlapping subranges");
+    cache.finish(ordered, true);
     vk.cmdCopyBuffer = copy;
     vk.cmdPipelineBarrier = barrier;
     // The immediate transfer read makes a missing upload dependency visible to sync validation.
@@ -363,7 +375,6 @@ void staging(Fixture& f) {
     check(f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
           f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "submit uploads");
     vk.destroyCommandPool(f.ctx.device, pool, nullptr);
-    check(transfers == 1 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
     cache.finish(first, true);
     cache.commit(first);
     BufferPlan second;

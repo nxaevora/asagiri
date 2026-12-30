@@ -226,6 +226,17 @@ struct VkCommandFns {
 
 using VkRecordLogFn = void (*)(void* user_data, const char* message);
 
+inline void emit_draw(const VkCommandFns& fns, VkCommandBuffer cb, const asagiri_op::Draw& d) {
+    const auto count = instanced(d) ? d.instances : 1u;
+    const auto base = instanced(d) ? d.base_instance : 0u;
+    if (d.kind <= kDrawKindArraysInstanced) {
+        fns.draw(cb, d.count, count, d.first, base);
+    } else {
+        const auto vertex = d.kind == kDrawKindIndexed ? 0 : static_cast<int32_t>(d.base_vertex);
+        fns.draw_indexed(cb, d.count, count, 0, vertex, base);
+    }
+}
+
 struct VkRecordContext {
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkCommandFns functions;

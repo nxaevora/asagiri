@@ -278,6 +278,30 @@ bool ShaderCache::materialize(const ShaderRef& shader, std::string& error) {
         return fail(error, "vkCreateShaderModule failed");
     }
     shader->module = module;
+    if (loader_->createDescriptorUpdateTemplate && loader_->destroyDescriptorUpdateTemplate &&
+        loader_->updateDescriptorSetWithTemplate && shader->bindings.indexed_tables.empty() &&
+        !shader->bindings.entries.empty()) {
+        VkDescriptorUpdateTemplateEntry entries[kTemplateSlots];
+        uint32_t n = 0;
+        for (const auto& e : shader->bindings.entries) {
+            if (e.aux_flags & kSharedBinding) { continue; }
+            if (n == kTemplateSlots || e.descriptor_count != 1) { return true; }
+            entries[n] = {e.binding, 0, 1, static_cast<VkDescriptorType>(e.descriptor_type),
+                          n * sizeof(DescriptorTemplateSlot), sizeof(DescriptorTemplateSlot)};
+            ++n;
+        }
+        VkDescriptorUpdateTemplateCreateInfo update{};
+        update.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+        update.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        update.descriptorSetLayout = shader->set_layout;
+        update.descriptorUpdateEntryCount = n;
+        update.pDescriptorUpdateEntries = entries;
+        VkDescriptorUpdateTemplate handle{};
+        if (n && loader_->createDescriptorUpdateTemplate(device_, &update, nullptr, &handle) == VK_SUCCESS) {
+            shader->update_template = handle;
+            shader->template_slot_count = n;
+        }
+    }
     return true;
 }
 
@@ -353,6 +377,11 @@ void ShaderCache::destroy_module(CachedShader& shader) {
     loader_->destroyShaderModule(device_, shader.module, nullptr);
     shader.compute = VK_NULL_HANDLE;
     shader.module = VK_NULL_HANDLE;
+    if (shader.update_template) {
+        loader_->destroyDescriptorUpdateTemplate(device_, shader.update_template, nullptr);
+        shader.update_template = VK_NULL_HANDLE;
+        shader.template_slot_count = 0;
+    }
     shader.set_layout = VK_NULL_HANDLE;
 }
 

@@ -395,6 +395,8 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
     record_.pass.starts = 0;
     if (batch.arena) { batch.arena->updates = 0; }
+    record_.resolved_samples.clear();
+    record_.resolved_samples.resize(size_t(batch.samples.max_id()) + 1);
     record_.stage_sets.clear();
     record_.stage_sets.resize(size_t(batch.prep_cache.next_memo_id) + 1);
     batch.previous_counters = feedback_counters_;
@@ -443,13 +445,32 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             if (op.code == kNvnOpTransformFeedback) {
                 if (record_feedback(batch, cb, work, std::get<TransformFeedback>(op.value), error)) { continue; }
             } else if (buffer_op(op.code)) {
-                record_.barrier(*vk_, cb);
-                if (record_buffer_op(op, work.buffer, buffers, batch.plan, *vk_, cb, error)) {
-                    Span src;
-                    if (const auto* copy = std::get_if<CopyBuffer>(&op.value)) {
-                        src = {copy->src, work.buffer.dst.size};
+                const Span dst = work.buffer.dst;
+                Span src;
+                if (op.code == kNvnOpResetCounter) { continue; }
+                if (op.code == kNvnOpReportCounter || op.code == kNvnOpReportValue) {
+                    const auto* buffer = buffers.resolve_raw(dst);
+                    if (buffer && dst.size && dst.size <= 16 && !(dst.size & 3) &&
+                        !((dst.address - buffer->start) & 3) && !record_.overlaps_any(dst)) {
+                        const auto* w = work.buffer.words;
+                        record_.defer_control(dst);
+                        record_.pending_xfb_updates.push_back({buffer->buffer, dst.address - buffer->start,
+                                                               uint32_t(dst.size), {w[0], w[1], w[2], w[3]}});
+                        continue;
                     }
-                    record_.transfer(work.buffer.dst, src);
+                    record_.barrier(*vk_, cb);
+                } else if (op.code == kNvnOpUpdateUniform || op.code == kNvnOpClearBuffer ||
+                           op.code == kNvnOpCopyBuffer) {
+                    record_.before_transfer(*vk_, cb, dst, true);
+                    if (const auto* copy = std::get_if<CopyBuffer>(&op.value)) {
+                        src = {copy->src, dst.size};
+                        record_.before_transfer(*vk_, cb, src, false);
+                    }
+                } else {
+                    record_.barrier(*vk_, cb);
+                }
+                if (record_buffer_op(op, work.buffer, buffers, batch.plan, *vk_, cb, error)) {
+                    record_.transfer(dst, src);
                     continue;
                 }
             } else if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
