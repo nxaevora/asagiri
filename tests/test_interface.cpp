@@ -28,8 +28,8 @@ static void check_size(const char* name, size_t size, size_t expected) {
 }
 
 static void check_interface_version() {
-    if (ASAGIRI_INTERFACE_VERSION != 3u) {
-        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 3\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+    if (ASAGIRI_INTERFACE_VERSION != 4u) {
+        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 4\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
         failures++;
     }
 }
@@ -49,6 +49,7 @@ static void check_struct_size(const char* name, size_t expected) {
 
 extern "C" {
 typedef void* (*memory_find_fn)(void*, uint64_t, uint64_t);
+typedef void* (*memory_find_run_fn)(void*, uint64_t, uint64_t, uint64_t*);
 typedef bool (*object_find_fn)(void*, uint64_t, uint64_t, asagiri_object_desc*);
 typedef asagiri_result (*shader_get_fn)(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*);
 typedef void (*submission_done_fn)(void*, uint64_t);
@@ -68,6 +69,7 @@ typedef asagiri_result (*target_release_fn)(asagiri*, const asagiri_target*);
 }
 
 static_assert(std::is_same_v<asagiri_memory_find_fn, memory_find_fn>);
+static_assert(std::is_same_v<asagiri_memory_find_run_fn, memory_find_run_fn>);
 static_assert(std::is_same_v<asagiri_object_find_fn, object_find_fn>);
 static_assert(std::is_same_v<asagiri_shader_get_fn, shader_get_fn>);
 static_assert(std::is_same_v<asagiri_submission_done_fn, submission_done_fn>);
@@ -77,6 +79,7 @@ static_assert(std::is_same_v<asagiri_log_fn, log_fn>);
 static_assert(std::is_same_v<asagiri_command_buffers_ready_fn, command_buffers_ready_fn>);
 
 static_assert(std::is_same_v<decltype(asagiri_callbacks::memory_find), memory_find_fn>);
+static_assert(std::is_same_v<decltype(asagiri_callbacks::memory_find_run), memory_find_run_fn>);
 static_assert(std::is_same_v<decltype(asagiri_callbacks::object_find), object_find_fn>);
 static_assert(std::is_same_v<decltype(asagiri_callbacks::shader_get), shader_get_fn>);
 static_assert(std::is_same_v<decltype(asagiri_callbacks::submission_done), submission_done_fn>);

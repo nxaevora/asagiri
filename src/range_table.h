@@ -20,7 +20,6 @@ struct RangeEntry {
     uint64_t end = 0;
     RangeState state = RangeState::CLEAN;
     uint64_t writer_sync_token = 0;
-    asagiri_vulkan_handle writer_fence = 0;
     asagiri_vulkan_handle device_buffer = 0;
     uint64_t device_offset = 0;
 };
@@ -30,8 +29,7 @@ class RangeTable {
 public:
     // Sets [address, address + length) to GPU_WRITTEN with the writer metadata and device copy.
     void mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
-                          asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                          uint64_t device_offset);
+                          asagiri_vulkan_handle device_buffer, uint64_t device_offset);
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
     // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
