@@ -98,19 +98,20 @@ __declspec(noinline)
 inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
     const auto primes = _mm256_set_epi64x(0x2545f4914f6cdd1d, 0x165667b19e3779f9,
                                           0x27d4eb2fc2b2ae63, 0x517cc1b727220a95);
-    const auto high = _mm256_srli_epi64(primes, 32);
+    // Vary the secret by stripe. A fixed secret and additive accumulators
+    // alone would make exchanging two 128-byte stripes invisible.
+    auto secret = primes;
     __m256i lanes[4]{};
     size_t i = 0;
     for (; n - i >= 128; i += 128) {
         for (unsigned j = 0; j < 4; ++j) {
             const auto data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + j * 32));
-            const auto x = _mm256_xor_si256(data, primes);
-            const auto product = _mm256_add_epi64(_mm256_mul_epu32(x, primes),
-                                                  _mm256_mul_epu32(_mm256_srli_epi64(x, 32), high));
-            const auto a = _mm256_add_epi64(lanes[j], product);
-            const auto rot = _mm256_or_si256(_mm256_slli_epi64(a, 29), _mm256_srli_epi64(a, 35));
-            lanes[j] = _mm256_xor_si256(rot, data);
+            const auto x = _mm256_xor_si256(data, secret);
+            const auto product = _mm256_mul_epu32(x, _mm256_srli_epi64(x, 32));
+            const auto swapped = _mm256_shuffle_epi32(data, 0x4e);
+            lanes[j] = _mm256_add_epi64(_mm256_add_epi64(lanes[j], product), swapped);
         }
+        secret = _mm256_add_epi64(secret, primes);
     }
     uint64_t words[16];
     std::memcpy(words, lanes, sizeof(words));

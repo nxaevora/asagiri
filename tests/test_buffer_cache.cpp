@@ -76,6 +76,17 @@ void page_digests() {
 
     std::vector<uint8_t> data(4097, 0x3c);
     auto* bytes = data.data() + 1;
+    bytes[0] = 0x9e;
+    const auto original = hash_bytes_128(bytes, 4096);
+    std::swap(bytes[0], bytes[128]);
+    check(hash_bytes_128(bytes, 4096) != original, "stripe order");
+    std::swap(bytes[0], bytes[128]);
+    for (unsigned bit = 0; bit < 4096 * 8; ++bit) {
+        bytes[bit / 8] ^= 1u << (bit % 8);
+        check(hash_bytes_128(bytes, 4096) != original, "every page bit matters");
+        bytes[bit / 8] ^= 1u << (bit % 8);
+    }
+    check(hash_bytes_128(bytes, 4096) == original, "stable page digest");
     for (unsigned n : {0, 1, 7, 15, 16, 63, 64, 65, 255, 256, 383, 4096}) {
         const auto digest = hash_bytes_128(bytes, n);
         check(digest != hash_bytes_128(bytes, n ? n - 1 : 1), "length changes hash");
@@ -378,6 +389,8 @@ void staging(Fixture& f) {
     stage(fourth, 256);
     check(fourth.uploads.size() == 1, "written page excluded from commit");
     check(fourth.write({base, 64}, error), "overwrite staged page");
+    check(!fourth.staged_pages.contains(base) && fourth.owned.contains_entire(base, 64) &&
+          !fourth.owned.contains_entire(base, 65), "write removes staged page");
     stage(fourth, 768);
     check(fourth.uploads.size() == 2 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
     check(fourth.has_fallback, "overwritten full upload must preserve order");

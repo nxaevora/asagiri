@@ -199,9 +199,19 @@ void OwnedSpans::copy_gpu_written(const RangeTable& table) {
     }
 }
 
+bool OwnedSpans::contains_entire(uint64_t address, uint64_t size) const {
+    if (!size || empty()) { return false; }
+    const auto end = address + std::min(size, UINT64_MAX - address);
+    if (address < entries_.front().start || end > entries_.back().end) { return false; }
+    auto it = std::lower_bound(entries_.begin(), entries_.end(), address,
+                               [](Interval e, uint64_t at) { return e.end <= at; });
+    return it != entries_.end() && it->start <= address && it->end >= end;
+}
+
 bool OwnedSpans::overlaps_gpu_written(uint64_t address, uint64_t size) const {
     if (!size || empty()) { return false; }
     const auto end = address + std::min(size, UINT64_MAX - address);
+    if (end <= entries_.front().start || address >= entries_.back().end) { return false; }
     auto it = std::lower_bound(entries_.begin(), entries_.end(), address,
                                [](Interval e, uint64_t at) { return e.end <= at; });
     return it != entries_.end() && it->start < end;
@@ -260,6 +270,7 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, 
     }
     bool invalidated = staged_subpages.erase_range(span.address, span.size);
     if (span.size > 64 * kPage) {
+        has_large_write = true;
         invalidated |= staged_pages.erase_range_and_check(span.address, span.address + span.size);
     } else {
         for (auto p = span.address & ~(kPage - 1); p < span.address + span.size; p += kPage) {
@@ -292,7 +303,15 @@ void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callb
 bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                         std::string& error) {
     ProfileTimer timer(plan.profile, &Profile::buffer_stage);
+    if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
+        error = "invalid device buffer span";
+        return false;
+    }
+    const auto end = span.address + span.size;
+    const auto page_start = span.address & ~(kPage - 1);
+    if (((end - 1) & ~(kPage - 1)) == page_start && plan.staged_pages.contains(page_start)) { return true; }
     if (!plan.request(span, error)) { return false; }
+    if (plan.owned.contains_entire(span.address, span.size)) { return true; }
     const auto& owned = plan.owned;
     bool has_data = false;
     auto upload = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
@@ -300,6 +319,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         StagingSlice slice;
         if (!staging_->allocate(plan.serial, length, 4, slice, error)) { return false; }
         std::memcpy(slice.mapped, bytes, length);
+        if (plan.profile) { plan.upload_bytes += length; }
         plan.uploads.push_back({address, slice});
         return true;
     };
@@ -308,6 +328,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         has_data = true;
         asagiri_mem::Digest128 hashes[kUploadBatch / kPage];
         bool unchanged[kUploadBatch / kPage];
+        if (plan.profile) { plan.hash_bytes += length; }
         const auto count = length / kPage;
         for (size_t i = 0; i < count; ++i) {
             hashes[i] = asagiri_mem::hash_bytes_128(bytes + i * kPage, kPage);
@@ -410,7 +431,6 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         }
         return true;
     };
-    const auto end = span.address + span.size;
     if (owned.overlaps_gpu_written(span.address, span.size)) {
         has_data = true;
         const auto& entries = owned.entries();
@@ -582,8 +602,15 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
         const auto dst = resolve({upload.address, upload.source.size});
         if (!dst) { error = "missing upload destination"; return false; }
         const VkBufferCopy copy{upload.source.offset, upload.address - dst->start, upload.source.size};
-        if (plan.has_fallback) {
-            const auto end = upload.address + copy.size;
+        // Only a write or a partial mapping can make a page appear twice.
+        const auto end = upload.address + copy.size;
+        bool track = plan.has_large_write;
+        if (plan.has_fallback && !track) {
+            for (auto p = upload.address & ~(kPage - 1); p < end; p += kPage) {
+                if (plan.written_pages.contains(p)) { track = true; break; }
+            }
+        }
+        if (plan.has_fallback && track) {
             auto it = std::lower_bound(destinations_.begin(), destinations_.end(), upload.address,
                                        [](Span s, uint64_t at) { return s.address + s.size <= at; });
             if (it != destinations_.end() && it->address < end) {

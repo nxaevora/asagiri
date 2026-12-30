@@ -151,6 +151,7 @@ bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDes
     }
     if (!allocate(vk, device, layout, writes, set, error)) { return false; }
     for (auto& w : writes) { w.dstSet = set; }
+    ++updates;
     vk.updateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     const auto offset = arena_.size();
     arena_.insert(arena_.end(), key_.begin(), key_.end());
@@ -532,10 +533,12 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                      ? &record_.stage_sets[stage.memo_id] : nullptr;
         if (cached && cached->set && cached->layout_rev == record_.image_layout_rev &&
             cached->shader_uid == stage.shader->uid && cached->depth == depth.get()) {
+            if (batch.plan.profile) { ++batch.prof_set_hit; }
             read_only |= cached->depth_ro;
             bind(meta.header.descriptor_set, cached->set);
             continue;
         }
+        if (batch.plan.profile) { ++batch.prof_set_miss; }
         bool stage_ro = false;
         VkDescriptorSet set{};
         auto& writes = writes_;

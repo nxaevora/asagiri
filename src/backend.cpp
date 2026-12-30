@@ -385,6 +385,7 @@ void Batch::reset() noexcept {
     present.clear();
     display_upload = {};
     rendered.clear();
+    prof_set_hit = prof_set_miss = 0;
     prof_memo_hit = prof_memo_miss = 0;
     ++render_rev;
     error.clear();
@@ -392,6 +393,8 @@ void Batch::reset() noexcept {
 
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
+    record_.pass.starts = 0;
+    if (batch.arena) { batch.arena->updates = 0; }
     record_.stage_sets.clear();
     record_.stage_sets.resize(size_t(batch.prep_cache.next_memo_id) + 1);
     batch.previous_counters = feedback_counters_;
@@ -465,6 +468,16 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
 
 void Backend::finish(Batch& batch, bool submitted) {
     record_.memo = {};
+    if (auto* p = batch.plan.profile; p && batch.recording_started) {
+        p->memo_hit.fetch_add(batch.prof_memo_hit, std::memory_order_relaxed);
+        p->memo_miss.fetch_add(batch.prof_memo_miss, std::memory_order_relaxed);
+        p->rec_set_hit.fetch_add(batch.prof_set_hit, std::memory_order_relaxed);
+        p->rec_set_miss.fetch_add(batch.prof_set_miss, std::memory_order_relaxed);
+        p->hash_bytes.fetch_add(batch.plan.hash_bytes, std::memory_order_relaxed);
+        p->upload_bytes.fetch_add(batch.plan.upload_bytes, std::memory_order_relaxed);
+        p->vk_updates.fetch_add(batch.arena ? batch.arena->updates : 0, std::memory_order_relaxed);
+        p->rec_passes.fetch_add(record_.pass.starts, std::memory_order_relaxed);
+    }
     textures_.finish_recording(submitted);
     if (!submitted && batch.recording_started) {
         for (auto it = batch.layout_rollback.rbegin(); it != batch.layout_rollback.rend(); ++it) {

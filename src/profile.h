@@ -19,6 +19,7 @@ struct Profile {
     Counter prep_total{}, prep_stage{}, submit_commit{};
     Counter decode{}, buffer_stage{}, texture_prepare{}, record{}, submit_wait{};
     Counter rb_wait{}, rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{}, rb_inline{};
+    Counter memo_hit{}, memo_miss{}, rec_set_hit{}, rec_set_miss{}, hash_bytes{}, upload_bytes{}, vk_updates{}, rec_passes{};
     Counter draws{}, xfb_draws{}, uploads{};
     Clock::time_point start = Clock::now();
     uint64_t frames = 0;
@@ -39,12 +40,15 @@ struct Profile {
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
                       "record_us=%.1f rb_wait_us=%.1f rb_copy_us=%.1f rb_calls=%.1f rb_entries=%.1f rb_kb=%.1f rb_inline=%.1f "
                       "submit_wait_us=%.1f draws=%.1f xfb_draws=%.1f uploads=%.1f "
-                      "prep_stage_us=%.1f prep_total_us=%.1f submit_commit_us=%.1f",
+                      "prep_stage_us=%.1f prep_total_us=%.1f submit_commit_us=%.1f "
+                      "memo=%.1f/%.1f rec_set=%.1f/%.1f hash_kb=%.1f up_kb=%.1f vk_upd=%.1f passes=%.1f",
                       static_cast<unsigned long long>(frames), average(decode) / 1000, average(buffer_stage) / 1000,
                       average(texture_prepare) / 1000, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
                       average(rb_inline), average(submit_wait) / 1000, average(draws), average(xfb_draws), average(uploads),
-                      average(prep_stage) / 1000, average(prep_total) / 1000, average(submit_commit) / 1000);
+                      average(prep_stage) / 1000, average(prep_total) / 1000, average(submit_commit) / 1000,
+                      average(memo_hit), average(memo_miss), average(rec_set_hit), average(rec_set_miss),
+                      average(hash_bytes) / 1024, average(upload_bytes) / 1024, average(vk_updates), average(rec_passes));
         frames = 0;
         start = now;
         log(user, ASAGIRI_LOG_INFO, line);

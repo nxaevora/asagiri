@@ -231,6 +231,7 @@ struct Batch {
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
+    uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;
     void mark_rendered(uint64_t address) {
@@ -265,6 +266,7 @@ class DescriptorPoolArena {
     size_t used_ = 0;
     void grow();
 public:
+    uint64_t updates = 0;
     std::vector<VkBufferView> views;
     bool reset(const VulkanLoader&, VkDevice);
     void destroy(const VulkanLoader&, VkDevice);

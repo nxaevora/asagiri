@@ -759,6 +759,7 @@ bool RenderPassController::start(const VulkanLoader& loader, VkCommandBuffer cb,
     if (formats.stencil) { info.pStencilAttachment = &stencil; }
     end(loader, cb);
     loader.cmdBeginRendering(cb, &info);
+    ++starts;
     open_ = true;
     active_ = targets;
     return true;

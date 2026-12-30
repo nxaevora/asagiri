@@ -81,6 +81,7 @@ public:
     bool erase_range(uint64_t address, uint64_t size);
     void clear() noexcept { entries_.clear(); }
     void copy_gpu_written(const RangeTable& table);
+    bool contains_entire(uint64_t address, uint64_t size) const;
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     void mark_gpu_written(uint64_t address, uint64_t size);
     const std::vector<Interval>& entries() const { return entries_; }
@@ -105,7 +106,8 @@ struct BufferPlan {
     PageSet written_pages;
     PageSet staged_pages;
     std::vector<Upload> uploads;
-    bool has_fallback = false;
+    bool has_fallback = false, has_large_write = false;
+    uint64_t hash_bytes = 0, upload_bytes = 0;
     struct Write {
         Span span;
         uint8_t inline_len = 0;
@@ -120,7 +122,8 @@ struct BufferPlan {
     void reset() noexcept {
         profile = nullptr;
         serial = sync_token = last_req_start = last_req_end = 0;
-        has_fallback = migrated = false;
+        hash_bytes = upload_bytes = 0;
+        has_fallback = has_large_write = migrated = false;
         owned.clear();
         staged_subpages.clear();
         requests.clear();

@@ -80,6 +80,7 @@ private:
 // begin() or clear_*(). End before barriers, transfers, or vkEndCommandBuffer.
 class RenderPassController {
 public:
+    uint64_t starts = 0;
     bool matches(const RenderTargets& targets) const;
     void end(const VulkanLoader& loader, VkCommandBuffer cb);
     bool begin(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, std::string& error);
