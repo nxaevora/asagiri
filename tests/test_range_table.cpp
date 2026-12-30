@@ -145,6 +145,7 @@ struct LoaderRecorder {
     uint64_t next_buffer = 1;
     uint64_t next_memory = 1;
     std::vector<VkViewport> viewports;
+    uint32_t copy_commands = 0;
     std::vector<RecordedCopy> copies;
     std::vector<RecordedBarrier> barriers;
     std::vector<RecordedMemoryRange> invalidates;
@@ -383,6 +384,7 @@ void VKAPI_CALL fake_cmd_pipeline_barrier(VkCommandBuffer command_buffer, VkPipe
 void VKAPI_CALL fake_cmd_copy_buffer(VkCommandBuffer command_buffer, VkBuffer source, VkBuffer destination,
                                      uint32_t region_count, const VkBufferCopy* regions) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    ++g_loader_state.copy_commands;
     if (regions == nullptr) { return; }
     for (uint32_t i = 0; i < region_count; ++i) {
         const VkBufferCopy& region = regions[i];
@@ -432,6 +434,7 @@ void reset_loader(VkResult wait_result = VK_SUCCESS) {
     g_loader_state.invalidate_result = VK_SUCCESS;
     g_loader_state.memory_type_bits = UINT32_MAX;
     g_loader_state.viewports.clear();
+    g_loader_state.copy_commands = 0;
     g_loader_state.copies.clear();
     g_loader_state.barriers.clear();
     g_loader_state.invalidates.clear();
@@ -563,6 +566,8 @@ struct TestState {
     std::string last_message;
     std::vector<MemoryFindCall> finds;
     bool find_null = false;
+    bool mapped_by_address = false;
+    size_t fail_submit = 0;
     std::vector<uint8_t> host_buffer = std::vector<uint8_t>(kRangeSize);
     asagiri_result submit_result = ASAGIRI_RESULT_OK;
     std::vector<RecordedSubmit> submits;
@@ -582,6 +587,11 @@ void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
     call.thread = std::this_thread::get_id();
     state->finds.push_back(call);
     if (state->find_null) { return nullptr; }
+    if (state->mapped_by_address) {
+        const auto offset = address - kBaseAddress;
+        if (offset > state->host_buffer.size() || length > state->host_buffer.size() - offset) { return nullptr; }
+        return state->host_buffer.data() + offset;
+    }
     return state->host_buffer.data();
 }
 
@@ -624,6 +634,7 @@ asagiri_result on_submit_readback(void* user_data, asagiri_vulkan_handle command
     submit.fence = fence;
     submit.thread = std::this_thread::get_id();
     state->submits.push_back(submit);
+    if (state->submits.size() == state->fail_submit) { return ASAGIRI_RESULT_UNSUPPORTED; }
     return state->submit_result;
 }
 
@@ -1587,6 +1598,97 @@ void test_range_need_read_non_coherent_invalidates() {
     expect_result("destroy non-coherent instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_batched_readback(size_t count) {
+    TestState state;
+    asagiri* instance = create_instance(state, 0u);
+    if (!instance) { return; }
+    reset_loader();
+    state.mapped_by_address = true;
+    std::vector<uint8_t> expected;
+    std::vector<uint8_t> sources[4];
+    for (size_t i = 0; i < count; ++i) {
+        const auto buffer = i % 4;
+        const size_t length = count == 128 ? size_t{16} << (i % 13) : 2688;
+        auto bytes = make_pattern(length, uint8_t(i + i / 256));
+        auto& source = sources[buffer];
+        const auto offset = source.size();
+        source.insert(source.end(), bytes.begin(), bytes.end());
+        expect_result("seed disjoint range",
+                      asagiri_test_range_mark_gpu_written(instance, kBaseAddress + expected.size(), length,
+                                                          i + 1, 0, kDeviceBufferA + buffer, offset),
+                      ASAGIRI_RESULT_OK);
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+        expected.resize(expected.size() + 16, 0xee);
+    }
+    for (size_t i = 0; i < 4; ++i) { set_device_buffer(kDeviceBufferA + i, std::move(sources[i])); }
+    state.host_buffer.assign(expected.size(), 0xee);
+    const auto all = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+    expect_result("read disjoint ranges", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
+    expect_true("one submission and one wait", state.submits.size() == 1 && waited_fences().size() == 1);
+    expect_true("one command per source", g_loader_state.copy_commands == 4 && recorded_copies().size() == count);
+    expect_true("one barrier pair and invalidate", recorded_barriers().size() == 2 && recorded_invalidates().size() == 1);
+    expect_true("exact bytes including gaps", state.host_buffer == expected);
+    expect_result("repeat read", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
+    expect_true("all completed entries clean", state.finds.size() == count);
+    expect_result("destroy batched reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_two_chunk_readback(bool interrupt) {
+    constexpr size_t mib = 1024 * 1024;
+    constexpr size_t first = 8 * mib, second = 12 * mib;
+    TestState state;
+    asagiri* instance = create_instance(state, 0u);
+    if (!instance) { return; }
+    reset_loader();
+    state.mapped_by_address = true;
+    state.host_buffer.assign(first + second, 0xee);
+    auto expected = make_pattern(first + second, 43);
+    std::fill(expected.begin() + kDesignReadbackChunkBytes, expected.end(), 0x71);
+    set_device_buffer(kDeviceBufferA, expected);
+    expect_result("first range", asagiri_test_range_mark_gpu_written(instance, kBaseAddress, first, 1, 0,
+                                                                     kDeviceBufferA, 0), ASAGIRI_RESULT_OK);
+    expect_result("split range", asagiri_test_range_mark_gpu_written(instance, kBaseAddress + first, second, 2, 0,
+                                                                     kDeviceBufferA, first), ASAGIRI_RESULT_OK);
+    const auto all = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+    state.fail_submit = interrupt ? 2 : 0;
+    expect_result("20 MiB read", asagiri_range_need_read(instance, &all),
+                  interrupt ? ASAGIRI_RESULT_UNSUPPORTED : ASAGIRI_RESULT_OK);
+    const auto copies = recorded_copies();
+    expect_true("pack first chunk before splitting", copies.size() == 3 && copies[1].destination_offset == first &&
+                copies[1].size == 8 * mib && copies[2].size == 4 * mib && copies[2].destination_offset == 0);
+    expect_true("two submits and barrier pairs", state.submits.size() == 2 && recorded_barriers().size() == 4);
+    if (interrupt) {
+        const auto entries = read_entries(instance);
+        expect_true("only whole entries retire", entries.size() == 2 && entries[0].state == uint32_t(RangeState::CLEAN) &&
+                    entries[1].state == uint32_t(RangeState::GPU_WRITTEN));
+        expect_true("no failed bytes landed", state.host_buffer.back() == 0xee && waited_fences().size() == 1);
+        expect_result("retry split range", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
+        expect_true("retry only the split entry", state.finds.size() == 3 &&
+                    state.finds.back().address == kBaseAddress + first && state.finds.back().length == second);
+    }
+    expect_true("one wait and invalidate per success", waited_fences().size() == 2 && recorded_invalidates().size() == 2);
+    expect_true("exact 20 MiB readback", state.host_buffer == expected);
+    expect_result("destroy chunked reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_readback_reconciliation() {
+    RangeTable table;
+    RangeWrite old{100, 100, 1, 0, kDeviceBufferA, 0, {}, 31};
+    table.mark_gpu_written_batch(std::span(&old, 1));
+    std::vector<RangeEntry> snapshot;
+    table.query_gpu_written(110, 80, snapshot);
+    table.invalidate(120, 10);
+    RangeWrite newer{140, 10, 1, 0, kDeviceBufferA, 40, {}, 32};
+    table.mark_gpu_written_batch(std::span(&newer, 1));
+    table.mark_read_back(snapshot);
+    const auto& entries = table.entries();
+    expect_true("retain concurrent CPU and GPU replacements", entries.size() == 7 &&
+                entries[0].state == RangeState::GPU_WRITTEN && entries[1].state == RangeState::CLEAN &&
+                entries[2].state == RangeState::INVALIDATED && entries[3].state == RangeState::CLEAN &&
+                entries[4].writer_serial == 32 && entries[5].state == RangeState::CLEAN &&
+                entries[6].state == RangeState::GPU_WRITTEN && entries[6].device_offset == 90);
+}
+
 void test_range_need_read_chunked_copy() {
     constexpr uint64_t kLargeLength = kDesignReadbackChunkBytes + kSubLength;
     constexpr uint64_t kPayloadOffset = 64;
@@ -1932,6 +2034,11 @@ int main() {
     test_range_table_device_buffer_metadata();
     test_range_need_read_device_buffer_coherent();
     test_range_need_read_non_coherent_invalidates();
+    test_batched_readback(128);
+    test_batched_readback(1072);
+    test_two_chunk_readback(false);
+    test_two_chunk_readback(true);
+    test_readback_reconciliation();
     test_range_need_read_chunked_copy();
     test_staging_memory_compatibility();
     test_range_need_read_staging_allocation_failure();

@@ -20,6 +20,7 @@
 #include <type_traits>
 #include <mutex>
 #include <new>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -455,95 +456,154 @@ ReadbackError grow_staging_buffer(asagiri* instance, VkDeviceSize required) {
     return error;
 }
 
-ReadbackError copy_entry_to_host(asagiri* instance, const RangeEntry& entry, void* host) {
-    ReadbackError error;
+struct ReadbackSlice {
+    asagiri_vulkan_handle source;
+    VkBufferCopy region;
+    uint8_t* host;
+};
+
+ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSlice> slices, VkDeviceSize chunk,
+                                  std::vector<const ReadbackSlice*>& order, std::vector<VkBufferCopy>& regions) {
+    // Group device commands without changing the order of potentially aliased host writes.
+    order.clear();
+    for (const auto& slice : slices) { order.push_back(&slice); }
+    std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->source < b->source; });
+
     const VkDevice device = instance->device;
-    const uint64_t total = entry.end - entry.start;
-    std::lock_guard<std::mutex> lock(instance->readback_mutex);
-    error = ensure_readback_objects(instance);
+    std::lock_guard lock(instance->readback_mutex);
+    auto error = ensure_readback_objects(instance);
     if (error.result != ASAGIRI_RESULT_OK) { return error; }
-    uint64_t offset = 0;
-    while (offset < total) {
-        const uint64_t remaining = total - offset;
-        const VkDeviceSize chunk =
-            remaining < kReadbackChunkBytes ? static_cast<VkDeviceSize>(remaining) : kReadbackChunkBytes;
-        error = grow_staging_buffer(instance, chunk);
-        if (error.result != ASAGIRI_RESULT_OK) { return error; }
-        VkResult result = instance->loader.resetCommandPool(device, instance->readback_pool, 0);
+    error = grow_staging_buffer(instance, chunk);
+    if (error.result != ASAGIRI_RESULT_OK) { return error; }
+    VkResult result = instance->loader.resetCommandPool(device, instance->readback_pool, 0);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetPoolError, result);
+        return error;
+    }
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    result = instance->loader.beginCommandBuffer(instance->readback_cb, &begin_info);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackBeginError, result);
+        return error;
+    }
+    VkMemoryBarrier to_transfer{};
+    to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_transfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
+    for (size_t first = 0; first < order.size();) {
+        const auto source = order[first]->source;
+        regions.clear();
+        do {
+            regions.push_back(order[first++]->region);
+        } while (first < order.size() && order[first]->source == source);
+        instance->loader.cmdCopyBuffer(instance->readback_cb, to_vulkan_handle<VkBuffer>(source),
+                                       instance->staging_buf, uint32_t(regions.size()), regions.data());
+    }
+    VkMemoryBarrier to_host{};
+    to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
+    result = instance->loader.endCommandBuffer(instance->readback_cb);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackEndError, result);
+        return error;
+    }
+    result = instance->loader.resetFences(device, 1, &instance->readback_fence);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetFenceError, result);
+        return error;
+    }
+    const asagiri_result submit_result = instance->callbacks.submit_readback(
+        instance->user_data, from_vulkan_handle(instance->readback_cb),
+        from_vulkan_handle(instance->readback_fence));
+    if (submit_result != ASAGIRI_RESULT_OK) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackSubmitError,
+                           static_cast<int>(submit_result));
+        return error;
+    }
+    result = instance->loader.waitForFences(device, 1, &instance->readback_fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackWaitError, result);
+        return error;
+    }
+    if (!instance->host_memory_coherent) {
+        VkMappedMemoryRange invalidate{};
+        invalidate.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        invalidate.memory = instance->staging_mem;
+        invalidate.offset = 0;
+        invalidate.size = VK_WHOLE_SIZE;
+        result = instance->loader.invalidateMappedMemoryRanges(device, 1, &invalidate);
         if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetPoolError, result);
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackInvalidateError, result);
             return error;
         }
-        VkCommandBufferBeginInfo begin_info{};
-        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        result = instance->loader.beginCommandBuffer(instance->readback_cb, &begin_info);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackBeginError, result);
-            return error;
-        }
-        VkMemoryBarrier to_transfer{};
-        to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        to_transfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
-        VkBufferCopy region{};
-        region.srcOffset = entry.device_offset + offset;
-        region.dstOffset = 0;
-        region.size = chunk;
-        instance->loader.cmdCopyBuffer(instance->readback_cb, to_vulkan_handle<VkBuffer>(entry.device_buffer),
-                                       instance->staging_buf, 1, &region);
-        VkMemoryBarrier to_host{};
-        to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-        result = instance->loader.endCommandBuffer(instance->readback_cb);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackEndError, result);
-            return error;
-        }
-        result = instance->loader.resetFences(device, 1, &instance->readback_fence);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetFenceError, result);
-            return error;
-        }
-        const asagiri_result submit_result = instance->callbacks.submit_readback(
-            instance->user_data, from_vulkan_handle(instance->readback_cb),
-            from_vulkan_handle(instance->readback_fence));
-        if (submit_result != ASAGIRI_RESULT_OK) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackSubmitError,
-                               static_cast<int>(submit_result));
-            return error;
-        }
-        result = instance->loader.waitForFences(device, 1, &instance->readback_fence, VK_TRUE, UINT64_MAX);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackWaitError, result);
-            return error;
-        }
-        if (!instance->host_memory_coherent) {
-            VkMappedMemoryRange invalidate{};
-            invalidate.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            invalidate.memory = instance->staging_mem;
-            invalidate.offset = 0;
-            invalidate.size = VK_WHOLE_SIZE;
-            result = instance->loader.invalidateMappedMemoryRanges(device, 1, &invalidate);
-            if (result != VK_SUCCESS) {
-                set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackInvalidateError, result);
-                return error;
-            }
-        }
-        if (instance->staging_ptr == nullptr) {
-            set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError,
-                               VK_ERROR_MEMORY_MAP_FAILED);
-            return error;
-        }
-        std::memcpy(static_cast<uint8_t*>(host) + offset, instance->staging_ptr, static_cast<size_t>(chunk));
-        offset += chunk;
+    }
+    if (instance->staging_ptr == nullptr) {
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError,
+                           VK_ERROR_MEMORY_MAP_FAILED);
+        return error;
+    }
+    for (const auto& slice : slices) {
+        const auto* bytes = static_cast<const uint8_t*>(instance->staging_ptr) + slice.region.dstOffset;
+        std::memcpy(slice.host, bytes, size_t(slice.region.size));
     }
     return error;
+}
+
+ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& written, size_t& completed) {
+    // Resolve every mapping on the caller thread before taking the staging lock.
+    std::vector<uint8_t*> hosts;
+    hosts.reserve(written.size());
+    for (auto& entry : written) {
+        const auto length = entry.end - entry.start;
+        auto* host = instance->callbacks.memory_find(instance->user_data, entry.start, length);
+        if (!host) {
+            log_range_warning(instance, kRangeReadCall, kRangeHostNull, entry.start, length);
+            continue;
+        }
+        if (&written[hosts.size()] != &entry) { written[hosts.size()] = std::move(entry); }
+        hosts.push_back(static_cast<uint8_t*>(host));
+    }
+    written.resize(hosts.size());
+    if (written.empty()) { return {}; }
+
+    // A chunk contains at most one slice per entry. Allocate all scratch before
+    // recording so a later chunk cannot fail to allocate after an earlier copy.
+    std::vector<ReadbackSlice> slices;
+    std::vector<const ReadbackSlice*> order;
+    std::vector<VkBufferCopy> regions;
+    slices.reserve(written.size());
+    order.reserve(written.size());
+    regions.reserve(written.size());
+    size_t next = 0;
+    uint64_t offset = 0;
+    while (next < written.size()) {
+        slices.clear();
+        VkDeviceSize used = 0;
+        while (next < written.size() && used < kReadbackChunkBytes) {
+            const auto& entry = written[next];
+            if (!entry.device_buffer) { ++next; continue; }
+            const auto length = entry.end - entry.start;
+            const auto bytes = std::min<VkDeviceSize>(length - offset, kReadbackChunkBytes - used);
+            slices.push_back({entry.device_buffer, {entry.device_offset + offset, used, bytes}, hosts[next] + offset});
+            used += bytes;
+            offset += bytes;
+            if (offset == length) { ++next; offset = 0; }
+        }
+        if (used) {
+            auto error = copy_readback_chunk(instance, slices, used, order, regions);
+            if (error.result != ASAGIRI_RESULT_OK) { return error; }
+        }
+        // A range crossing a chunk boundary remains GPU-owned until its final slice lands.
+        completed = next;
+    }
+    return {};
 }
 
 struct ReadbackWaitResult {
@@ -1207,41 +1267,23 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
             if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
         }
     } reader{instance};
-    std::vector<RangeEntry> read_back;
     try {
         const auto wait = wait_for_range_writers(instance, copy, written);
         if (wait.vk != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait.vk);
         }
         if (wait.result != ASAGIRI_RESULT_OK) { return wait.result; }
-        read_back.reserve(written.size());
-        for (const RangeEntry& entry : written) {
-            const uint64_t length = entry.end - entry.start;
-            void* host = instance->callbacks.memory_find(instance->user_data, entry.start, length);
-            if (host == nullptr) {
-                log_range_warning(instance, kRangeReadCall, kRangeHostNull, entry.start, length);
-                continue;
-            }
-            if (entry.device_buffer != 0) {
-                const ReadbackError error = copy_entry_to_host(instance, entry, host);
-                if (error.result != ASAGIRI_RESULT_OK) {
-                    log_readback_error(instance, error);
-                    return error.result;
-                }
-            }
-            read_back.push_back(entry);
+        size_t completed = 0;
+        const auto error = copy_entries_to_host(instance, written, completed);
+        if (completed) {
+            std::lock_guard lock(instance->range_mutex);
+            instance->range_table.mark_read_back(std::span(written).first(completed));
         }
-        if (!read_back.empty()) {
-            std::lock_guard<std::mutex> lock(instance->range_mutex);
-            for (const RangeEntry& entry : read_back) {
-                instance->range_table.mark_read_back(entry.start, entry.end - entry.start,
-                                                     entry.writer_sync_token, entry.writer_serial);
-            }
-        }
+        if (error.result != ASAGIRI_RESULT_OK) { log_readback_error(instance, error); }
+        return error.result;
     } catch (const std::bad_alloc&) {
         return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
     }
-    return ASAGIRI_RESULT_OK;
 }
 
 extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {

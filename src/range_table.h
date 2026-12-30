@@ -57,6 +57,8 @@ public:
     void clear_writer_fence(uint64_t writer_sync_token, uint64_t serial = 0) noexcept;
     // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
     void mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial = 0);
+    // Completed, sorted, non-overlapping subranges from query_gpu_written.
+    void mark_read_back(std::span<const RangeEntry> completed);
     // Sets [address, address + length) to INVALIDATED and clears its writer metadata.
     void invalidate(uint64_t address, uint64_t length);
     void clear();

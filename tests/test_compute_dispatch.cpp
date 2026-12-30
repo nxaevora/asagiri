@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "increment_fixture.h"
+#include "record_counts.h"
 
 #include <algorithm>
 
 using namespace increment;
+
+namespace {
+unsigned readback_waits;
+PFN_vkWaitForFences wait_fences;
+
+VkResult VKAPI_CALL count_wait(VkDevice dev, uint32_t n, const VkFence* fences, VkBool32 all, uint64_t timeout) {
+    ++readback_waits;
+    return wait_fences(dev, n, fences, all, timeout);
+}
+} // namespace
 
 int main() {
     render_test::Fixture f;
@@ -46,10 +57,14 @@ int main() {
                                    kNvnOpDispatch, 16, 16, 0, kGroups, 1, 1, 0});
     }
     if (!f.submit(batch)) { return 1; }
+    // The fixture has waited for submission_done. Count only the readback fence.
+    auto& vk = asagiri_test_loader(f.instance);
+    wait_fences = vk.waitForFences;
+    vk.waitForFences = count_wait;
+    const asagiri_range all{sizeof(all), kVersion, ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH};
+    if (asagiri_range_need_read(f.instance, &all) != ASAGIRI_RESULT_OK || readback_waits != 1) { return 1; }
     for (unsigned i = 0; i < 64; ++i) {
         const uint32_t address = base + 4096 * i;
-        asagiri_range range{sizeof(range), kVersion, address, kBytes};
-        if (asagiri_range_need_read(f.instance, &range) != ASAGIRI_RESULT_OK) { return 1; }
         for (unsigned j = 0; j < kCount; ++j) {
             uint32_t value;
             std::memcpy(&value, f.memory[address].data() + j * 4, 4);

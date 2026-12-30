@@ -232,26 +232,36 @@ void RangeTable::clear_writer_fence(uint64_t writer_sync_token, uint64_t serial)
 
 void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial) {
     if (!range_ok(address, length)) { return; }
-    const uint64_t end = address + length;
+    RangeEntry entry{};
+    entry.start = address;
+    entry.end = address + length;
+    entry.writer_sync_token = writer_sync_token;
+    entry.writer_serial = serial;
+    mark_read_back(std::span(&entry, 1));
+}
+
+void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
+    // Reconcile the snapshot with live ownership in one pass. A concurrent CPU
+    // invalidation or a newer submission can split or replace any old writer.
+    if (completed.empty()) { return; }
     std::vector<RangeEntry> out;
     out.reserve(entries_.size() + 2);
-    for (const RangeEntry& entry : entries_) {
-        if (entry.end <= address || entry.start >= end) {
-            push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset, entry.owner, entry.writer_serial);
-            continue;
+    auto next = completed.begin();
+    for (const auto& entry : entries_) {
+        auto cursor = entry.start;
+        while (next != completed.end() && next->start < entry.end) {
+            if (next->end > cursor && entry.state == RangeState::GPU_WRITTEN &&
+                entry.writer_sync_token == next->writer_sync_token && entry.writer_serial == next->writer_serial) {
+                const auto start = std::max(cursor, next->start);
+                push_clipped(out, entry, cursor, start);
+                cursor = std::min(entry.end, next->end);
+                push_entry(out, start, cursor, RangeState::CLEAN, 0, 0, entry.device_buffer,
+                           clipped_device_offset(entry, start));
+            }
+            if (next->end > entry.end) { break; }
+            ++next;
         }
-        if (entry.start < address) { push_clipped(out, entry, entry.start, address); }
-        const uint64_t mid_start = std::max(entry.start, address);
-        const uint64_t mid_end = std::min(entry.end, end);
-        if (entry.state == RangeState::GPU_WRITTEN && entry.writer_sync_token == writer_sync_token &&
-            entry.writer_serial == serial) {
-            push_entry(out, mid_start, mid_end, RangeState::CLEAN, 0, 0, entry.device_buffer,
-                       clipped_device_offset(entry, mid_start));
-        } else {
-            push_clipped(out, entry, mid_start, mid_end);
-        }
-        if (entry.end > end) { push_clipped(out, entry, end, entry.end); }
+        push_clipped(out, entry, cursor, entry.end);
     }
     entries_.swap(out);
 }
