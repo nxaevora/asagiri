@@ -148,6 +148,25 @@ void check_stream(const std::vector<uint8_t>& wire) {
           stream.status == DecodeResultCode::OutOfMemory && stream.ops.size() == 33225 &&
           stream.arena.size() == words && stream.lists.size() == 1, "allocation rollback");
 #endif
+    // Four short barriers force growth after the third inline operation.
+    const uint32_t short_list[][6] = {
+        {kNvnOpBarrier, 8, 8, 0, 1, 0}, {kNvnOpBarrier, 8, 8, 0, 2, 0},
+        {kNvnOpBarrier, 8, 8, 0, 3, 0}, {kNvnOpBarrier, 8, 8, 0, 4, 0},
+    };
+    DecodedStream small;
+    small.ops.reserve(3);
+    small.arena.reserve(6);
+    auto append_short = [&] {
+        return decode_command_stream_append(reinterpret_cast<const uint8_t*>(short_list), sizeof(short_list),
+                                            small, error);
+    };
+#ifndef ASAGIRI_TSAN
+    fail_next = true;
+    check(!append_short() && small.status == DecodeResultCode::OutOfMemory &&
+          small.ops.empty() && small.arena.empty() && small.lists.empty(), "rollback during decode growth");
+#endif
+    check(append_short() && small.ops.size() == 4 && small.ops.back().offset == 72 &&
+          small.lists.size() == 1 && small.lists.front().op_count == 4, "short operation growth");
     DecodedOp program;
     stream.ops[15].expand(stream, program);
     const auto& p = std::get<BindProgram>(program.value);

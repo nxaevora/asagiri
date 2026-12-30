@@ -1219,20 +1219,18 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     const size_t begin = out.ops.size(), first_word = out.arena.size();
     error.clear();
     try {
-        size_t count = begin, words = first_word;
-        walk(data, length, [&]<class T>(auto, auto, auto p, auto raw, auto native, auto, EntryError&) {
-            ++count;
-            words += (arena_bytes<T>(p, raw, native) + 7) / 8;
-            return true;
-        });
-        if (count > UINT32_MAX || words > UINT32_MAX) { throw std::bad_alloc(); }
-        out.ops.reserve(count);
-        out.arena.reserve(words);
+        // Budget one stream byte of compact operations and half a byte of arena
+        // per input byte. Pooled streams keep their capacities across frames.
+        if (data && length) {
+            out.ops.reserve(begin + std::min(length / sizeof(CompactOp), UINT32_MAX - begin));
+            out.arena.reserve(first_word + std::min(length / 16, UINT32_MAX - first_word));
+        }
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             static_assert(std::is_trivially_copyable_v<T>);
             T value{};
             if (!decode(p, raw, native, value, err)) { return false; }
+            if (out.ops.size() >= UINT32_MAX) { throw std::bad_alloc(); }
             auto& op = out.ops.emplace_back();
             op.code = static_cast<uint16_t>(code);
             op.offset = offset;
@@ -1250,8 +1248,10 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
                 std::memcpy(op.data, &value, sizeof(T));
             } else {
                 const auto bytes = arena_bytes<T>(p, raw, native);
+                const size_t words_add = (bytes + 7) / 8;
+                if (words_add > UINT32_MAX - out.arena.size()) { throw std::bad_alloc(); }
                 op.arena = {uint32_t(out.arena.size()), uint32_t(bytes)};
-                out.arena.resize(out.arena.size() + (bytes + 7) / 8);
+                out.arena.resize(out.arena.size() + words_add);
                 auto* dst = reinterpret_cast<uint8_t*>(out.arena.data() + op.arena.word);
                 if constexpr (std::is_same_v<T, BindProgram>) {
                     const size_t prefix = offsetof(T, words) + value.word_count * 4;
