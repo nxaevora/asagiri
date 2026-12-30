@@ -118,9 +118,16 @@ void profile() {
     };
     p.decode = 5000;
     p.draws = 24;
+    p.rb_wait = 7000;
+    p.rb_copy = 11000;
+    p.rb_calls = 3;
+    p.rb_entries = 9;
+    p.rb_bytes = 5120;
     p.complete(true, p.start + 4999ms, log, &line);
     check(line.empty(), "no early report");
     p.complete(true, p.start + 5s, log, &line);
+    check(line.contains("rb_wait_us=3.5 rb_copy_us=5.5 rb_calls=1.5 rb_entries=4.5 rb_kb=2.5") &&
+          !p.rb_wait && !p.rb_copy && !p.rb_calls && !p.rb_entries && !p.rb_bytes, "readback averages and reset");
     check(line.starts_with("ASAGIRI_PROFILE frames=2 decode_us=2.5") && line.contains("draws=12.0") &&
           !p.draws && !p.decode && !p.frames, "five second averages and reset");
 }

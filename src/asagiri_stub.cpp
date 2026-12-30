@@ -574,6 +574,7 @@ ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSli
 
 ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& written, size_t& completed,
                                    std::vector<PendingDigest>& seeds) {
+    ProfileTimer timer(instance->profile.get(), &Profile::rb_copy);
     // Resolve every mapping on the caller thread before taking the staging lock.
     std::vector<uint8_t*> hosts;
     hosts.reserve(written.size());
@@ -622,6 +623,11 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
         if (used) {
             auto error = copy_readback_chunk(instance, slices, used, order, regions, seeds);
             if (error.result != ASAGIRI_RESULT_OK) { return error; }
+            if (auto* profile = instance->profile.get()) {
+                // Count a split entry only in the chunk that finishes it.
+                profile->rb_entries.fetch_add(slices.size() - (offset != 0), std::memory_order_relaxed);
+                profile->rb_bytes.fetch_add(used, std::memory_order_relaxed);
+            }
         }
         // A range crossing a chunk boundary remains GPU-owned until its final slice lands.
         completed = next;
@@ -636,6 +642,7 @@ struct ReadbackWaitResult {
 
 ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range& range,
                                           std::vector<RangeEntry>& written) {
+    ProfileTimer timer(instance->profile.get(), &Profile::rb_wait);
     std::vector<asagiri_vulkan_handle> fences;
     {
         std::unique_lock lock(instance->range_mutex);
@@ -1316,7 +1323,9 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
             if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
         }
     } reader{instance};
-    ProfileTimer timer(instance->profile.get(), &Profile::readback);
+    if (auto* profile = instance->profile.get()) {
+        profile->rb_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     try {
         const auto wait = wait_for_range_writers(instance, copy, written);
         if (wait.vk != VK_SUCCESS) {

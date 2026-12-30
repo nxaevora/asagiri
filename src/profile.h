@@ -12,11 +12,12 @@
 
 namespace asagiri_res {
 
-// Producers only accumulate nanoseconds. The completion thread drains the counters every five seconds.
+// Producers accumulate nanoseconds and work counts. The completion thread drains the counters every five seconds.
 struct Profile {
     using Clock = std::chrono::steady_clock;
     using Counter = std::atomic<uint64_t>;
-    Counter decode{}, buffer_stage{}, texture_prepare{}, record{}, readback{}, submit_wait{};
+    Counter decode{}, buffer_stage{}, texture_prepare{}, record{}, submit_wait{};
+    Counter rb_wait{}, rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{};
     Counter draws{}, xfb_draws{}, uploads{};
     Clock::time_point start = Clock::now();
     uint64_t frames = 0;
@@ -35,9 +36,11 @@ struct Profile {
         char line[512];
         std::snprintf(line, sizeof(line),
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
-                      "record_us=%.1f readback_us=%.1f submit_wait_us=%.1f draws=%.1f xfb_draws=%.1f uploads=%.1f",
+                      "record_us=%.1f rb_wait_us=%.1f rb_copy_us=%.1f rb_calls=%.1f rb_entries=%.1f rb_kb=%.1f "
+                      "submit_wait_us=%.1f draws=%.1f xfb_draws=%.1f uploads=%.1f",
                       static_cast<unsigned long long>(frames), average(decode) / 1000, average(buffer_stage) / 1000,
-                      average(texture_prepare) / 1000, average(record) / 1000, average(readback) / 1000,
+                      average(texture_prepare) / 1000, average(record) / 1000, average(rb_wait) / 1000,
+                      average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
                       average(submit_wait) / 1000, average(draws), average(xfb_draws), average(uploads));
         frames = 0;
         start = now;
