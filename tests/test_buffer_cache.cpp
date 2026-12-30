@@ -7,6 +7,10 @@
 #include <cstdlib>
 #include <cstring>
 
+asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
+extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri*, uint64_t, uint64_t, uint64_t,
+                                                             asagiri_vulkan_handle, asagiri_vulkan_handle, uint64_t);
+
 namespace {
 
 using render_test::Fixture;
@@ -45,6 +49,99 @@ T get(Fixture& f, uint64_t address) {
     T result;
     std::memcpy(&result, ptr, sizeof(T));
     return result;
+}
+
+void page_digests() {
+    using namespace asagiri_mem;
+    // These pages all start in slot 4095. Deletion must shift through the wrap to slot zero.
+    asagiri_res::PageDigestTable chain;
+    for (uint64_t i : {2584, 6765, 9349}) { chain.insert_or_assign(i * 4096, {i, i}); }
+    chain.erase_range(2584 * 4096, 2584 * 4096 + 1);
+    check(chain.find(6765 * 4096) && chain.find(9349 * 4096), "wrapped backward shift");
+    asagiri_res::PageDigestTable table;
+    for (uint64_t i = 0; i < 8192; ++i) { table.insert_or_assign(i * 4096, {i, ~i}); }
+    for (uint64_t i = 0; i < 8192; ++i) {
+        const auto* d = table.find(i * 4096);
+        check(d && *d == Digest128{i, ~i}, "rehash retained every page");
+    }
+    table.erase_range(4095, 4097);
+    table.erase_range(2000 * 4096, 5000 * 4096);
+    for (uint64_t i = 0; i < 8192; ++i) {
+        check(bool(table.find(i * 4096)) == (i >= 2 && (i < 2000 || i >= 5000)), "erase keeps probe chains");
+    }
+    table.insert_or_assign(8191 * 4096, {5, 6});
+    check(table.find(8191 * 4096)->hi == 6, "replace existing digest");
+    table.erase_range(0, UINT64_MAX);
+    for (uint64_t i = 0; i < 8192; ++i) { check(!table.find(i * 4096), "full invalidation"); }
+
+    std::vector<uint8_t> data(4097, 0x3c);
+    auto* bytes = data.data() + 1;
+    for (unsigned n : {0, 1, 7, 15, 16, 63, 64, 65, 4096}) {
+        const auto digest = hash_bytes_128(bytes, n);
+        check(digest != hash_bytes_128(bytes, n ? n - 1 : 1), "length changes hash");
+        for (unsigned i = 0; i < n; ++i) {
+            bytes[i] ^= 1;
+            check(digest != hash_bytes_128(bytes, n), "single bit changes hash");
+            bytes[i] ^= 1;
+        }
+    }
+}
+
+void readback_pages(Fixture& f) {
+    constexpr uint32_t page = 0x900000;
+    RangeTable live;
+    const RangeWrite split[] = {{page, 2048, 11, 0, 1, 0, {}, 1}, {page + 2048, 2048, 11, 0, 2, 0, {}, 1}};
+    live.mark_gpu_written_batch(split);
+    check(live.matches_gpu_written(page, 4096, 11, 1) && !live.matches_gpu_written(page, 4096, 11, 2) &&
+          !live.matches_gpu_written(page, 4096, 12, 1), "continuous writer identity");
+    auto& bytes = f.memory[page];
+    bytes.assign(4096, 0x55);
+    auto fill = [&] {
+        List list;
+        append(list, kNvnOpClearBuffer, {page, 0, 4096, 0, 0x55555555, 0});
+        check(f.submit(list), "write GPU page");
+    };
+    auto uploads = [&] {
+        asagiri_res::BufferPlan plan;
+        plan.serial = UINT64_MAX;
+        asagiri_callbacks cb{};
+        cb.memory_find = Fixture::find;
+        std::string error;
+        check(asagiri_test_buffers(f.instance).stage(plan, {page, 4096}, "test", cb, &f, error), "restage page");
+        return plan.uploads.size();
+    };
+    fill();
+    read(f, page, 4096);
+    check(uploads() == 0, "full readback reused");
+    bytes[33] ^= 1;
+    check(uploads() == 1, "CPU edit uploaded");
+    bytes[33] ^= 1;
+    fill();
+    read(f, page, 4095);
+    check(uploads() == 1, "partial readback cannot seed page");
+
+    // Interpose after the writer snapshot, before readback can publish the digest.
+    static auto submit = f.ctx.vk.queueSubmit;
+    static asagiri* instance = f.instance;
+    static bool replace;
+    for (bool gpu : {false, true}) {
+        fill();
+        replace = gpu;
+        f.ctx.vk.queueSubmit = [](VkQueue queue, uint32_t count, const VkSubmitInfo* info, VkFence fence) {
+            std::thread writer([] {
+                const asagiri_range word{sizeof(word), ASAGIRI_INTERFACE_VERSION, page + 128, 4};
+                auto result = replace ? asagiri_test_range_mark_gpu_written(instance, word.address, word.length,
+                                                                            9999, 0, 0, 0)
+                                      : asagiri_range_need_write(instance, &word);
+                check(result == ASAGIRI_RESULT_OK, "replace part of live writer");
+            });
+            writer.join();
+            return submit(queue, count, info, fence);
+        };
+        read(f, page, 4096);
+        f.ctx.vk.queueSubmit = submit;
+        check(uploads() == 1, gpu ? "newer writer blocks seed" : "CPU invalidation blocks seed");
+    }
 }
 
 void transfers(Fixture& f) {
@@ -269,8 +366,27 @@ void staging(Fixture& f) {
     stage(third, 512);
     check(third.uploads.size() == 1 && third.uploads[0].source.size == 4096, "changed page staged once");
     check(third.write({base, 64}, error), "mark partial GPU write");
-    stage(third, 768);
-    check(third.uploads.size() == 2 && third.uploads.back().source.size == 256, "write invalidates staged page");
+    cache.commit(third);
+    check(!third.overlaps_pending_write({base + 4096, 1u << 26}), "large disjoint input stays deferred");
+    check(!third.owned_flushed && !third.overlaps_pending_write({base + 4096, 8}), "disjoint write stays deferred");
+    BufferPlan fourth;
+    fourth.serial = 4;
+    stage(fourth, 256);
+    check(fourth.uploads.size() == 1, "written page excluded from commit");
+    check(fourth.write({base, 64}, error), "overwrite staged page");
+    stage(fourth, 768);
+    check(fourth.uploads.size() == 2 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
+    BufferPlan mixed;
+    mixed.serial = 5;
+    check(mixed.write({base + 32, 64}, error) && mixed.write({base + 128, 16}, error), "defer two writes");
+    stage(mixed, 0);
+    check(mixed.owned_flushed == 2 && mixed.uploads.size() == 3 &&
+          mixed.uploads[0].address == base && mixed.uploads[0].source.size == 32 &&
+          mixed.uploads[1].address == base + 96 && mixed.uploads[1].source.size == 32 &&
+          mixed.uploads[2].address == base + 144 && mixed.uploads[2].source.size == 112, "exact CPU neighbors");
+    check(mixed.write({base, 65 * 4096}, error), "defer large write");
+    stage(mixed, 4096);
+    check(mixed.owned_flushed == 3 && mixed.uploads.size() == 3, "large GPU write covers page");
 }
 
 void counters(Fixture& f) {
@@ -355,6 +471,7 @@ void events(Fixture& f) {
 } // namespace
 
 int main() {
+    page_digests();
     sparse_copy();
     sparse_copy(); // A second instance gets its own warning.
     Fixture f;
@@ -365,4 +482,5 @@ int main() {
     events(f);
     subpages(f);
     staging(f);
+    readback_pages(f);
 }

@@ -227,7 +227,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         uint32_t value = 0;
         if (span.valid() && index < span.size / 4) {
             const auto address = span.address + index * 4;
-            if (batch.plan.owned.overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
+            if (batch.plan.ownership({address, 4}).overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
             asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
         }
         return value;

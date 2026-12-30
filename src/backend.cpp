@@ -193,7 +193,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
     if (draw.kind >= kDrawKindIndexed) {
         if (!draw.type) {
-            if (batch.plan.owned.overlaps_gpu_written(draw.address, draw.count)) {
+            if (batch.plan.ownership({draw.address, draw.count}).overlaps_gpu_written(draw.address, draw.count)) {
                 return fail(error, "GPU-written 8-bit indices require conversion");
             }
             std::vector<uint8_t> indices(draw.count);

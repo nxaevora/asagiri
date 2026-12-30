@@ -50,6 +50,7 @@ public:
     // Apply all valid writes at once, with later writes taking precedence.
     void mark_gpu_written_batch(std::span<const RangeWrite> writes);
     void patch_device_binding(const RangeWrite& write) noexcept;
+    bool matches_gpu_written(uint64_t address, uint64_t length, uint64_t token, uint64_t serial) const noexcept;
     bool overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept;
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;

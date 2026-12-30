@@ -5,6 +5,7 @@
 #include "asagiri/asagiri.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -70,6 +71,24 @@ inline Digest128 hash_bytes_128(const uint8_t* p, size_t n) {
     uint64_t h0 = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(n);
     uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (static_cast<uint64_t>(n) << 32);
     size_t i = 0;
+    if (n >= 64) {
+        uint64_t h2 = 0x94d049bb133111ebull, h3 = 0x2545f4914f6cdd1dull;
+        auto mix = [](uint64_t h, uint64_t a, uint64_t b) {
+            h = (h ^ a) * 0x9e3779b185ebca87ull;
+            h = (std::rotl(h, 27) + b) * 0xc2b2ae3d27d4eb4full;
+            return h ^ (h >> 31);
+        };
+        for (; n - i >= 64; i += 64) {
+            uint64_t words[8];
+            std::memcpy(words, p + i, sizeof(words));
+            h0 = mix(h0, words[0], words[4]);
+            h1 = mix(h1, words[1], words[5]);
+            h2 = mix(h2, words[2], words[6]);
+            h3 = mix(h3, words[3], words[7]);
+        }
+        h0 += std::rotl(h2, 17) ^ std::rotl(h3, 41);
+        h1 += std::rotl(h3, 23) ^ std::rotl(h2, 37);
+    }
     for (; n - i >= 16; i += 16) {
         uint64_t w0 = 0;
         uint64_t w1 = 0;

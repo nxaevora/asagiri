@@ -89,7 +89,7 @@ void bindings() {
     check(state.bindings.extra_buffers.empty() && state.bindings.images.empty(), "no legacy metadata");
     asagiri_res::BufferPlan plan;
     std::string error;
-    plan.digests.emplace(4096, asagiri_mem::Digest128{});
+    plan.digests.emplace_back(4096, asagiri_mem::Digest128{});
     plan.staged_pages.insert(4096);
     check(plan.write({4100, 32}, error) && !plan.staged_pages.contains(4096), "write invalidates verified page");
 }

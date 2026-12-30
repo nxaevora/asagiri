@@ -188,6 +188,18 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     sorted_.clear();
 }
 
+bool RangeTable::matches_gpu_written(uint64_t address, uint64_t length, uint64_t token, uint64_t serial) const noexcept {
+    if (!range_ok(address, length)) { return false; }
+    const auto end = address + length;
+    for (auto it = first_after(entries_, address); it != entries_.end() && it->start <= address; ++it) {
+        if (it->state != RangeState::GPU_WRITTEN || it->writer_sync_token != token ||
+            it->writer_serial != serial) { return false; }
+        if (it->end >= end) { return true; }
+        address = it->end;
+    }
+    return false;
+}
+
 bool RangeTable::overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept {
     if (!range_ok(address, length)) { return false; }
     for (auto it = first_after(entries_, address); it != entries_.end() && it->start < address + length; ++it) {

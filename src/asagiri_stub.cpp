@@ -456,14 +456,19 @@ ReadbackError grow_staging_buffer(asagiri* instance, VkDeviceSize required) {
     return error;
 }
 
+using asagiri_res::PendingDigest;
+using asagiri_mem::kGuestPageBytes;
+
 struct ReadbackSlice {
+    uint64_t gva, token, serial;
     asagiri_vulkan_handle source;
     VkBufferCopy region;
     uint8_t* host;
 };
 
 ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSlice> slices, VkDeviceSize chunk,
-                                  std::vector<const ReadbackSlice*>& order, std::vector<VkBufferCopy>& regions) {
+                                  std::vector<const ReadbackSlice*>& order, std::vector<VkBufferCopy>& regions,
+                                  std::vector<PendingDigest>& seeds) {
     // Group device commands without changing the order of potentially aliased host writes.
     order.clear();
     for (const auto& slice : slices) { order.push_back(&slice); }
@@ -552,11 +557,18 @@ ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSli
     for (const auto& slice : slices) {
         const auto* bytes = static_cast<const uint8_t*>(instance->staging_ptr) + slice.region.dstOffset;
         std::memcpy(slice.host, bytes, size_t(slice.region.size));
+        // Guest bytes can change immediately. Only fingerprint complete pages in this immutable slice.
+        for (auto off = -slice.gva & asagiri_mem::kGuestPageMask; off + kGuestPageBytes <= slice.region.size;
+             off += kGuestPageBytes) {
+            seeds.push_back({slice.gva + off, slice.token, slice.serial,
+                             asagiri_mem::hash_bytes_128(bytes + off, kGuestPageBytes)});
+        }
     }
     return error;
 }
 
-ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& written, size_t& completed) {
+ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& written, size_t& completed,
+                                   std::vector<PendingDigest>& seeds) {
     // Resolve every mapping on the caller thread before taking the staging lock.
     std::vector<uint8_t*> hosts;
     hosts.reserve(written.size());
@@ -578,6 +590,11 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
     std::vector<ReadbackSlice> slices;
     std::vector<const ReadbackSlice*> order;
     std::vector<VkBufferCopy> regions;
+    size_t pages = 0;
+    for (const auto& entry : written) {
+        if (entry.device_buffer) { pages += (entry.end - entry.start) / kGuestPageBytes; }
+    }
+    seeds.reserve(pages);
     slices.reserve(written.size());
     order.reserve(written.size());
     regions.reserve(written.size());
@@ -591,13 +608,14 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
             if (!entry.device_buffer) { ++next; continue; }
             const auto length = entry.end - entry.start;
             const auto bytes = std::min<VkDeviceSize>(length - offset, kReadbackChunkBytes - used);
-            slices.push_back({entry.device_buffer, {entry.device_offset + offset, used, bytes}, hosts[next] + offset});
+            slices.push_back({entry.start + offset, entry.writer_sync_token, entry.writer_serial, entry.device_buffer,
+                              {entry.device_offset + offset, used, bytes}, hosts[next] + offset});
             used += bytes;
             offset += bytes;
             if (offset == length) { ++next; offset = 0; }
         }
         if (used) {
-            auto error = copy_readback_chunk(instance, slices, used, order, regions);
+            auto error = copy_readback_chunk(instance, slices, used, order, regions, seeds);
             if (error.result != ASAGIRI_RESULT_OK) { return error; }
         }
         // A range crossing a chunk boundary remains GPU-owned until its final slice lands.
@@ -979,6 +997,8 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
 
 #ifdef ASAGIRI_TEST_PUBLICATION
+asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
+
 bool asagiri_test_has_reader(asagiri* instance) {
     std::lock_guard lock(instance->range_mutex);
     return instance->readers != 0;
@@ -1215,9 +1235,15 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                 return refuse(instance, "asagiri recording unavailable", out_reason);
             }
         }
-        if (!snapshot.writes.empty()) {
+        {
             std::lock_guard lock(instance->range_mutex);
-            instance->range_table.mark_gpu_written_batch(snapshot.writes);
+            if (!snapshot.writes.empty()) { instance->range_table.mark_gpu_written_batch(snapshot.writes); }
+            // Invalidate before publishing the submission. A fast readback may already refresh these pages.
+            try {
+                backend.buffers.commit(batch->plan);
+            } catch (const std::bad_alloc&) {
+                backend.buffers.invalidate(0, UINT64_MAX);
+            }
         }
         // No allocation or refusal is possible after the range table commits.
         {
@@ -1229,11 +1255,6 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         backend.commit_textures();
         rollback.serial = 0;
         backend.queue = std::move(candidate);
-        try {
-            backend.buffers.commit(batch->plan);
-        } catch (const std::bad_alloc&) {
-            backend.buffers.invalidate(0, UINT64_MAX);
-        }
         for (auto span : batch->plan.writes) {
             instance->callbacks.range_gpu_written(instance->user_data, span.address, span.size);
         }
@@ -1274,9 +1295,13 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
         }
         if (wait.result != ASAGIRI_RESULT_OK) { return wait.result; }
         size_t completed = 0;
-        const auto error = copy_entries_to_host(instance, written, completed);
+        std::vector<PendingDigest> seeds;
+        const auto error = copy_entries_to_host(instance, written, completed, seeds);
         if (completed) {
             std::lock_guard lock(instance->range_mutex);
+            if (error.result == ASAGIRI_RESULT_OK) {
+                instance->backend.buffers.seed_digests(seeds, instance->range_table);
+            }
             instance->range_table.mark_read_back(std::span(written).first(completed));
         }
         if (error.result != ASAGIRI_RESULT_OK) { log_readback_error(instance, error); }
@@ -1292,8 +1317,8 @@ extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asag
     if (check != ASAGIRI_RESULT_OK) { return check; }
     const bool clear_all = copy.address == ASAGIRI_RANGE_ALL_ADDRESS && copy.length == ASAGIRI_RANGE_ALL_LENGTH;
     try {
-        instance->backend.invalidate({copy.address, copy.length});
         std::lock_guard<std::mutex> lock(instance->range_mutex);
+        instance->backend.invalidate({copy.address, copy.length});
         if (clear_all) {
             instance->range_table.clear();
         } else {

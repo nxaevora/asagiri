@@ -47,6 +47,29 @@ private:
     size_t find(uint64_t page) const;
 };
 
+class PageDigestTable {
+public:
+    const asagiri_mem::Digest128* find(uint64_t page) const;
+    void insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest);
+    void erase_range(uint64_t lo, uint64_t hi);
+
+private:
+    struct Slot {
+        uint64_t page = UINT64_MAX;
+        asagiri_mem::Digest128 digest;
+    };
+    static_assert(sizeof(Slot) == 24);
+    std::vector<Slot> slots_;
+    size_t count_ = 0;
+    size_t locate(uint64_t page) const;
+    void erase(size_t hole);
+};
+
+struct PendingDigest {
+    uint64_t page, token, serial;
+    asagiri_mem::Digest128 digest;
+};
+
 struct BufferPlan {
     struct Upload {
         uint64_t address;
@@ -56,7 +79,11 @@ struct BufferPlan {
     uint64_t sync_token = 0;
     RangeTable owned;
     std::map<uint64_t, uint64_t> requests;
-    std::map<uint64_t, asagiri_mem::Digest128> digests;
+    std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
+    PageSet written_pages;
+    PageSet owned_write_pages;
+    bool owned_write_overflow = false;
+    size_t owned_flushed = 0;
     PageSet staged_pages;
     std::vector<Upload> uploads;
     bool has_fallback = false;
@@ -71,6 +98,8 @@ struct BufferPlan {
         buffer->pinned_serial = serial;
     }
     bool request(Span span, std::string& error);
+    bool overlaps_pending_write(Span span) const;
+    const RangeTable& ownership(Span span);
     bool write(Span span, std::string& error);
 };
 
@@ -84,6 +113,7 @@ public:
                std::string& error);
     void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
+    void seed_digests(std::span<const PendingDigest> pages, const RangeTable& live);
     void commit(const BufferPlan& plan);
 
     // Only the recorder changes the region map. Resolve all requests before emitting the first draw.
@@ -100,7 +130,7 @@ private:
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
     std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
-    std::map<uint64_t, asagiri_mem::Digest128> digests_;
+    PageDigestTable digests_;
 
     // Recorder only. Keep the last region index valid across vector reallocations.
     struct PendingCopy {
