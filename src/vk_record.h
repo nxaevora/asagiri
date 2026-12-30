@@ -84,6 +84,13 @@ struct TextureBinding {
     bool has_native = false;
 };
 
+struct ImageBinding {
+    uint32_t stage = 0;
+    uint32_t slot = 0;
+    uint32_t plural = 0;
+    uint64_t handle = 0;
+};
+
 struct ProgramBinding {
     uint64_t program = 0;
     uint64_t set_ns = 0;
@@ -93,6 +100,9 @@ struct ProgramBinding {
 };
 
 struct BindingTable {
+    asagiri_op::Pool texture_pool;
+    asagiri_op::Pool sampler_pool;
+    std::vector<ImageBinding> images;
     std::vector<BufferBinding> buffers;
     std::vector<TextureBinding> textures;
     std::vector<ProgramBinding> programs;
@@ -166,6 +176,9 @@ struct VkRecordResult {
     VkRecordResultCode code = VkRecordResultCode::Ok;
     std::string error;
 };
+
+// Checks the submission path without emitting commands or changing recording state.
+VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagiri_op::DecodedOp& op);
 
 // Records decoded ops into context.command_buffer. On error, logs one line and leaves state and the command buffer
 // unchanged (the whole list is validated before any op is applied).

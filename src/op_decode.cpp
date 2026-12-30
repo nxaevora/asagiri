@@ -11,7 +11,9 @@
 namespace asagiri_op {
 namespace {
 
+constexpr uint32_t kLegacyPoolBytes = 16;
 constexpr uint32_t kLegacyDrawBytes = 40;
+constexpr uint32_t kLegacyDispatchBytes = 16;
 constexpr uint32_t kLegacyBindTextureBytes = 24;
 constexpr uint32_t kLegacyBindBufferBytes = 32;
 constexpr uint32_t kLegacyBindVertexStreamBytes = 132;
@@ -29,6 +31,34 @@ constexpr uint32_t kLegacyBindStateBytes = 28;
 constexpr uint32_t kLegacyBindProgramBytes = 744;
 constexpr uint32_t kLegacyBindVertexAttribBytes = 68;
 constexpr uint32_t kLegacySetRasterBytes = 16;
+constexpr uint32_t kLegacyClearTextureBytes = 104;
+constexpr uint32_t kLegacyCopyTextureBytes = 168;
+constexpr uint32_t kLegacyReportCounterBytes = 16;
+constexpr uint32_t kLegacyBindImageBytes = 144;
+constexpr uint32_t kLegacyResetCounterBytes = 8;
+constexpr uint32_t kLegacyTransformFeedbackBytes = 16;
+constexpr uint32_t kLegacySignalEventBytes = 24;
+constexpr uint32_t kLegacyWaitEventBytes = 24;
+constexpr uint32_t kLegacyReportValueBytes = 16;
+constexpr uint32_t kLegacyFenceSyncBytes = 24;
+constexpr uint32_t kLegacyWaitSyncBytes = 16;
+constexpr uint32_t kLegacyCopyBufferBytes = 24;
+constexpr uint32_t kLegacyClearBufferBytes = 24;
+constexpr uint32_t kUpdateUniformHeaderBytes = 24;
+constexpr uint32_t kLegacyCopyBufferTextureBytes = 112;
+constexpr uint32_t kLegacyDownsampleBytes = 120;
+
+constexpr uint32_t kReportCounterNativeBytes = 40;
+constexpr uint32_t kResetCounterNativeBytes = 16;
+constexpr uint32_t kCounterMulti = 15;
+constexpr uint32_t kCounterTimestamp = 16;
+constexpr uint32_t kQuerySingle = 0;
+constexpr uint32_t kQueryMulti = 1;
+constexpr uint32_t kQueryTimestamp = 2;
+constexpr uint32_t kMultiReportCount = 4;
+constexpr uint32_t kReportStride = 4;
+constexpr uint32_t kClearKindUint = 2;
+constexpr uint32_t kXfbKindCount = 4;
 
 constexpr uint32_t kBindObjectNativeBytes = 24;
 constexpr uint32_t kTargetBytes = 56;
@@ -65,11 +95,14 @@ struct OpNameEntry {
 };
 
 constexpr OpNameEntry kOpNames[] = {
+    {kNvnOpSetTexturePool, "SET_TEXTURE_POOL"},
+    {kNvnOpSetSamplerPool, "SET_SAMPLER_POOL"},
     {kNvnOpSetRenderTargets, "SET_RENDER_TARGETS"},
     {kNvnOpSetViewport, "SET_VIEWPORT"},
     {kNvnOpSetScissor, "SET_SCISSOR"},
     {kNvnOpClearColor, "CLEAR_COLOR"},
     {kNvnOpBarrier, "BARRIER"},
+    {kNvnOpCall, "CALL"},
     {kNvnOpSetStencil, "SET_STENCIL"},
     {kNvnOpSetBlendColor, "SET_BLEND_COLOR"},
     {kNvnOpSetAlphaRef, "SET_ALPHA_REF"},
@@ -77,15 +110,29 @@ constexpr OpNameEntry kOpNames[] = {
     {kNvnOpBindBuffer, "BIND_BUFFER"},
     {kNvnOpBindState, "BIND_STATE"},
     {kNvnOpDraw, "DRAW"},
+    {kNvnOpDispatch, "DISPATCH"},
     {kNvnOpBindProgram, "BIND_PROGRAM"},
     {kNvnOpSetRaster, "SET_RASTER"},
     {kNvnOpBindVertexAttrib, "BIND_VERTEX_ATTRIB"},
     {kNvnOpBindVertexStream, "BIND_VERTEX_STREAM"},
     {kNvnOpSetDepthRange, "SET_DEPTH_RANGE"},
     {kNvnOpClearDepthStencil, "CLEAR_DEPTH_STENCIL"},
-    {25, "REPORT_COUNTER"},
-    {27, "RESET_COUNTER"},
-    {31, "REPORT_VALUE"},
+    {kNvnOpClearTexture, "CLEAR_TEXTURE"},
+    {kNvnOpCopyTexture, "COPY_TEXTURE"},
+    {kNvnOpReportCounter, "REPORT_COUNTER"},
+    {kNvnOpBindImage, "BIND_IMAGE"},
+    {kNvnOpResetCounter, "RESET_COUNTER"},
+    {kNvnOpTransformFeedback, "TRANSFORM_FEEDBACK"},
+    {kNvnOpSignalEvent, "SIGNAL_EVENT"},
+    {kNvnOpWaitEvent, "WAIT_EVENT"},
+    {kNvnOpReportValue, "REPORT_VALUE"},
+    {kNvnOpFenceSync, "FENCE_SYNC"},
+    {kNvnOpWaitSync, "WAIT_SYNC"},
+    {kNvnOpCopyBuffer, "COPY_BUFFER"},
+    {kNvnOpClearBuffer, "CLEAR_BUFFER"},
+    {kNvnOpUpdateUniform, "UPDATE_UNIFORM"},
+    {kNvnOpCopyBufferTexture, "COPY_BUFFER_TEXTURE"},
+    {kNvnOpDownsample, "DOWNSAMPLE"},
 };
 
 struct EntryError {
@@ -131,30 +178,16 @@ const char* find_op_name(uint32_t code) {
     return nullptr;
 }
 
-bool is_supported_code(uint32_t code) {
-    switch (code) {
-        case kNvnOpSetRenderTargets:
-        case kNvnOpSetViewport:
-        case kNvnOpSetScissor:
-        case kNvnOpClearColor:
-        case kNvnOpBarrier:
-        case kNvnOpSetStencil:
-        case kNvnOpSetBlendColor:
-        case kNvnOpSetAlphaRef:
-        case kNvnOpBindTexture:
-        case kNvnOpBindBuffer:
-        case kNvnOpBindState:
-        case kNvnOpDraw:
-        case kNvnOpBindProgram:
-        case kNvnOpSetRaster:
-        case kNvnOpBindVertexAttrib:
-        case kNvnOpBindVertexStream:
-        case kNvnOpSetDepthRange:
-        case kNvnOpClearDepthStencil:
-            return true;
-        default:
-            return false;
+std::string entry_description(size_t offset, const uint8_t* entry, size_t remaining) {
+    std::string where = "entry at offset " + std::to_string(offset);
+    if (remaining >= sizeof(uint32_t)) {
+        const uint32_t code = read_u32(entry);
+        const char* name = find_op_name(code);
+        where += ": op ";
+        where += name ? name : "UNKNOWN";
+        where += " (code " + std::to_string(code) + ")";
     }
+    return where;
 }
 
 bool set_error(EntryError& err, DecodeResultCode code, std::string reason) {
@@ -179,13 +212,26 @@ bool require_legacy(uint32_t raw_bytes, uint32_t legacy_bytes, EntryError& err) 
     return true;
 }
 
-bool require_typed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
-    if (!require_legacy(raw_bytes, legacy_bytes, err)) { return false; }
+bool require_no_native(uint32_t native_bytes, EntryError& err) {
     if (native_bytes != 0) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "typed op has native_bytes " + std::to_string(native_bytes));
     }
     return true;
+}
+
+bool require_typed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
+    return require_legacy(raw_bytes, legacy_bytes, err) && require_no_native(native_bytes, err);
+}
+
+bool require_size(uint32_t raw_bytes, uint32_t expected, EntryError& err) {
+    if (raw_bytes == expected) { return true; }
+    return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                     "raw_bytes " + std::to_string(raw_bytes) + " is not " + std::to_string(expected));
+}
+
+bool require_fixed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t expected, EntryError& err) {
+    return require_size(raw_bytes, expected, err) && require_no_native(native_bytes, err);
 }
 
 bool require_raw(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
@@ -727,117 +773,335 @@ bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
     return true;
 }
 
-bool decode_entry(uint32_t code, const uint8_t* payload, uint32_t raw_bytes, uint32_t native_bytes, DecodedOp& out,
+bool decode_pool(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Pool& out, EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyPoolBytes, err)) { return false; }
+    out.pool = read_u64(p);
+    out.generation = read_u32(p + 8);
+    out.native_epoch = read_u32(p + 12);
+    return true;
+}
+
+bool decode_dispatch(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Dispatch& out, EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyDispatchBytes, err)) { return false; }
+    out.x = read_u32(p);
+    out.y = read_u32(p + 4);
+    out.z = read_u32(p + 8);
+    out.reserved = read_u32(p + 12);
+    return true;
+}
+
+template <size_t Count> void read_words(const uint8_t* p, uint32_t (&words)[Count]) {
+    for (size_t i = 0; i < Count; ++i) { words[i] = read_u32(p + i * 4); }
+}
+
+bool decode_clear_texture(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ClearTexture& out,
+                          EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyClearTextureBytes, err)) { return false; }
+    read_target(p, out.target);
+    out.kind = read_u32(p + 56);
+    out.mask = read_u32(p + 60);
+    if (out.kind > kClearKindUint) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid texture clear kind");
+    }
+    read_words(p + 64, out.region);
+    read_words(p + 88, out.color);
+    return true;
+}
+
+bool decode_copy_texture(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, CopyTexture& out,
+                         EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyCopyTextureBytes, err)) { return false; }
+    read_target(p, out.dst);
+    read_target(p + kTargetBytes, out.src);
+    out.flags = read_u32(p + 112);
+    out.reserved = read_u32(p + 116);
+    read_words(p + 120, out.dst_region);
+    read_words(p + 144, out.src_region);
+    return true;
+}
+
+bool decode_report_counter(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ReportCounter& out,
+                           EntryError& err) {
+    if (!require_size(raw_bytes, kLegacyReportCounterBytes, err)) { return false; }
+    out.type = read_u32(p);
+    out.reserved = read_u32(p + 4);
+    out.address = read_u64(p + 8);
+    if (out.type > kCounterTimestamp) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid report counter type");
+    }
+    if (native_bytes == 0) { return true; }
+    NativeView native;
+    if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    if (native.size != kReportCounterNativeBytes) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "invalid native report counter size");
+    }
+    const uint8_t* n = native.data;
+    if (read_u32(n + 8) != out.type || read_u64(n + 16) != out.address) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "native report counter does not match legacy");
+    }
+    out.query_kind = read_u32(n + 24);
+    out.report_count = read_u32(n + 28);
+    out.stride = read_u32(n + 32);
+    const uint32_t kind = out.type == kCounterTimestamp ? kQueryTimestamp
+                          : out.type == kCounterMulti   ? kQueryMulti
+                                                        : kQuerySingle;
+    const uint32_t count = out.type == kCounterMulti ? kMultiReportCount : 1;
+    if (out.query_kind != kind || out.report_count != count || out.stride != kReportStride) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "invalid native counter query layout");
+    }
+    out.has_native = true;
+    return true;
+}
+
+bool decode_bind_image(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindImage& out,
+                       EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyBindImageBytes, err)) { return false; }
+    out.stage = read_u32(p);
+    out.first = read_u32(p + 4);
+    out.count = read_u32(p + 8);
+    out.plural = read_u32(p + 12);
+    if (!valid_image_binding(out)) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid image stage or slot range");
+    }
+    for (uint32_t i = 0; i < out.count; ++i) { out.handle[i] = read_u64(p + 16 + i * 8); }
+    return true;
+}
+
+bool decode_reset_counter(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ResetCounter& out,
+                          EntryError& err) {
+    if (!require_size(raw_bytes, kLegacyResetCounterBytes, err)) { return false; }
+    out.type = read_u32(p);
+    out.reserved = read_u32(p + 4);
+    if (out.type > kCounterTimestamp) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid reset counter type");
+    }
+    if (native_bytes == 0) { return true; }
+    NativeView native;
+    if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    if (native.size != kResetCounterNativeBytes) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "invalid native reset counter size");
+    }
+    out.reset_word_table_index = read_u32(native.data + 12);
+    if (read_u32(native.data + 8) != out.type || out.reset_word_table_index != out.type) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "native reset counter does not match legacy");
+    }
+    out.has_native = true;
+    return true;
+}
+
+bool decode_transform_feedback(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, TransformFeedback& out,
+                               EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyTransformFeedbackBytes, err)) { return false; }
+    out.kind = read_u32(p);
+    out.reserved = read_u32(p + 4);
+    out.address = read_u64(p + 8);
+    if (out.kind >= kXfbKindCount) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid transform feedback kind");
+    }
+    return true;
+}
+
+bool decode_signal_event(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, SignalEvent& out,
+                         EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacySignalEventBytes, err)) { return false; }
+    out.event = read_u64(p);
+    out.generation = read_u32(p + 8);
+    out.mode = read_u32(p + 12);
+    out.value = read_u32(p + 16);
+    out.location = read_u32(p + 20);
+    return true;
+}
+
+bool decode_wait_event(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, WaitEvent& out,
+                       EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyWaitEventBytes, err)) { return false; }
+    out.event = read_u64(p);
+    out.generation = read_u32(p + 8);
+    out.mode = read_u32(p + 12);
+    out.value = read_u32(p + 16);
+    out.reserved = read_u32(p + 20);
+    return true;
+}
+
+bool decode_report_value(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ReportValue& out,
+                         EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyReportValueBytes, err)) { return false; }
+    out.value = read_u32(p);
+    out.reserved = read_u32(p + 4);
+    out.address = read_u64(p + 8);
+    return true;
+}
+
+bool decode_fence_sync(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, FenceSync& out,
+                       EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyFenceSyncBytes, err)) { return false; }
+    out.sync = read_u64(p);
+    out.generation = read_u32(p + 8);
+    out.condition = read_u32(p + 12);
+    out.flags = read_u32(p + 16);
+    return true;
+}
+
+bool decode_wait_sync(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, WaitSync& out, EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyWaitSyncBytes, err)) { return false; }
+    out.sync = read_u64(p);
+    out.generation = read_u32(p + 8);
+    out.reserved = read_u32(p + 12);
+    return true;
+}
+
+bool decode_copy_buffer(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, CopyBuffer& out,
+                        EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyCopyBufferBytes, err)) { return false; }
+    out.src = read_u64(p);
+    out.dst = read_u64(p + 8);
+    out.size = read_u64(p + 16);
+    if (out.src > UINT64_MAX - out.size || out.dst > UINT64_MAX - out.size) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "buffer copy range overflows");
+    }
+    return true;
+}
+
+bool decode_clear_buffer(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, ClearBuffer& out,
+                         EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyClearBufferBytes, err)) { return false; }
+    out.dst = read_u64(p);
+    out.size = read_u64(p + 8);
+    out.value = read_u32(p + 16);
+    out.reserved = read_u32(p + 20);
+    if (out.dst > UINT64_MAX - out.size) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "buffer clear range overflows");
+    }
+    return true;
+}
+
+bool decode_update_uniform(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, UpdateUniform& out,
+                           EntryError& err) {
+    if (!require_typed(raw_bytes, native_bytes, kUpdateUniformHeaderBytes, err)) { return false; }
+    out.address = read_u64(p);
+    out.size256 = read_u32(p + 8);
+    out.offset = read_u32(p + 12);
+    out.words = read_u32(p + 16);
+    out.reserved = read_u32(p + 20);
+    if (out.words > kMaxUpdateUniformWords) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "too many uniform update words");
+    }
+    const uint32_t data_bytes = out.words * 4;
+    const uint32_t padded = (data_bytes + kEntryAlignBytes - 1) & ~(kEntryAlignBytes - 1);
+    if (!require_size(raw_bytes, kUpdateUniformHeaderBytes + padded, err)) { return false; }
+    if (out.offset > UINT32_MAX - data_bytes || out.address > UINT64_MAX - out.offset - data_bytes) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "uniform update range overflows");
+    }
+    for (uint32_t i = 0; i < out.words; ++i) { out.data[i] = read_u32(p + kUpdateUniformHeaderBytes + i * 4); }
+    return true;
+}
+
+bool decode_copy_buffer_texture(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, CopyBufferTexture& out,
+                                EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyCopyBufferTextureBytes, err)) { return false; }
+    out.buffer = read_u64(p);
+    read_target(p + 8, out.target);
+    read_words(p + 64, out.region);
+    out.flags = read_u32(p + 88);
+    out.row_stride = read_u32(p + 92);
+    out.image_stride = read_u32(p + 96);
+    out.to_texture = read_u32(p + 100);
+    out.reserved = read_u32(p + 104);
+    if (out.to_texture > 1) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid buffer texture copy direction");
+    }
+    return true;
+}
+
+bool decode_downsample(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Downsample& out,
+                       EntryError& err) {
+    if (!require_fixed(raw_bytes, native_bytes, kLegacyDownsampleBytes, err)) { return false; }
+    read_target(p, out.src);
+    read_target(p + kTargetBytes, out.dst);
+    out.tiled = read_u32(p + 112);
+    out.reserved = read_u32(p + 116);
+    if (out.tiled > 1) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "invalid downsample tiled flag");
+    }
+    return true;
+}
+
+bool decode_entry(uint32_t code, const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, DecodedOp& out,
                   EntryError& err) {
     switch (code) {
-        case kNvnOpSetRenderTargets: {
-            RenderTargets op;
-            if (!decode_render_targets(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetViewport: {
-            Viewport op;
-            if (!decode_viewport(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetScissor: {
-            Scissor op;
-            if (!decode_scissor(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpClearColor: {
-            ClearColor op;
-            if (!decode_clear_color(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBarrier: {
-            Barrier op;
-            if (!decode_barrier(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetStencil: {
-            Stencil op;
-            if (!decode_stencil(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetBlendColor: {
-            BlendColor op;
-            if (!decode_blend_color(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetAlphaRef: {
-            AlphaRef op;
-            if (!decode_alpha_ref(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindTexture: {
-            BindTexture op;
-            if (!decode_bind_texture(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindBuffer: {
-            BindBuffer op;
-            if (!decode_bind_buffer(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindState: {
-            BindState op;
-            if (!decode_bind_state(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpDraw: {
-            Draw op;
-            if (!decode_draw(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindProgram: {
-            BindProgram op;
-            if (!decode_bind_program(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetRaster: {
-            SetRaster op;
-            if (!decode_set_raster(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindVertexAttrib: {
-            BindVertexAttrib op;
-            if (!decode_bind_vertex_attrib(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpBindVertexStream: {
-            BindVertexStream op;
-            if (!decode_bind_vertex_stream(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpSetDepthRange: {
-            DepthRange op;
-            if (!decode_depth_range(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
-        case kNvnOpClearDepthStencil: {
-            ClearDepthStencil op;
-            if (!decode_clear_depth_stencil(payload, raw_bytes, native_bytes, op, err)) { return false; }
-            out.value = std::move(op);
-            return true;
-        }
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool:
+            return decode_pool(p, raw_bytes, native_bytes, out.value.emplace<Pool>(), err);
+        case kNvnOpSetRenderTargets:
+            return decode_render_targets(p, raw_bytes, native_bytes, out.value.emplace<RenderTargets>(), err);
+        case kNvnOpSetViewport:
+            return decode_viewport(p, raw_bytes, native_bytes, out.value.emplace<Viewport>(), err);
+        case kNvnOpSetScissor:
+            return decode_scissor(p, raw_bytes, native_bytes, out.value.emplace<Scissor>(), err);
+        case kNvnOpClearColor:
+            return decode_clear_color(p, raw_bytes, native_bytes, out.value.emplace<ClearColor>(), err);
+        case kNvnOpBarrier:
+            return decode_barrier(p, raw_bytes, native_bytes, out.value.emplace<Barrier>(), err);
+        case kNvnOpSetStencil:
+            return decode_stencil(p, raw_bytes, native_bytes, out.value.emplace<Stencil>(), err);
+        case kNvnOpSetBlendColor:
+            return decode_blend_color(p, raw_bytes, native_bytes, out.value.emplace<BlendColor>(), err);
+        case kNvnOpSetAlphaRef:
+            return decode_alpha_ref(p, raw_bytes, native_bytes, out.value.emplace<AlphaRef>(), err);
+        case kNvnOpBindTexture:
+            return decode_bind_texture(p, raw_bytes, native_bytes, out.value.emplace<BindTexture>(), err);
+        case kNvnOpBindBuffer:
+            return decode_bind_buffer(p, raw_bytes, native_bytes, out.value.emplace<BindBuffer>(), err);
+        case kNvnOpBindState:
+            return decode_bind_state(p, raw_bytes, native_bytes, out.value.emplace<BindState>(), err);
+        case kNvnOpDraw:
+            return decode_draw(p, raw_bytes, native_bytes, out.value.emplace<Draw>(), err);
+        case kNvnOpDispatch:
+            return decode_dispatch(p, raw_bytes, native_bytes, out.value.emplace<Dispatch>(), err);
+        case kNvnOpBindProgram:
+            return decode_bind_program(p, raw_bytes, native_bytes, out.value.emplace<BindProgram>(), err);
+        case kNvnOpSetRaster:
+            return decode_set_raster(p, raw_bytes, native_bytes, out.value.emplace<SetRaster>(), err);
+        case kNvnOpBindVertexAttrib:
+            return decode_bind_vertex_attrib(p, raw_bytes, native_bytes, out.value.emplace<BindVertexAttrib>(), err);
+        case kNvnOpBindVertexStream:
+            return decode_bind_vertex_stream(p, raw_bytes, native_bytes, out.value.emplace<BindVertexStream>(), err);
+        case kNvnOpSetDepthRange:
+            return decode_depth_range(p, raw_bytes, native_bytes, out.value.emplace<DepthRange>(), err);
+        case kNvnOpClearDepthStencil:
+            return decode_clear_depth_stencil(p, raw_bytes, native_bytes, out.value.emplace<ClearDepthStencil>(), err);
+        case kNvnOpClearTexture:
+            return decode_clear_texture(p, raw_bytes, native_bytes, out.value.emplace<ClearTexture>(), err);
+        case kNvnOpCopyTexture:
+            return decode_copy_texture(p, raw_bytes, native_bytes, out.value.emplace<CopyTexture>(), err);
+        case kNvnOpReportCounter:
+            return decode_report_counter(p, raw_bytes, native_bytes, out.value.emplace<ReportCounter>(), err);
+        case kNvnOpBindImage:
+            return decode_bind_image(p, raw_bytes, native_bytes, out.value.emplace<BindImage>(), err);
+        case kNvnOpResetCounter:
+            return decode_reset_counter(p, raw_bytes, native_bytes, out.value.emplace<ResetCounter>(), err);
+        case kNvnOpTransformFeedback:
+            return decode_transform_feedback(p, raw_bytes, native_bytes, out.value.emplace<TransformFeedback>(), err);
+        case kNvnOpSignalEvent:
+            return decode_signal_event(p, raw_bytes, native_bytes, out.value.emplace<SignalEvent>(), err);
+        case kNvnOpWaitEvent:
+            return decode_wait_event(p, raw_bytes, native_bytes, out.value.emplace<WaitEvent>(), err);
+        case kNvnOpReportValue:
+            return decode_report_value(p, raw_bytes, native_bytes, out.value.emplace<ReportValue>(), err);
+        case kNvnOpFenceSync:
+            return decode_fence_sync(p, raw_bytes, native_bytes, out.value.emplace<FenceSync>(), err);
+        case kNvnOpWaitSync:
+            return decode_wait_sync(p, raw_bytes, native_bytes, out.value.emplace<WaitSync>(), err);
+        case kNvnOpCopyBuffer:
+            return decode_copy_buffer(p, raw_bytes, native_bytes, out.value.emplace<CopyBuffer>(), err);
+        case kNvnOpClearBuffer:
+            return decode_clear_buffer(p, raw_bytes, native_bytes, out.value.emplace<ClearBuffer>(), err);
+        case kNvnOpUpdateUniform:
+            return decode_update_uniform(p, raw_bytes, native_bytes, out.value.emplace<UpdateUniform>(), err);
+        case kNvnOpCopyBufferTexture:
+            return decode_copy_buffer_texture(p, raw_bytes, native_bytes, out.value.emplace<CopyBufferTexture>(), err);
+        case kNvnOpDownsample:
+            return decode_downsample(p, raw_bytes, native_bytes, out.value.emplace<Downsample>(), err);
         default:
             return set_error(err, DecodeResultCode::UnsupportedOp, "unsupported op code");
     }
@@ -861,57 +1125,51 @@ DecodeResult decode_command_list(const uint8_t* data, size_t length) {
         size_t offset = 0;
         while (offset < length) {
             const size_t remaining = length - offset;
+            const uint8_t* entry = data + offset;
+            auto where = [&] { return entry_description(offset, entry, remaining); };
             if (remaining < kEntryHeaderBytes) {
                 return fail(DecodeResultCode::TruncatedHeader,
-                            "entry at offset " + std::to_string(offset) + ": header needs 16 bytes, " +
-                                std::to_string(remaining) + " remain");
+                            where() + ": header needs 16 bytes, " + std::to_string(remaining) + " remain");
             }
-            const uint8_t* entry = data + offset;
             const uint32_t code = read_u32(entry + 0);
             const uint32_t bytes = read_u32(entry + 4);
             const uint32_t raw_bytes = read_u32(entry + 8);
             const uint32_t native_bytes = read_u32(entry + 12);
-            const std::string where = "entry at offset " + std::to_string(offset);
             if (bytes % kEntryAlignBytes != 0) {
                 return fail(DecodeResultCode::InvalidEntrySize,
-                            where + ": bytes " + std::to_string(bytes) + " is not a multiple of 8");
+                            where() + ": bytes " + std::to_string(bytes) + " is not a multiple of 8");
             }
             if (raw_bytes % kEntryAlignBytes != 0) {
                 return fail(DecodeResultCode::InvalidEntrySize,
-                            where + ": raw_bytes " + std::to_string(raw_bytes) + " is not a multiple of 8");
+                            where() + ": raw_bytes " + std::to_string(raw_bytes) + " is not a multiple of 8");
             }
             const uint64_t split = static_cast<uint64_t>(raw_bytes) + static_cast<uint64_t>(native_bytes);
             if (split != static_cast<uint64_t>(bytes)) {
                 return fail(DecodeResultCode::InvalidEntrySize,
-                            where + ": raw_bytes " + std::to_string(raw_bytes) + " plus native_bytes " +
+                            where() + ": raw_bytes " + std::to_string(raw_bytes) + " plus native_bytes " +
                                 std::to_string(native_bytes) + " is not bytes " + std::to_string(bytes));
             }
             if (bytes > remaining - kEntryHeaderBytes) {
                 return fail(DecodeResultCode::TruncatedPayload,
-                            where + ": payload needs " + std::to_string(bytes) + " bytes, " +
+                            where() + ": payload needs " + std::to_string(bytes) + " bytes, " +
                                 std::to_string(remaining - kEntryHeaderBytes) + " remain");
             }
-            const char* name = find_op_name(code);
-            const std::string name_text = name != nullptr ? name : "UNKNOWN";
-            if (!is_supported_code(code)) {
-                return fail(DecodeResultCode::UnsupportedOp,
-                            where + ": unsupported op " + name_text + " (code " + std::to_string(code) + ")");
-            }
             const uint8_t* payload = entry + kEntryHeaderBytes;
-            DecodedOp op;
+            DecodedOp& op = ops.emplace_back();
             op.code = code;
+            op.offset = offset;
             EntryError err;
             if (!decode_entry(code, payload, raw_bytes, native_bytes, op, err)) {
-                return fail(err.code, where + ": op " + name_text + " (code " + std::to_string(code) + "): " +
-                                           err.reason);
+                return fail(err.code, where() + ": " + err.reason);
             }
-            ops.push_back(std::move(op));
             offset += static_cast<size_t>(kEntryHeaderBytes) + static_cast<size_t>(bytes);
         }
         result.ops = std::move(ops);
         return result;
     } catch (const std::bad_alloc&) {
-        return fail(DecodeResultCode::OutOfMemory, "out of memory");
+        // Avoid allocating another diagnostic while reporting allocation failure.
+        result.code = DecodeResultCode::OutOfMemory;
+        return result;
     }
 }
 

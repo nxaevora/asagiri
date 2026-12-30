@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
+#include "object_cache.h"
 #include "vulkan_loader.h"
 
 #include <chrono>
@@ -12,13 +13,14 @@
 #include <string>
 #include <vector>
 
-extern "C" size_t asagiri_test_live_object_count(asagiri* instance);
+asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance);
 
 namespace {
 
 constexpr int kCallbackTimeoutSeconds = 30;
 constexpr uint32_t kNoQueueFamily = 0xFFFFFFFFu;
-constexpr uint32_t kListByteCount = 4;
+// A full memory barrier with an eight-byte raw payload and no side block.
+constexpr uint32_t kBarrierList[] = {asagiri_op::kNvnOpBarrier, 8, 8, 0, 1, 0};
 constexpr uint32_t kObjectEventCycles = 10000;
 
 int failures = 0;
@@ -448,18 +450,18 @@ void testUnsupportedCalls(TestContext& ctx) {
     expect_result("add texture", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
     object.generation++;
     expect_result("replace texture generation", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
-    expect_true("generation update replaces one entry", asagiri_test_live_object_count(instance) == 1);
+    expect_true("generation update replaces one entry", asagiri_test_object_cache(instance).size() == 1);
     object.kind = ASAGIRI_OBJECT_POOL;
     expect_result("add pool at same address", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
-    expect_true("object kind distinguishes entries", asagiri_test_live_object_count(instance) == 2);
+    expect_true("object kind distinguishes entries", asagiri_test_object_cache(instance).size() == 2);
     expect_result("remove pool", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
     object.kind = ASAGIRI_OBJECT_TEXTURE;
     for (uint32_t i = 0; i < kObjectEventCycles; ++i) {
         object.generation = i + 1;
         expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
-        expect_true("one live object", asagiri_test_live_object_count(instance) == 1);
+        expect_true("one live object", asagiri_test_object_cache(instance).size() == 1);
         expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
-        expect_true("no live objects after removal", asagiri_test_live_object_count(instance) == 0);
+        expect_true("no live objects after removal", asagiri_test_object_cache(instance).size() == 0);
         object.address++;
     }
     expect_result("remove unknown object", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
@@ -523,12 +525,11 @@ void testSubmissionValidation(TestContext& ctx) {
     expect_true("create validation semaphore",
                 ctx.vk.createSemaphore(ctx.device, &semaphoreInfo, nullptr, &semaphore) == VK_SUCCESS);
 
-    uint8_t listBytes[kListByteCount] = {1, 2, 3, 4};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     asagiri_submission_target target{};
     target.size = sizeof(target);
     target.version = ASAGIRI_INTERFACE_VERSION;
@@ -599,7 +600,7 @@ void testSubmissionValidation(TestContext& ctx) {
 
     badList = list;
     badList.data = nullptr;
-    badList.length = kListByteCount;
+    badList.length = sizeof(kBarrierList);
     submission = base;
     submission.command_lists = &badList;
     submitAndCheck("submission_submit(command list data NULL)", &submission);
@@ -659,7 +660,41 @@ void testSubmissionValidation(TestContext& ctx) {
         state.last_log_message.clear();
     }
 
+    // A valid first list and a valid prefix of list 1 must both be discarded on refusal.
+    auto rejectSecond = [&](const uint32_t* bytes, size_t length, const char* name, const char* code) {
+        asagiri_command_list lists[]{list, list};
+        lists[1].data = bytes;
+        lists[1].length = length;
+        submission = base;
+        submission.command_lists = lists;
+        submission.command_list_count = 2;
+        const char* reason = nullptr;
+        expect_result("bad second list", asagiri_submission_submit(instance, &submission, &reason),
+                      ASAGIRI_RESULT_UNSUPPORTED);
+        const std::string text = reason ? reason : "";
+        expect_true("refusal identifies list and byte offset",
+                    text.find("list 1") != std::string::npos && text.find("offset 24") != std::string::npos);
+        expect_true("refusal names opcode and number",
+                    text.find(name) != std::string::npos && text.find(code) != std::string::npos);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("one refusal log", state.log_count == 1 && state.last_log_level == ASAGIRI_LOG_ERROR &&
+                                        state.last_log_message == text);
+        state.log_count = 0;
+    };
+    const uint32_t unknown[] = {7, 8, 8, 0, 1, 0, 999, 0, 0, 0};
+    const uint32_t dispatch[] = {7, 8, 8, 0, 1, 0, 16, 16, 16, 0, 1, 1, 1, 0};
+    const uint32_t missing_pool[] = {7, 8, 8, 0, 1, 0, 1, 16, 16, 0, 0x1234, 0, 7, 8};
+    const uint32_t viewport[] = {7, 8, 8, 0, 1, 0, 4, 24, 24, 0, 16, 0, 0, 0, 0, 0};
+    const uint32_t draw[] = {7, 8, 8, 0, 1, 0, 15, 40, 40, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 1};
+    rejectSecond(unknown, sizeof(unknown), "UNKNOWN", "999");
+    rejectSecond(dispatch, sizeof(dispatch), "DISPATCH", "code 16");
+    rejectSecond(missing_pool, sizeof(missing_pool), "SET_TEXTURE_POOL", "code 1");
+    rejectSecond(viewport, sizeof(viewport), "SET_VIEWPORT", "code 4");
+    rejectSecond(draw, sizeof(draw), "DRAW", "code 15");
+    rejectSecond(draw, sizeof(draw) - sizeof(uint32_t), "DRAW", "code 15");
+
     expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("refused submissions produce no ready or completion callbacks", state.events.empty());
     if (semaphore != VK_NULL_HANDLE) { ctx.vk.destroySemaphore(ctx.device, semaphore, nullptr); }
     if (fence != VK_NULL_HANDLE) { ctx.vk.destroyFence(ctx.device, fence, nullptr); }
 }
@@ -704,12 +739,11 @@ void testSubmissionLoop(TestContext& ctx) {
         }
     }
 
-    uint8_t listBytes[kListByteCount] = {1, 2, 3, 4};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     for (int i = 0; i < 3; ++i) {
         const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphores[i]);
         asagiri_vulkan_handle waitHandle = 0;
@@ -840,12 +874,11 @@ void testDestroyDrains(TestContext& ctx) {
         state->submissions.push_back(record);
     }
 
-    uint8_t listBytes[kListByteCount] = {5, 6, 7, 8};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphore);
     asagiri_submission submission{};
     submission.size = sizeof(submission);

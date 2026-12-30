@@ -23,12 +23,18 @@ inline constexpr uint32_t kMaxXfbStreams = 4;
 inline constexpr uint32_t kProgramStageRecordBytes = 112;
 inline constexpr uint32_t kBindStateMaxWords = 5;
 inline constexpr uint32_t kRasterWordCount = 3;
+inline constexpr uint32_t kMaxBindSlots = 128;
+inline constexpr uint32_t kMaxImageBinds = 16;
+inline constexpr uint32_t kMaxUpdateUniformWords = 186;
 
+inline constexpr uint32_t kNvnOpSetTexturePool = 1;
+inline constexpr uint32_t kNvnOpSetSamplerPool = 2;
 inline constexpr uint32_t kNvnOpSetRenderTargets = 3;
 inline constexpr uint32_t kNvnOpSetViewport = 4;
 inline constexpr uint32_t kNvnOpSetScissor = 5;
 inline constexpr uint32_t kNvnOpClearColor = 6;
 inline constexpr uint32_t kNvnOpBarrier = 7;
+inline constexpr uint32_t kNvnOpCall = 8;
 inline constexpr uint32_t kNvnOpSetStencil = 9;
 inline constexpr uint32_t kNvnOpSetBlendColor = 10;
 inline constexpr uint32_t kNvnOpSetAlphaRef = 11;
@@ -36,12 +42,29 @@ inline constexpr uint32_t kNvnOpBindTexture = 12;
 inline constexpr uint32_t kNvnOpBindBuffer = 13;
 inline constexpr uint32_t kNvnOpBindState = 14;
 inline constexpr uint32_t kNvnOpDraw = 15;
+inline constexpr uint32_t kNvnOpDispatch = 16;
 inline constexpr uint32_t kNvnOpBindProgram = 17;
 inline constexpr uint32_t kNvnOpSetRaster = 18;
 inline constexpr uint32_t kNvnOpBindVertexAttrib = 19;
 inline constexpr uint32_t kNvnOpBindVertexStream = 20;
 inline constexpr uint32_t kNvnOpSetDepthRange = 21;
 inline constexpr uint32_t kNvnOpClearDepthStencil = 22;
+inline constexpr uint32_t kNvnOpClearTexture = 23;
+inline constexpr uint32_t kNvnOpCopyTexture = 24;
+inline constexpr uint32_t kNvnOpReportCounter = 25;
+inline constexpr uint32_t kNvnOpBindImage = 26;
+inline constexpr uint32_t kNvnOpResetCounter = 27;
+inline constexpr uint32_t kNvnOpTransformFeedback = 28;
+inline constexpr uint32_t kNvnOpSignalEvent = 29;
+inline constexpr uint32_t kNvnOpWaitEvent = 30;
+inline constexpr uint32_t kNvnOpReportValue = 31;
+inline constexpr uint32_t kNvnOpFenceSync = 32;
+inline constexpr uint32_t kNvnOpWaitSync = 33;
+inline constexpr uint32_t kNvnOpCopyBuffer = 34;
+inline constexpr uint32_t kNvnOpClearBuffer = 35;
+inline constexpr uint32_t kNvnOpUpdateUniform = 36;
+inline constexpr uint32_t kNvnOpCopyBufferTexture = 37;
+inline constexpr uint32_t kNvnOpDownsample = 38;
 
 enum class DecodeResultCode : uint32_t {
     Ok = 0,
@@ -79,6 +102,147 @@ struct RenderTargets {
     uint32_t count = 0;
     Target color[kMaxRenderTargets];
     Target depth;
+};
+
+struct Pool {
+    uint64_t pool = 0;
+    uint32_t generation = 0;
+    uint32_t native_epoch = 0;
+};
+
+struct Dispatch {
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t z = 0;
+    uint32_t reserved = 0;
+};
+
+struct ClearTexture {
+    Target target;
+    uint32_t kind = 0;
+    uint32_t mask = 0;
+    uint32_t region[6] = {};
+    uint32_t color[4] = {};
+};
+
+struct CopyTexture {
+    Target dst;
+    Target src;
+    uint32_t flags = 0;
+    uint32_t reserved = 0;
+    uint32_t dst_region[6] = {};
+    uint32_t src_region[6] = {};
+};
+
+struct ReportCounter {
+    uint32_t type = 0;
+    uint32_t reserved = 0;
+    uint64_t address = 0;
+    uint32_t query_kind = 0;
+    uint32_t report_count = 0;
+    uint32_t stride = 0;
+    bool has_native = false;
+};
+
+struct BindImage {
+    uint32_t stage = 0;
+    uint32_t first = 0;
+    uint32_t count = 0;
+    uint32_t plural = 0;
+    uint64_t handle[kMaxImageBinds] = {};
+};
+
+inline bool valid_image_binding(const BindImage& value) {
+    return value.stage < kMaxProgramStages && value.first < kMaxBindSlots && value.count > 0 &&
+           value.count <= kMaxImageBinds && value.count <= kMaxBindSlots - value.first;
+}
+
+struct ResetCounter {
+    uint32_t type = 0;
+    uint32_t reserved = 0;
+    uint32_t reset_word_table_index = 0;
+    bool has_native = false;
+};
+
+struct TransformFeedback {
+    uint32_t kind = 0;
+    uint32_t reserved = 0;
+    uint64_t address = 0;
+};
+
+struct SignalEvent {
+    uint64_t event = 0;
+    uint32_t generation = 0;
+    uint32_t mode = 0;
+    uint32_t value = 0;
+    uint32_t location = 0;
+};
+
+struct WaitEvent {
+    uint64_t event = 0;
+    uint32_t generation = 0;
+    uint32_t mode = 0;
+    uint32_t value = 0;
+    uint32_t reserved = 0;
+};
+
+struct ReportValue {
+    uint32_t value = 0;
+    uint32_t reserved = 0;
+    uint64_t address = 0;
+};
+
+struct FenceSync {
+    uint64_t sync = 0;
+    uint32_t generation = 0;
+    uint32_t condition = 0;
+    uint32_t flags = 0;
+};
+
+struct WaitSync {
+    uint64_t sync = 0;
+    uint32_t generation = 0;
+    uint32_t reserved = 0;
+};
+
+struct CopyBuffer {
+    uint64_t src = 0;
+    uint64_t dst = 0;
+    uint64_t size = 0;
+};
+
+struct ClearBuffer {
+    uint64_t dst = 0;
+    uint64_t size = 0;
+    uint32_t value = 0;
+    uint32_t reserved = 0;
+};
+
+struct UpdateUniform {
+    uint64_t address = 0;
+    uint32_t size256 = 0;
+    uint32_t offset = 0;
+    uint32_t words = 0;
+    uint32_t reserved = 0;
+    uint32_t data[kMaxUpdateUniformWords] = {};
+};
+
+struct CopyBufferTexture {
+    uint64_t buffer = 0;
+    Target target;
+    uint32_t region[6] = {};
+    uint32_t flags = 0;
+    uint32_t row_stride = 0;
+    uint32_t image_stride = 0;
+    uint32_t to_texture = 0;
+    uint32_t reserved = 0;
+};
+
+struct Downsample {
+    Target src;
+    Target dst;
+    uint32_t tiled = 0;
+    uint32_t reserved = 0;
 };
 
 struct Draw {
@@ -328,11 +492,14 @@ struct SetRaster {
 using DecodedValue =
     std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
                  AlphaRef, DepthRange, ClearColor, ClearDepthStencil, Barrier, BindState, BindProgram, BindVertexAttrib,
-                 SetRaster>;
+                 SetRaster, Pool, Dispatch, ClearTexture, CopyTexture, ReportCounter, BindImage, ResetCounter,
+                 TransformFeedback, SignalEvent, WaitEvent, ReportValue, FenceSync, WaitSync, CopyBuffer, ClearBuffer,
+                 UpdateUniform, CopyBufferTexture, Downsample>;
 
 struct DecodedOp {
     uint32_t code = 0;
     DecodedValue value;
+    size_t offset = 0; // Byte offset of the entry header in its command list.
 };
 
 struct DecodeResult {
@@ -344,7 +511,7 @@ struct DecodeResult {
 // Returns the NVN op name for a known code, or NULL for an unknown code.
 const char* op_code_name(uint32_t code);
 
-// Decodes one command list byte arena. On error, ops stays empty and error names the cause.
+// Decodes one command list byte arena. On failure, ops stays empty. OutOfMemory can omit the diagnostic.
 DecodeResult decode_command_list(const uint8_t* data, size_t length);
 
 } // namespace asagiri_op

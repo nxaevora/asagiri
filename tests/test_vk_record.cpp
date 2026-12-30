@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -904,13 +905,94 @@ void test_draw() {
     }
 }
 
+void test_pool_and_image_state() {
+    const op::DecodedOp ops[] = {
+        {op::kNvnOpSetTexturePool, op::Pool{0x1000, 1, 2}},
+        {op::kNvnOpSetSamplerPool, op::Pool{0x2000, 3, 4}},
+        {op::kNvnOpSetTexturePool, op::Pool{0x3000, 5, 6}},
+        {op::kNvnOpBindImage, op::BindImage{5, 126, 2, 1, {0x123456789ULL, 2}}},
+        {op::kNvnOpBindImage, op::BindImage{5, 127, 1, 0, {3}}},
+        {op::kNvnOpBindImage, op::BindImage{0, 127, 1, 0, {4}}},
+    };
+    Fixture fixture;
+    for (const auto& decoded : ops) {
+        expect_record_ok("binding preflight", vkr::validate_submission_op({}, decoded));
+        if (!record_decoded("binding state", fixture, decoded)) { return; }
+    }
+    const auto& table = fixture.state.bindings;
+    expect_true("texture pool replaced", table.texture_pool.pool == 0x3000 && table.texture_pool.generation == 5 &&
+                                             table.texture_pool.native_epoch == 6);
+    expect_true("sampler pool retained", table.sampler_pool.pool == 0x2000 && table.sampler_pool.generation == 3 &&
+                                             table.sampler_pool.native_epoch == 4);
+    expect_true("images use independent slots", table.images.size() == 3 && table.textures.empty());
+    if (table.images.size() != 3) { return; }
+    const auto& images = table.images;
+    expect_true("plural image retained", images[0].slot == 126 && images[0].handle == 0x123456789ULL &&
+                                             images[0].stage == 5 && images[0].plural == 1);
+    expect_true("image slot replaced", images[1].slot == 127 && images[1].handle == 3 && images[1].stage == 5 &&
+                                           images[1].plural == 0);
+    expect_true("other image stage", images[2].slot == 127 && images[2].handle == 4 && images[2].stage == 0);
+}
+
+void test_submission_preflight() {
+    Fixture fixture;
+    const auto& functions = fixture.context.functions;
+    const op::DecodedOp barrier{op::kNvnOpBarrier, op::Barrier{1}};
+    const op::DecodedOp viewport{op::kNvnOpSetViewport, op::Viewport{0, 0, 8, 16, -8}};
+    const op::DecodedOp reverse_z{op::kNvnOpSetDepthRange, op::DepthRange{0, 0, 0x3f800000u, 0}};
+    expect_record_ok("barrier preflight", vkr::validate_submission_op(functions, barrier));
+    expect_record_ok("flipped viewport", vkr::validate_submission_op(functions, viewport));
+    expect_record_ok("reverse depth range", vkr::validate_submission_op(functions, reverse_z));
+    expect_record_error("missing submission function", vkr::validate_submission_op({}, barrier),
+                        vkr::VkRecordResultCode::MissingFunction, "vkCmdPipelineBarrier");
+
+    const op::DecodedOp unsupported[] = {
+        {op::kNvnOpDraw, op::Draw{}},
+        {op::kNvnOpClearColor, op::ClearColor{}},
+        {op::kNvnOpClearDepthStencil, op::ClearDepthStencil{}},
+        {op::kNvnOpDispatch, op::Dispatch{}},
+        {op::kNvnOpReportCounter, op::ReportCounter{}},
+        {op::kNvnOpFenceSync, op::FenceSync{}},
+        {op::kNvnOpCopyBuffer, op::CopyBuffer{}},
+    };
+    for (const auto& decoded : unsupported) {
+        const auto result = vkr::validate_submission_op(functions, decoded);
+        expect_record_error("unsupported submission", result, vkr::VkRecordResultCode::UnsupportedOp,
+                            op::op_code_name(decoded.code));
+    }
+    op::SetRaster bounds;
+    bounds.which = vkr::kRasterWhichDepthBounds;
+    bounds.values.min_depth = 1.0f;
+    bounds.values.max_depth = 0.0f;
+    const op::DecodedOp invalid[] = {
+        {op::kNvnOpSetViewport, op::Viewport{0, 0, 0, 0, 8}},
+        {op::kNvnOpSetViewport, op::Viewport{0, 0, 0, 8, std::numeric_limits<float>::infinity()}},
+        {op::kNvnOpSetScissor, op::Scissor{0, -1, 0, 8, 8}},
+        {op::kNvnOpSetScissor, op::Scissor{0, 0, INT32_MAX, 8, 8}},
+        {op::kNvnOpSetScissor, op::Scissor{vkr::kMaxViewports, 0, 0, 8, 8}},
+        {op::kNvnOpSetDepthRange, op::DepthRange{0, 0, 0, 0x40000000u}},
+        {op::kNvnOpSetRaster, bounds},
+        {op::kNvnOpSetSamplerPool, op::Draw{}},
+        {op::kNvnOpBindImage, op::BindImage{0, 127, 2}},
+        {op::kNvnOpBindImage, op::BindImage{0, 0, op::kMaxImageBinds + 1}},
+    };
+    for (const auto& decoded : invalid) {
+        const auto result = vkr::validate_submission_op(functions, decoded);
+        expect_record_error("invalid submission state", result, vkr::VkRecordResultCode::InvalidArgument);
+    }
+    const auto& mock = fixture.mock;
+    expect_true("preflight emits no commands", mock.pipeline_barriers.empty() && mock.viewports.empty() &&
+                                                   mock.draws.empty() && mock.depth_bounds.empty() &&
+                                                   mock.scissors.empty());
+}
+
 void test_unsupported_op() {
     Fixture fixture;
     fixture.context.log = capture_log;
     fixture.context.log_user_data = nullptr;
 
     op::DecodedOp unsupported;
-    unsupported.code = 25;
+    unsupported.code = op::kNvnOpReportCounter;
     log_count = 0;
     last_log.clear();
     const vkr::VkRecordResult result = vkr::record_command_list(fixture.context, fixture.state, &unsupported, 1);
@@ -962,6 +1044,8 @@ int main() {
     test_bind_program();
     test_bind_state();
     test_draw();
+    test_pool_and_image_state();
+    test_submission_preflight();
     test_unsupported_op();
     return failures == 0 ? 0 : 1;
 }

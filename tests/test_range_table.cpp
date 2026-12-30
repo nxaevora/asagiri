@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
+#include "object_cache.h"
 #include "range_table.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -18,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance);
 extern "C" const char* asagiri_validate_range(const asagiri_range* range);
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
                                                              uint64_t writer_sync_token,
@@ -138,6 +141,7 @@ struct LoaderRecorder {
     uint64_t next_fence = 1;
     uint64_t next_buffer = 1;
     uint64_t next_memory = 1;
+    std::vector<VkViewport> viewports;
     std::vector<RecordedCopy> copies;
     std::vector<RecordedBarrier> barriers;
     std::vector<RecordedMemoryRange> invalidates;
@@ -198,6 +202,11 @@ VkResult VKAPI_CALL fake_begin_command_buffer(VkCommandBuffer, const VkCommandBu
 VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
     return g_loader_state.end_result;
+}
+
+void VKAPI_CALL fake_set_viewport(VkCommandBuffer, uint32_t, uint32_t count, const VkViewport* values) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    for (uint32_t i = 0; i < count; ++i) { g_loader_state.viewports.push_back(values[i]); }
 }
 
 VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t fence_count, const VkFence* fences, VkBool32, uint64_t) {
@@ -418,6 +427,7 @@ void reset_loader(VkResult wait_result = VK_SUCCESS) {
     g_loader_state.end_result = VK_SUCCESS;
     g_loader_state.reset_fences_result = VK_SUCCESS;
     g_loader_state.invalidate_result = VK_SUCCESS;
+    g_loader_state.viewports.clear();
     g_loader_state.copies.clear();
     g_loader_state.barriers.clear();
     g_loader_state.invalidates.clear();
@@ -540,6 +550,9 @@ struct TestState {
     bool wait_for_completion_in_find = false;
     bool completed_in_find = false;
     std::vector<uint32_t> ready_counts;
+    asagiri_texture_desc texture{};
+    uint32_t object_finds = 0;
+    std::thread::id find_thread;
     int log_count = 0;
     int warning_count = 0;
     int error_count = 0;
@@ -568,7 +581,14 @@ void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
     return state->host_buffer.data();
 }
 
-bool dummy_object_find(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
+bool on_object_find(void* user, uint64_t address, uint64_t generation, asagiri_object_desc* desc) {
+    auto* state = static_cast<TestState*>(user);
+    ++state->object_finds;
+    state->find_thread = std::this_thread::get_id();
+    if (address != 0x1234 || generation != 7) { return false; }
+    *desc = {sizeof(*desc), ASAGIRI_INTERFACE_VERSION, ASAGIRI_OBJECT_TEXTURE, &state->texture, sizeof(state->texture)};
+    return true;
+}
 
 asagiri_result dummy_shader_get(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) {
     return ASAGIRI_RESULT_UNSUPPORTED;
@@ -629,7 +649,7 @@ asagiri_create_info make_create_info(TestState* state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = on_memory_find;
-    info.callbacks.object_find = dummy_object_find;
+    info.callbacks.object_find = on_object_find;
     info.callbacks.shader_get = dummy_shader_get;
     info.callbacks.submission_done = on_submission_done;
     info.callbacks.frame_done = dummy_frame_done;
@@ -854,6 +874,113 @@ void test_fence_retirement(VkResult reader_wait) {
     expect_result("destroy writer", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_submission_snapshots() {
+    TestState state;
+    state.texture.size = sizeof(state.texture);
+    state.texture.version = ASAGIRI_INTERFACE_VERSION;
+    state.texture.width = 1280;
+    asagiri* instance = create_instance(state);
+    if (!instance) { return; }
+
+    // The first list binds one color target and sets viewport depth. The second supplies the rectangle.
+    uint32_t targets[4 + 128 + 8] = {asagiri_op::kNvnOpSetRenderTargets, 512, 512, 0, 1, 0, 0x1234, 0, 7};
+    const uint32_t depth[] = {asagiri_op::kNvnOpSetDepthRange, 16, 16, 0, 0, 0,
+                              std::bit_cast<uint32_t>(0.25f), std::bit_cast<uint32_t>(0.75f)};
+    std::memcpy(targets + 4 + 128, depth, sizeof(depth));
+    uint32_t viewport[] = {asagiri_op::kNvnOpSetViewport, 24, 24, 0, 0, 0, 0,
+                           std::bit_cast<uint32_t>(1280.0f), std::bit_cast<uint32_t>(720.0f), 0};
+    const asagiri_command_list lists[] = {
+        {sizeof(asagiri_command_list), ASAGIRI_INTERFACE_VERSION, targets, sizeof(targets)},
+        {sizeof(asagiri_command_list), ASAGIRI_INTERFACE_VERSION, viewport, sizeof(viewport)},
+    };
+    auto flush = make_submission();
+    flush.command_list_count = 2;
+    flush.command_lists = lists;
+    const char* reason = "old refusal";
+    expect_result("submit two lists", asagiri_submission_submit(instance, &flush, &reason), ASAGIRI_RESULT_OK);
+    expect_true("successful submission clears reason", !reason);
+    expect_true("flush pins texture before returning",
+                state.object_finds == 1 && state.find_thread == std::this_thread::get_id());
+    std::memset(targets, 0, sizeof(targets));
+    std::memset(viewport, 0, sizeof(viewport));
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        expect_true("flush completed", state.done_cv.wait_for(lock, kCallbackTimeout, [&] {
+            return state.done_token == flush.sync_token;
+        }));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        const auto& calls = g_loader_state.viewports;
+        expect_true("recorder combines NVN state across lists", calls.size() == 1 && calls[0].width == 1280.0f &&
+                    calls[0].height == 720.0f && calls[0].minDepth == 0.25f && calls[0].maxDepth == 0.75f);
+        g_loader_state.waited_fences.clear();
+        g_loader_state.pause_first_wait = true;
+    }
+
+    char name[] = "present:0000000000001234:00000007";
+    asagiri_submission_target target{sizeof(target), ASAGIRI_INTERFACE_VERSION, name,
+                                     VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
+    auto present = make_submission();
+    present.sync_token = 2;
+    present.completion_fence = kFenceB;
+    present.is_frame_last = 1;
+    present.targets = &target;
+    present.target_count = 1;
+    expect_result("present requires a signal", asagiri_submission_submit(instance, &present, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    const asagiri_vulkan_handle signal = 0x42;
+    present.signal_semaphores = &signal;
+    present.signal_semaphore_count = 1;
+    name[8] = 'F';
+    expect_result("reject noncanonical present name", asagiri_submission_submit(instance, &present, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    name[8] = '0';
+    expect_result("target-only present after flush", asagiri_submission_submit(instance, &present, &reason),
+                  ASAGIRI_RESULT_OK);
+    {
+        std::unique_lock<std::mutex> lock(g_loader_state.mutex);
+        expect_true("target-only submission waiting for completion",
+                    g_loader_state.wait_cv.wait_for(lock, kCallbackTimeout, [] {
+                        return !g_loader_state.waited_fences.empty();
+                    }));
+    }
+
+    const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, 0x1234, 7};
+    asagiri_objects::Snapshot probe;
+    const auto info = make_create_info(&state);
+    expect_true("target in cache", !asagiri_test_object_cache(instance).pin(id, info.callbacks, &state, probe));
+    std::weak_ptr<const asagiri_objects::Payload> retained;
+    if (probe.contains(id)) { retained = probe.at(id); }
+    probe.clear();
+    expect_true("object_find on submit thread only", state.find_thread == std::this_thread::get_id());
+    expect_true("present reuses flush descriptor", state.object_finds == 1);
+    state.texture.width = 640;
+    const asagiri_object_event event{sizeof(event), ASAGIRI_INTERFACE_VERSION, id.kind, id.address, id.generation};
+    expect_result("invalidate during presentation", asagiri_object_changed(instance, &event), ASAGIRI_RESULT_OK);
+    {
+        const auto saved = retained.lock();
+        expect_true("in-flight present owns immutable copy",
+                    saved && std::get<asagiri_texture_desc>(*saved).width == 1280);
+    }
+    present.sync_token = 3;
+    present.completion_fence = kFenceOther;
+    expect_result("same name after change", asagiri_submission_submit(instance, &present, &reason), ASAGIRI_RESULT_OK);
+    expect_true("changed texture fetched again", state.object_finds == 2);
+    expect_result("remove while in flight", asagiri_object_removed(instance, &event), ASAGIRI_RESULT_OK);
+    expect_true("removal releases only live cache",
+                asagiri_test_object_cache(instance).size() == 0 && !retained.expired());
+    std::memset(name, 0, sizeof(name));
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.pause_first_wait = false;
+        g_loader_state.wait_cv.notify_all();
+    }
+    expect_result("destroy drains present", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("only accepted submissions handed off", state.ready_counts == std::vector<uint32_t>{2, 0, 0});
+    expect_true("in-flight descriptor released", retained.expired());
+}
+
 void test_failed_command_buffers(bool fail_begin) {
     TestState state;
     asagiri* instance = create_instance(state);
@@ -879,7 +1006,7 @@ void test_failed_command_buffers(bool fail_begin) {
     expect_true("failed buffers not submitted", state.ready_counts == std::vector<uint32_t>{0});
     const char* operation = fail_begin ? "vkBeginCommandBuffer" : "vkEndCommandBuffer";
     expect_true("recording errors logged",
-                state.error_count == 2 && state.last_message.find(operation) != std::string::npos);
+                state.error_count == 1 && state.last_message.find(operation) != std::string::npos);
     expect_true("each failed buffer freed once",
                 g_loader_state.freed_command_buffers == std::vector<asagiri_vulkan_handle>{first, first + 1});
 }
@@ -1716,6 +1843,7 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
     freeCommandBuffers = fake_free_command_buffers;
     beginCommandBuffer = fake_begin_command_buffer;
     endCommandBuffer = fake_end_command_buffer;
+    commands.set_viewport = fake_set_viewport;
     waitForFences = fake_wait_for_fences;
     resetCommandPool = fake_reset_command_pool;
     createBuffer = fake_create_buffer;
@@ -1737,6 +1865,7 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
 
 int main() {
     test_interface_contract();
+    test_submission_snapshots();
     test_clear_writer_fence();
     test_fence_retirement(VK_SUCCESS);
     test_fence_retirement(VK_ERROR_DEVICE_LOST);

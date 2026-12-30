@@ -12,10 +12,7 @@
 #include <windows.h>
 #endif
 
-#ifndef VK_NO_PROTOTYPES
-#define VK_NO_PROTOTYPES
-#endif
-#include <vulkan/vulkan.h>
+#include "vk_record.h"
 
 #include <string>
 
@@ -27,6 +24,7 @@ struct VulkanLoader {
     void* module = nullptr;
 #endif
     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
+    asagiri_vk::VkCommandFns commands;
 
     PFN_vkCreateCommandPool createCommandPool = nullptr;
     PFN_vkDestroyCommandPool destroyCommandPool = nullptr;

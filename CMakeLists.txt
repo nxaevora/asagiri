@@ -34,6 +34,7 @@ find_package(Threads REQUIRED)
 
 add_library(asagiri STATIC
     src/asagiri_stub.cpp
+    src/object_cache.cpp
     src/op_decode.cpp
     src/range_table.cpp
     src/vk_record.cpp
@@ -72,6 +73,13 @@ if(ASAGIRI_BUILD_TESTS)
     target_link_libraries(asagiri_test_object_decode PRIVATE asagiri)
     target_compile_options(asagiri_test_object_decode PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_object_decode COMMAND asagiri_test_object_decode)
+
+    add_executable(asagiri_test_object_cache tests/test_object_cache.cpp)
+    target_link_libraries(asagiri_test_object_cache PRIVATE asagiri)
+    target_include_directories(asagiri_test_object_cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(asagiri_test_object_cache PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_object_cache COMMAND asagiri_test_object_cache)
+    set_tests_properties(asagiri_test_object_cache PROPERTIES TIMEOUT 30)
 
     add_executable(asagiri_test_submission_loop tests/test_submission_loop.cpp)
     target_link_libraries(asagiri_test_submission_loop PRIVATE asagiri Vulkan::Headers)

@@ -2,11 +2,14 @@
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
 
+#include "object_cache.h"
 #include "range_table.h"
+#include "vk_record.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -15,20 +18,17 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 struct TargetSnapshot {
     std::string name;
+    asagiri_objects::Identity texture{};
     uint32_t entry_layout = 0;
     uint32_t exit_layout = 0;
-};
-
-struct CommandListSnapshot {
-    std::vector<uint8_t> bytes;
 };
 
 struct Snapshot {
@@ -36,24 +36,13 @@ struct Snapshot {
     uint64_t frame_number = 0;
     uint32_t is_frame_last = 0;
     asagiri_vulkan_handle completion_fence = 0;
-    std::vector<CommandListSnapshot> command_lists;
+    std::vector<std::vector<asagiri_op::DecodedOp>> command_lists;
+    asagiri_objects::Snapshot objects;
     std::vector<asagiri_vulkan_handle> wait_semaphores;
     std::vector<asagiri_vulkan_handle> signal_semaphores;
     std::vector<TargetSnapshot> targets;
+    std::vector<VkCommandBuffer> buffers;
     std::vector<asagiri_vulkan_handle> command_buffers;
-};
-
-struct ObjectKey {
-    asagiri_object_kind kind;
-    uint64_t address;
-
-    bool operator==(const ObjectKey&) const = default;
-};
-
-struct ObjectKeyHash {
-    size_t operator()(const ObjectKey& key) const noexcept {
-        return std::hash<uint64_t>{}(key.address) ^ static_cast<size_t>(key.kind);
-    }
 };
 
 struct asagiri {
@@ -68,8 +57,7 @@ struct asagiri {
     std::mutex retire_mutex;
     std::vector<VkCommandBuffer> retire_queue;
 
-    std::mutex object_event_mutex;
-    std::unordered_map<ObjectKey, uint64_t, ObjectKeyHash> live_object_generations;
+    asagiri_objects::Cache objects;
 
     std::mutex range_mutex;
     RangeTable range_table;
@@ -103,11 +91,6 @@ namespace {
 
 constexpr size_t kSnapshotQueueBound = 16;
 
-constexpr size_t kTextureDescSize = sizeof(asagiri_texture_desc);
-constexpr size_t kPoolDescSize = sizeof(asagiri_pool_desc);
-constexpr size_t kProgramDescSize = sizeof(asagiri_program_desc);
-constexpr size_t kEventDescSize = sizeof(asagiri_event_desc);
-constexpr size_t kSyncDescSize = sizeof(asagiri_sync_desc);
 constexpr size_t kBindingLayoutHeaderSize = sizeof(asagiri_binding_layout);
 constexpr size_t kBindingEntrySize = sizeof(asagiri_binding_entry);
 
@@ -117,12 +100,6 @@ constexpr const char* kObjectEventNull = "object is NULL";
 constexpr const char* kObjectEventHeader = "invalid object header";
 constexpr const char* kObjectEventKind = "invalid object kind";
 constexpr const char* kObjectEventOutOfMemory = "out of memory";
-constexpr const char* kObjectDescNull = "object desc is NULL";
-constexpr const char* kObjectDescHeader = "invalid object desc header";
-constexpr const char* kObjectDescKind = "invalid object desc kind";
-constexpr const char* kObjectDescDataNull = "object data is NULL";
-constexpr const char* kObjectDescDataSize = "object data_size mismatch";
-constexpr const char* kObjectDescPayloadHeader = "invalid object payload header";
 constexpr const char* kBindingLayoutNull = "binding_layout is NULL";
 constexpr const char* kBindingLayoutSmall = "binding_layout_size is too small";
 constexpr const char* kBindingLayoutHeader = "invalid binding_layout header";
@@ -211,40 +188,6 @@ const char* validate_object_event(const asagiri_object_event* object) {
     return kObjectEventKind;
 }
 
-const char* validate_object_desc(const asagiri_object_desc* desc) {
-    if (desc == nullptr) { return kObjectDescNull; }
-    if (!header_ok(desc->size, desc->version, sizeof(*desc))) { return kObjectDescHeader; }
-    size_t expected_size = 0;
-    switch (desc->kind) {
-    case ASAGIRI_OBJECT_TEXTURE:
-        expected_size = kTextureDescSize;
-        break;
-    case ASAGIRI_OBJECT_POOL:
-        expected_size = kPoolDescSize;
-        break;
-    case ASAGIRI_OBJECT_PROGRAM:
-        expected_size = kProgramDescSize;
-        break;
-    case ASAGIRI_OBJECT_EVENT:
-        expected_size = kEventDescSize;
-        break;
-    case ASAGIRI_OBJECT_SYNC:
-        expected_size = kSyncDescSize;
-        break;
-    default:
-        return kObjectDescKind;
-    }
-    if (desc->data == nullptr) { return kObjectDescDataNull; }
-    if (desc->data_size != expected_size) { return kObjectDescDataSize; }
-    uint32_t inner_size = 0;
-    uint32_t inner_version = 0;
-    const uint8_t* bytes = static_cast<const uint8_t*>(desc->data);
-    std::memcpy(&inner_size, bytes, sizeof(inner_size));
-    std::memcpy(&inner_version, bytes + sizeof(inner_size), sizeof(inner_version));
-    if (!header_ok(inner_size, inner_version, expected_size)) { return kObjectDescPayloadHeader; }
-    return nullptr;
-}
-
 const char* validate_range(const asagiri_range* range) {
     if (range == nullptr) { return kRangeNull; }
     if (!header_ok(range->size, range->version, sizeof(*range))) { return kRangeHeader; }
@@ -293,13 +236,7 @@ asagiri_result accept_object_event(asagiri* instance, const asagiri_object_event
         return reject_object_event(instance, call_name, reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
     try {
-        std::lock_guard<std::mutex> lock(instance->object_event_mutex);
-        const ObjectKey key{copy.kind, copy.address};
-        if (removed) {
-            instance->live_object_generations.erase(key);
-        } else {
-            instance->live_object_generations.insert_or_assign(key, copy.generation);
-        }
+        instance->objects.notify(copy, removed);
     } catch (const std::bad_alloc&) {
         return reject_object_event(instance, call_name, kObjectEventOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
     }
@@ -613,8 +550,41 @@ const char* validate_submission(const asagiri_submission* submission) {
     return nullptr;
 }
 
-Snapshot copy_submission(const asagiri_submission& submission) {
-    Snapshot snapshot;
+asagiri_result reject_list(asagiri* instance, uint32_t index, const std::string& detail, const char** out_reason) {
+    // Keep the C string alive after the temporary decode result and snapshot have been destroyed.
+    thread_local std::string reason;
+    reason = "asagiri_submission_submit: list " + std::to_string(index) + ": " + detail;
+    return reject_submission(instance, reason.c_str(), out_reason, ASAGIRI_RESULT_UNSUPPORTED);
+}
+
+constexpr std::string_view kPresentPrefix = "present:";
+
+bool parse_present_name(std::string_view name, asagiri_objects::Identity& texture) {
+    constexpr size_t kAddressDigits = 16;
+    constexpr size_t kGenerationDigits = 8;
+    name.remove_prefix(kPresentPrefix.size());
+    if (name.size() != kAddressDigits + 1 + kGenerationDigits || name[kAddressDigits] != ':') { return false; }
+    auto parse = [](std::string_view digits, uint64_t& value) {
+        if (digits.find_first_not_of("0123456789abcdef") != std::string_view::npos) { return false; }
+        return std::from_chars(digits.data(), digits.data() + digits.size(), value, 16).ec == std::errc{} && value;
+    };
+    texture.kind = ASAGIRI_OBJECT_TEXTURE;
+    return parse(name.substr(0, kAddressDigits), texture.address) &&
+           parse(name.substr(kAddressDigits + 1), texture.generation);
+}
+
+const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapshot& target) {
+    if (!parse_present_name(target.name, target.texture)) { return "invalid present texture identity"; }
+    if (!snapshot.is_frame_last || snapshot.signal_semaphores.empty() || !snapshot.signal_semaphores.front() ||
+        target.exit_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+        return "present requires a final submission, signal semaphore and transfer source layout";
+    }
+    // A target-only present may reference an image written by an earlier flush.
+    return instance->objects.pin(target.texture, instance->callbacks, instance->user_data, snapshot.objects);
+}
+
+asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& submission, Snapshot& snapshot,
+                                  const char** out_reason) {
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
@@ -623,13 +593,31 @@ Snapshot copy_submission(const asagiri_submission& submission) {
     snapshot.command_lists.reserve(submission.command_list_count);
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
-        CommandListSnapshot copy;
-        if (source.length != 0) {
-            const uint8_t* begin = static_cast<const uint8_t*>(source.data);
-            copy.bytes.assign(begin, begin + source.length);
+        auto decoded = asagiri_op::decode_command_list(static_cast<const uint8_t*>(source.data), source.length);
+        if (decoded.code == asagiri_op::DecodeResultCode::OutOfMemory) {
+            return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
         }
-        snapshot.command_lists.push_back(std::move(copy));
+        if (decoded.code != asagiri_op::DecodeResultCode::Ok) {
+            return reject_list(instance, i, decoded.error, out_reason);
+        }
+        for (const auto& op : decoded.ops) {
+            const auto check = asagiri_vk::validate_submission_op(instance->loader.commands, op);
+            const char* error =
+                instance->objects.capture(op, instance->callbacks, instance->user_data, snapshot.objects);
+            if (check.code != asagiri_vk::VkRecordResultCode::Ok) {
+                return reject_list(instance, i, "offset " + std::to_string(op.offset) + ": " + check.error, out_reason);
+            }
+            if (error) {
+                const std::string location = "offset " + std::to_string(op.offset) + ": " +
+                                             asagiri_op::op_code_name(op.code) + " (code " +
+                                             std::to_string(op.code) + "): ";
+                return reject_list(instance, i, location + error, out_reason);
+            }
+        }
+        snapshot.command_lists.push_back(std::move(decoded.ops));
     }
+    snapshot.buffers.resize(submission.command_list_count);
+    snapshot.command_buffers.reserve(submission.command_list_count);
     if (submission.wait_semaphore_count != 0) {
         snapshot.wait_semaphores.assign(submission.wait_semaphores,
                                         submission.wait_semaphores + submission.wait_semaphore_count);
@@ -645,15 +633,24 @@ Snapshot copy_submission(const asagiri_submission& submission) {
         copy.name = source.name;
         copy.entry_layout = source.entry_layout;
         copy.exit_layout = source.exit_layout;
+        if (copy.name.starts_with(kPresentPrefix)) {
+            if (submission.target_count != 1) {
+                return reject_submission(instance, "present must be the only target", out_reason,
+                                         ASAGIRI_RESULT_UNSUPPORTED);
+            }
+            if (const char* error = capture_present(instance, snapshot, copy)) {
+                return reject_submission(instance, error, out_reason, ASAGIRI_RESULT_UNSUPPORTED);
+            }
+        }
         snapshot.targets.push_back(std::move(copy));
     }
-    return snapshot;
+    return ASAGIRI_RESULT_OK;
 }
 
 void record_snapshot(asagiri* instance, Snapshot& snapshot) {
     const uint32_t count = static_cast<uint32_t>(snapshot.command_lists.size());
     if (count == 0) { return; }
-    std::vector<VkCommandBuffer> buffers(count, VK_NULL_HANDLE);
+    auto& buffers = snapshot.buffers;
     VkCommandBufferAllocateInfo allocate_info{};
     allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
     allocate_info.commandPool = instance->command_pool;
@@ -665,23 +662,36 @@ void record_snapshot(asagiri* instance, Snapshot& snapshot) {
         log_vulkan_error(instance, "asagiri thread: vkAllocateCommandBuffers failed", allocate_result);
         return;
     }
-    for (VkCommandBuffer buffer : buffers) {
+    // NVN state spans all lists of a submission, even though each gets its own primary buffer.
+    asagiri_vk::VkRecordState state;
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkCommandBuffer buffer = buffers[i];
         VkCommandBufferBeginInfo begin_info{};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         VkResult result = instance->loader.beginCommandBuffer(buffer, &begin_info);
         if (result != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri thread: vkBeginCommandBuffer failed", result);
-            instance->loader.freeCommandBuffers(instance->device, instance->command_pool, 1, &buffer);
-            continue;
+            break;
+        }
+        const auto& ops = snapshot.command_lists[i];
+        const asagiri_vk::VkRecordContext context{buffer, instance->loader.commands};
+        const auto recorded = asagiri_vk::record_command_list(context, state, ops.data(), ops.size());
+        if (recorded.code != asagiri_vk::VkRecordResultCode::Ok) {
+            instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, recorded.error.c_str());
+            break;
         }
         result = instance->loader.endCommandBuffer(buffer);
         if (result != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri thread: vkEndCommandBuffer failed", result);
-            instance->loader.freeCommandBuffers(instance->device, instance->command_pool, 1, &buffer);
-            continue;
+            break;
         }
         snapshot.command_buffers.push_back(from_vulkan_handle(buffer));
+    }
+    if (snapshot.command_buffers.size() != count) {
+        // Lists share state. Never submit a prefix or continue with state from a failed recording.
+        instance->loader.freeCommandBuffers(instance->device, instance->command_pool, count, buffers.data());
+        snapshot.command_buffers.clear();
     }
 }
 
@@ -711,6 +721,7 @@ void asagiri_thread_main(asagiri* instance) {
         instance->submit_cv.notify_all();
         free_retired_command_buffers(instance);
         record_snapshot(instance, snapshot);
+        snapshot.command_lists.clear();
         const asagiri_vulkan_handle* handles =
             snapshot.command_buffers.empty() ? nullptr : snapshot.command_buffers.data();
         instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token, handles,
@@ -764,13 +775,9 @@ void completion_thread_main(asagiri* instance) {
 
 } // namespace
 
-// Internal validation entry points used by the host tests until submission_submit decodes objects.
+// Internal validation and cache access for host tests.
 extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object) {
     return validate_object_event(object);
-}
-
-extern "C" const char* asagiri_validate_object_desc(const asagiri_object_desc* desc) {
-    return validate_object_desc(desc);
 }
 
 extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_t layout_size) {
@@ -779,10 +786,7 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
 
-extern "C" size_t asagiri_test_live_object_count(asagiri* instance) {
-    std::lock_guard<std::mutex> lock(instance->object_event_mutex);
-    return instance->live_object_generations.size();
-}
+asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance) { return instance->objects; }
 
 // Internal range table entry points used by host tests until submission_submit marks GPU-written ranges.
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
@@ -959,11 +963,13 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     if (instance == nullptr) {
         return reject_submission(nullptr, kSubmissionInstanceNull, out_reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
+    if (out_reason) { *out_reason = nullptr; }
     const char* reason = validate_submission(submission);
     if (reason != nullptr) { return reject_submission(instance, reason, out_reason, ASAGIRI_RESULT_INVALID_ARGUMENT); }
     Snapshot snapshot;
     try {
-        snapshot = copy_submission(*submission);
+        const auto result = prepare_submission(instance, *submission, snapshot, out_reason);
+        if (result != ASAGIRI_RESULT_OK) { return result; }
         std::unique_lock<std::mutex> lock(instance->submit_mutex);
         instance->submit_cv.wait(lock, [instance] { return instance->submit_queue.size() < kSnapshotQueueBound; });
         instance->submit_queue.push_back(std::move(snapshot));

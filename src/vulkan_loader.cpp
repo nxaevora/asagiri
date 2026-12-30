@@ -92,6 +92,16 @@ bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
     ok = ok && loadDeviceProc(getProc, device, "vkInvalidateMappedMemoryRanges", invalidateMappedMemoryRanges, error);
     ok = ok && loadDeviceProc(getProc, device, "vkCmdCopyBuffer", cmdCopyBuffer, error);
     ok = ok && loadDeviceProc(getProc, device, "vkCmdPipelineBarrier", cmdPipelineBarrier, error);
+    commands.pipeline_barrier = cmdPipelineBarrier;
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetViewport", commands.set_viewport, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetScissor", commands.set_scissor, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetBlendConstants", commands.set_blend_constants, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetDepthBounds", commands.set_depth_bounds, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetStencilReference", commands.set_stencil_reference, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetStencilCompareMask", commands.set_stencil_compare_mask, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdSetStencilWriteMask", commands.set_stencil_write_mask, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdDraw", commands.draw, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCmdDrawIndexed", commands.draw_indexed, error);
     ok = ok && loadDeviceProc(getProc, device, "vkCreateFence", createFence, error);
     ok = ok && loadDeviceProc(getProc, device, "vkDestroyFence", destroyFence, error);
     ok = ok && loadDeviceProc(getProc, device, "vkResetFences", resetFences, error);
