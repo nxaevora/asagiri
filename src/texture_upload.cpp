@@ -153,13 +153,41 @@ bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user,
     return true;
 }
 
+ImageViewKey sample_view(const Sample& sample, const Image& image, uint32_t base_layer, bool d24s8) {
+    const auto& tic = sample.tic;
+    ImageViewKey key = sampled_range(tic, base_layer, image->levels);
+    key.aspect = image->format.aspect;
+    if (image->format.kind == FormatKind::DepthStencil) {
+        key.aspect = tic.reads_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    const auto format = map_tic_format(tic.tic0, sample.srgb, d24s8);
+    key.format = sampled_format(image->format.is_bgra ? image->format : format, sample.srgb);
+    auto swizzle = tic_swizzle(tic, image->format);
+    if (sample.raw && key.aspect == VK_IMAGE_ASPECT_COLOR_BIT && format.block_w == 1 && format.bytes_per_block == 4) {
+        key.format = VK_FORMAT_R32_UINT;
+        swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                   VK_COMPONENT_SWIZZLE_ONE};
+    }
+    key.swizzle[0] = swizzle.r;
+    key.swizzle[1] = swizzle.g;
+    key.swizzle[2] = swizzle.b;
+    key.swizzle[3] = swizzle.a;
+    return key;
+}
+
 } // namespace
 
 bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out,
                              std::string& error) {
     if (!pin(batch, id, error)) { return false; }
     const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
-    if (batch.was_rendered(desc.address) || textures_.initialized(desc, id.generation)) { return true; }
+    auto image = submit_tex_init_.resolve(desc, error, id.generation);
+    if (!image) { return false; }
+    if (submit_tex_init_.initialized(desc, id.generation)) { return true; }
+    ImageViewKey all;
+    all.layer_count = image->array_layers;
+    all.mip_count = image->levels;
+    submit_tex_init_.define(image, all);
     const bool volume = desc.target == 2;
     const bool cube = desc.target == 8 || desc.target == 9;
     const uint32_t layers = volume ? 1 : std::max(cube ? 6u : 1u, desc.depth);
@@ -211,7 +239,12 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     sample.srgb = t.srgb && srgb_convert(tsc.data());
     sample.sampler = decode_tsc(tsc.data(), sample.raw || t.reads_stencil ? FormatKind::Uint : format.kind,
                                 sample.shadow);
-    if (batch.was_rendered(t.gva) || textures_.initialized(t)) { return true; }
+    uint32_t layer = 0;
+    auto image = submit_tex_init_.resolve(t, layer, error);
+    if (!image) { return false; }
+    if (!storage && !submit_tex_init_.view(*image, sample_view(sample, image, layer, memory_.d24s8_supported()),
+                                           error)) { return false; }
+    if (submit_tex_init_.initialized(t)) { return true; }
     if (auto it = batch.uploads.find(tic); it != batch.uploads.end()) {
         sample.upload = it->second;
         return true;
@@ -222,6 +255,14 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     auto upload = std::make_shared<std::vector<UploadLevel>>();
     if (!stage_image(src, callbacks_, user_, staging, batch.plan.serial,
                      [&](UploadLevel level) { upload->push_back(level); }, error)) { return false; }
+    if (layer > image->array_layers || src.layers > image->array_layers - layer || t.levels > image->levels) {
+        return fail(error, "texture upload subresource out of range");
+    }
+    ImageViewKey all;
+    all.base_layer = layer;
+    all.layer_count = src.layers;
+    all.mip_count = t.levels;
+    submit_tex_init_.define(image, all);
     sample.upload = upload;
     batch.uploads.emplace(tic, std::move(upload));
     return true;
@@ -321,23 +362,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         if (!record_upload(*vk_, cb, image, *sample.upload, base_layer, transfer, error)) { return false; }
     }
 
-    ImageViewKey key = sampled_range(tic, base_layer, image->levels);
-    key.aspect = image->format.aspect;
-    if (image->format.kind == FormatKind::DepthStencil) {
-        key.aspect = tic.reads_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-    }
-    const auto format = map_tic_format(tic.tic0, sample.srgb, memory_.d24s8_supported());
-    key.format = sampled_format(image->format.is_bgra ? image->format : format, sample.srgb);
-    auto swizzle = tic_swizzle(tic, image->format);
-    if (sample.raw && key.aspect == VK_IMAGE_ASPECT_COLOR_BIT && format.block_w == 1 && format.bytes_per_block == 4) {
-        key.format = VK_FORMAT_R32_UINT;
-        swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
-                   VK_COMPONENT_SWIZZLE_ONE};
-    }
-    key.swizzle[0] = swizzle.r;
-    key.swizzle[1] = swizzle.g;
-    key.swizzle[2] = swizzle.b;
-    key.swizzle[3] = swizzle.a;
+    const auto key = sample_view(sample, image, base_layer, memory_.d24s8_supported());
     const auto view = textures_.view(*image, key, error);
     if (!view) { return false; }
     auto sampler = textures_.sampler(sample.sampler, error);

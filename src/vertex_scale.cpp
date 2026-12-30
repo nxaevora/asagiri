@@ -56,23 +56,15 @@ constexpr uint32_t kScaleShader[] = {
 bool Backend::prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
                              const asagiri_vk::BufferBinding& binding, std::string& error) {
     using namespace asagiri_vk;
-    bool used = false, convert[2]{};
+    bool used = false;
     for (uint32_t i = 0; i < layout.attrib_count; ++i) {
         const auto& attr = layout.attribs[i];
         if (!(mask & (1u << i)) || !attr.enabled || attr.stream_index != binding.slot) { continue; }
         used = true;
-        const auto scale = vertex_scale(attr.format_index);
-        if (scale != VertexScale::None) { convert[scale == VertexScale::Signed] = true; }
+        break;
     }
     if (!used) { return true; }
     if (!buffers.stage(batch.plan, {binding.addr, binding.size}, "vertex", callbacks_, user_, error)) { return false; }
-    for (uint32_t mode = 0; mode < 2; ++mode) {
-        if (!convert[mode]) { continue; }
-        const auto chunks = static_cast<uint32_t>(1 + (binding.size - 1) / kScaleChunk);
-        batch.sets += chunks;
-        batch.count(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) += chunks;
-        batch.count(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) += chunks;
-    }
     return true;
 }
 
@@ -107,16 +99,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
     const VkDeviceSize mode = scale == VertexScale::Signed ? 66304 : 66048;
     for (VkDeviceSize base = 0; base < size; base += kScaleChunk) {
         const VkDeviceSize bytes = std::min(kScaleChunk, size - base);
-        VkDescriptorSetAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        alloc.descriptorPool = batch.pool;
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &scale_shader_->set_layout;
         VkDescriptorSet set{};
-        if (vk_->allocateDescriptorSets(device_, &alloc, &set) != VK_SUCCESS) {
-            error = "vertex conversion descriptor allocation failed";
-            return false;
-        }
         const VkDescriptorBufferInfo info[] = {{scratch->buffer, base, bytes}, {constants_, mode, 16}};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i = 0; i < 2; ++i) {
@@ -128,7 +111,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
             write.descriptorType = i ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             write.pBufferInfo = &info[i];
         }
-        vk_->updateDescriptorSets(device_, 2, writes, 0, nullptr);
+        if (!batch.arena->resolve(*vk_, device_, scale_shader_->set_layout, writes, set, error)) { return false; }
         vk_->cmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         vk_->cmdDispatch(cb, static_cast<uint32_t>((bytes + kGroupBytes - 1) / kGroupBytes), 1, 1);
     }

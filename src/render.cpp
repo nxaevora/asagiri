@@ -193,6 +193,77 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
     return true;
 }
 
+bool Backend::attachments(Batch& batch, const State& state, bool discard, bool preparing,
+                          asagiri_vk::RenderTargets& targets, std::array<Image, 9>& images,
+                          std::array<ImageViewKey, 9>& views, std::string& error) {
+    using namespace asagiri_vk;
+    targets.color_count = discard ? 0 : state.framebuffer.count;
+    auto attachment = [&](const asagiri_op::Target& t, uint32_t i, RenderAttachment& a) {
+        if (!t.texture) { return true; }
+        auto& image = images[i];
+        const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation};
+        image = preparing ? submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)),
+                                                    error, t.generation) : texture(batch, id, error);
+        if (!image) { return false; }
+        auto& key = views[i];
+        key.is_attachment = true;
+        key.format = image->format.vk_format;
+        key.aspect = image->format.aspect;
+        if (t.has_view) {
+            if (t.view.flags & 1) { key.base_mip = t.view.base_level; }
+            if (t.view.flags & 2) {
+                key.base_layer = t.view.base_layer;
+                key.layer_count = std::max(1u, t.view.layer_count);
+            }
+            if (t.view.flags & 4) {
+                key.format = asagiri_tex::map_nvn_format(t.view.format, memory_.d24s8_supported()).vk_format;
+            }
+        }
+        if (key.layer_count > 1) { key.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY; }
+        a.view = preparing ? submit_tex_init_.view(*image, key, error) : textures_.view(*image, key, error);
+        if (!a.view) { return false; }
+        a.format = key.format;
+        a.layers = key.layer_count;
+        a.extent = {std::max(1u, image->width >> key.base_mip), std::max(1u, image->height >> key.base_mip)};
+        a.samples = image->samples;
+        a.defined = image->layout.state(key.base_mip, key.base_layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED;
+        return true;
+    };
+    for (uint32_t i = 0; i < targets.color_count; ++i) {
+        if (!attachment(state.framebuffer.color[i], i, targets.color[i])) { return false; }
+    }
+    if (!discard && !attachment(state.framebuffer.depth, 8, targets.depth)) { return false; }
+
+    return true;
+}
+
+bool Backend::validate_render(Batch& batch, Work& work, const State& state, const Op& op,
+                              uint32_t mask, std::string& error) {
+    asagiri_vk::RenderTargets targets;
+    std::array<Image, 9> images;
+    std::array<ImageViewKey, 9> views;
+    const bool discard = op.code == asagiri_op::kNvnOpDraw && state.pipeline.raster.discard;
+    if (!attachments(batch, state, discard, true, targets, images, views, error)) { return false; }
+    if (work.storage) {
+        for (auto& stage : work.stages.view(batch.stages)) {
+            for (const auto& d : stage.descriptors.view(batch.descriptors)) {
+                if (!d.storage_gva) { continue; }
+                for (unsigned i = 0; i < targets.color_count; ++i) {
+                    if (images[i] && images[i]->gva == d.storage_gva) {
+                        error = "simultaneous storage and color attachment writes";
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if (!asagiri_vk::validate_graphics(targets, state, op, mask, error)) { return false; }
+    for (unsigned i = 0; i < images.size(); ++i) {
+        if (images[i]) { submit_tex_init_.define(images[i], views[i]); }
+    }
+    return true;
+}
+
 bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
                      std::string& error) {
     using namespace asagiri_vk;
@@ -224,42 +295,9 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
 
     RenderTargets targets;
     const bool discard = draw && state.pipeline.raster.discard;
-    targets.color_count = discard ? 0 : state.framebuffer.count;
     std::array<Image, 9> images;
     std::array<ImageViewKey, 9> views;
-    auto attachment = [&](const asagiri_op::Target& t, uint32_t i, RenderAttachment& a) {
-        if (!t.texture) { return true; }
-        auto& image = images[i];
-        image = texture(batch, {ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation}, error);
-        if (!image) { return false; }
-        auto& key = views[i];
-        key.is_attachment = true;
-        key.format = image->format.vk_format;
-        key.aspect = image->format.aspect;
-        if (t.has_view) {
-            if (t.view.flags & 1) { key.base_mip = t.view.base_level; }
-            if (t.view.flags & 2) {
-                key.base_layer = t.view.base_layer;
-                key.layer_count = std::max(1u, t.view.layer_count);
-            }
-            if (t.view.flags & 4) {
-                key.format = asagiri_tex::map_nvn_format(t.view.format, memory_.d24s8_supported()).vk_format;
-            }
-        }
-        if (key.layer_count > 1) { key.view_type = VK_IMAGE_VIEW_TYPE_2D_ARRAY; }
-        a.view = textures_.view(*image, key, error);
-        if (!a.view) { return false; }
-        a.format = key.format;
-        a.layers = key.layer_count;
-        a.extent = {std::max(1u, image->width >> key.base_mip), std::max(1u, image->height >> key.base_mip)};
-        a.samples = image->samples;
-        a.defined = image->layout.state(key.base_mip, key.base_layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED;
-        return true;
-    };
-    for (uint32_t i = 0; i < targets.color_count; ++i) {
-        if (!attachment(state.framebuffer.color[i], i, targets.color[i])) { return false; }
-    }
-    if (!discard && !attachment(state.framebuffer.depth, 8, targets.depth)) { return false; }
+    if (!attachments(batch, state, discard, false, targets, images, views, error)) { return false; }
 
     GraphicsShaders shaders;
     if (draw) {

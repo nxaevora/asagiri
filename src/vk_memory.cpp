@@ -54,11 +54,13 @@ void DeviceMemoryAllocator::shutdown_locked() {
 }
 
 bool DeviceMemoryAllocator::d24s8_supported() const {
+    if (probed_.load(std::memory_order_acquire)) { return d24s8_supported_; }
     std::lock_guard lock(mutex_);
     return d24s8_supported_;
 }
 
 bool DeviceMemoryAllocator::ensure_probed(std::string& error) {
+    if (probed_.load(std::memory_order_acquire)) { return true; }
     std::lock_guard lock(mutex_);
     error.clear();
     return ensure_probed_locked(error);

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <string>
 
 namespace {
@@ -225,15 +226,39 @@ void coherent_lifetime() {
     first.mapped[0] = 0x7f;
     check(m.ring.flush_submission(1, m.error) && !m.flushes, "coherent memory skips flush");
     auto pending = m.slice(2, 1);
-    check(pending.buffer != first.buffer && first.mapped[0] == 0x7f, "per-submission ownership");
+    check(pending.buffer == first.buffer && pending.offset == 1280 && first.mapped[0] == 0x7f, "shared tail");
     m.ring.discard_submission(2);
-    check(m.slice(3, 1).buffer == pending.buffer && m.creates == 2, "rollback releases only rejected serial");
-    m.ring.reclaim(1);
-    check(m.slice(4, 1).buffer == first.buffer && m.maps == 2, "fence retirement reuses mapped buffer");
-    check(m.slice(4, 1, UINT64_MAX).offset == 0 && m.creates == 3, "large alignment does not wrap");
+    check(m.slice(3, 1).offset == pending.offset && m.creates == 1, "restore previous offset");
+    std::thread completion([&] { m.ring.reclaim(1); });
+    check(m.slice(3, StagingRing::kDefaultChunkBytes).buffer != first.buffer, "multi-chunk overflow");
+    completion.join();
+    check(m.ring.flush_submission(3, m.error), "flush before publication");
+    m.ring.discard_submission(3);
+    auto reused = m.slice(4, 1);
+    check(reused.buffer == first.buffer && !reused.offset && m.maps == 2, "reclaim raced rollback");
+    check(m.slice(4, 1, UINT64_MAX).offset == 0 && m.creates == 2, "large alignment does not wrap");
+}
+
+void failed_wait() {
+    Mock m(true);
+    auto first = m.slice(1, 256);
+    check(m.slice(2, 128).buffer == first.buffer, "shared before failed wait");
+    m.ring.reclaim(1, false);
+    m.ring.discard_submission(2);
+    auto next = m.slice(3, 256);
+    check(next.buffer != first.buffer, "quarantine failed chunk");
+    m.ring.reclaim(3);
+    check(m.slice(4, 256).buffer == next.buffer && m.maps == 2, "recycle later chunks");
 }
 
 void noncoherent_lifetime() {
+    {
+        Mock partial(false);
+        auto first = partial.slice(1, 1);
+        check(partial.ring.flush_submission(1, partial.error), "flush first noncoherent slice");
+        auto pending = partial.slice(2, 1);
+        check(pending.buffer != first.buffer && !pending.offset, "isolate partially used noncoherent tail");
+    }
     Mock m(false);
     auto first = m.slice(1, 1);
     m.slice(1, 17);
@@ -255,7 +280,7 @@ void noncoherent_lifetime() {
 void chunk_limits() {
     Mock m(true);
     constexpr auto chunk = StagingRing::kDefaultChunkBytes;
-    static_assert(chunk == 16ull * 1024 * 1024 && StagingRing::kMaxIdleChunks == 4);
+    static_assert(chunk == 16ull * 1024 * 1024 && StagingRing::kMaxIdleChunks == 16);
     m.slice(1, chunk + 1);
     check(m.last_size == chunk + 4096, "oversized chunk rounded to page");
     m.ring.reclaim(1);
@@ -264,11 +289,11 @@ void chunk_limits() {
     check(m.last_size == chunk + 4096, "already aligned oversized chunk");
     m.ring.discard_submission(2);
     m.balanced();
-    for (unsigned i = 0; i < 6; ++i) { m.slice(3, chunk); }
+    for (unsigned i = 0; i < 18; ++i) { m.slice(3, chunk); }
     m.ring.reclaim(3);
-    check(m.last_size == chunk && m.maps - m.unmaps == 4, "bounded idle memory");
-    for (unsigned i = 0; i < 4; ++i) { m.slice(4, chunk); }
-    check(m.creates == 8, "all idle chunks reused");
+    check(m.last_size == chunk && m.maps - m.unmaps == 16, "bounded idle memory");
+    for (unsigned i = 0; i < 16; ++i) { m.slice(4, chunk); }
+    check(m.creates == 20, "all idle chunks reused");
 }
 
 void allocation_failures() {
@@ -293,6 +318,7 @@ void allocation_failures() {
 int main() {
     guest_reads();
     coherent_lifetime();
+    failed_wait();
     noncoherent_lifetime();
     chunk_limits();
     allocation_failures();

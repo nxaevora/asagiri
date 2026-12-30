@@ -152,6 +152,54 @@ ImageViewKey sampled_range(const DecodedTic& tic, uint32_t base_layer, uint32_t 
     return key;
 }
 
+void TextureInitTracker::remember(uint64_t address) {
+    if (saved_.contains(address)) { return; }
+    auto [first, last] = by_gva_.equal_range(address);
+    previous_.insert(first, last);
+    saved_.insert(address);
+}
+
+std::shared_ptr<TextureImage> TextureInitTracker::resolve(const asagiri_texture_desc& desc, std::string& error,
+                                                          uint64_t generation) {
+    remember(desc.address);
+    return TextureCache::resolve(desc, error, generation);
+}
+
+std::shared_ptr<TextureImage> TextureInitTracker::resolve(const DecodedTic& tic, uint32_t& layer, std::string& error) {
+    remember(tic.gva);
+    return TextureCache::resolve(tic, layer, error);
+}
+
+void TextureInitTracker::define(const std::shared_ptr<TextureImage>& image, ImageViewKey range) {
+    if (defined(*image, range)) { return; }
+    if (!image->touched_serial) {
+        layouts_.emplace_back(image, image->layout);
+        image->touched_serial = 1;
+    }
+    for (uint32_t layer = 0; layer < range.layer_count; ++layer) {
+        for (uint32_t mip = 0; mip < range.mip_count; ++mip) {
+            if (!image->layout.set_external_layout(range.base_mip + mip, range.base_layer + layer,
+                                                   VK_IMAGE_LAYOUT_GENERAL)) { throw std::bad_alloc(); }
+        }
+    }
+}
+
+void TextureInitTracker::finish(bool accepted) noexcept {
+    for (auto& [image, layout] : layouts_) {
+        if (!accepted) { image->layout = std::move(layout); }
+        image->touched_serial = 0;
+    }
+    layouts_.clear();
+    if (!accepted) {
+        for (auto address : saved_) {
+            by_gva_.erase(address);
+            while (previous_.contains(address)) { by_gva_.insert(previous_.extract(previous_.find(address))); }
+        }
+    }
+    saved_.clear();
+    previous_.clear();
+}
+
 TextureImage::~TextureImage() {
     for (const auto& [key, view] : views_) { loader_->destroyImageView(device_, view, nullptr); }
     if (image) { loader_->destroyImage(device_, image, nullptr); }
@@ -262,6 +310,7 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     }
     result->usage = info.usage;
     result->flags = info.flags;
+    if (metadata_only_) { return result; }
     VkImage image = VK_NULL_HANDLE;
     if (loader_->createImage(device_, &info, nullptr, &image) != VK_SUCCESS) {
         error = "vkCreateImage failed for texture";
@@ -419,6 +468,7 @@ VkImageView TextureCache::view(TextureImage& image, ImageViewKey key, std::strin
         error = "incompatible image view or subresource range";
         return VK_NULL_HANDLE;
     }
+    if (metadata_only_) { return (VkImageView)1; }
     auto [it, inserted] = image.views_.try_emplace(key, VK_NULL_HANDLE);
     if (!inserted) { return it->second; }
 

@@ -557,6 +557,32 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
 
 } // namespace
 
+bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,
+                       uint32_t mask, std::string& error) {
+    GraphicsPipelineKey key{};
+    Area area;
+    if (!describe(targets, key.formats, area, error)) { return false; }
+    if (const auto* draw = std::get_if<asagiri_op::Draw>(&op.value)) {
+        Raster raster{};
+        VertexBindings used{};
+        return assemble(key, raster, state.pipeline, *draw, targets.depth_read_only, error) &&
+               vertex_input(key, state, mask, used, error);
+    }
+    if (const auto* clear = std::get_if<asagiri_op::ClearColor>(&op.value)) {
+        const auto required = color_channels(key.formats.color[clear->index]);
+        if ((clear->mask & required) && (clear->mask & required) != required) {
+            return fail(error, "masked clear needs a graphics clear pipeline");
+        }
+    } else {
+        const auto stencil = std::get<asagiri_op::ClearDepthStencil>(op.value).stencil_mask & 255;
+        if (targets.depth_read_only) { return fail(error, "clear of read-only depth/stencil attachment"); }
+        if ((aspects(targets.depth.format) & VK_IMAGE_ASPECT_STENCIL_BIT) && stencil && stencil != 255) {
+            return fail(error, "masked stencil clear");
+        }
+    }
+    return true;
+}
+
 struct GraphicsPipelineCache::Impl {
     const VulkanLoader& vk;
     VkDevice device;

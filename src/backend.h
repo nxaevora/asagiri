@@ -52,6 +52,7 @@ struct Sample {
 };
 
 struct Descriptor {
+    uint64_t storage_gva = 0;
     VkDescriptorBufferInfo host{};
     Span device;
     VkFormat texel_format{};
@@ -95,22 +96,11 @@ struct Work {
     bool storage = false, buffer_writer = false;
 };
 
-struct Batch {
-    ~Batch();
-    VkDevice device{};
-    const VulkanLoader* vk = nullptr;
-    VkDescriptorPool pool{};
-    static constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
-    uint32_t desc_counts[5]{};
-    uint32_t& count(VkDescriptorType type) {
-        for (size_t i = 0; i < std::size(types); ++i) {
-            if (types[i] == type) { return desc_counts[i]; }
-        }
-        std::terminate(); // Shader metadata was validated before allocating descriptors.
-    }
-    uint32_t sets = 0;
+class DescriptorPoolArena;
 
+struct Batch {
+    DescriptorPoolArena* arena = nullptr;
+    std::vector<Span> invalidations;
     State initial;
     BufferPlan plan;
     asagiri_objects::Snapshot objects;
@@ -128,7 +118,6 @@ struct Batch {
     VkDeviceSize counter_cursor = 0;
     std::vector<Image> images;
     std::set<TextureImage*> storage_images;
-    std::vector<VkBufferView> texel_views;
     std::vector<Sampler> samplers;
     std::vector<std::pair<TextureImage*, ImageLayoutTracker>> layout_rollback;
     void pin(const Image& image) {
@@ -153,13 +142,19 @@ struct Batch {
     }
 
     bool resources() const { return !work.empty() || !present.empty(); }
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool recorded = false;
     std::string error;
 };
 
-class DescriptorSetCache {
+class DescriptorPoolArena {
+    struct Chunk {
+        VkDescriptorPool pool{};
+        uint32_t sets = 0;
+        std::array<uint32_t, 5> remaining{}, capacity{};
+    };
+    std::vector<Chunk> chunks_;
+    size_t active_ = 0;
+    bool allocate(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, std::span<VkWriteDescriptorSet>,
+                  VkDescriptorSet&, std::string&);
     struct Entry {
         uint64_t hash;
         size_t offset, length;
@@ -170,8 +165,10 @@ class DescriptorSetCache {
     size_t used_ = 0;
     void grow();
 public:
-    void clear();
-    bool resolve(const VulkanLoader&, VkDevice, const VkDescriptorSetAllocateInfo&,
+    std::vector<VkBufferView> views;
+    bool reset(const VulkanLoader&, VkDevice);
+    void destroy(const VulkanLoader&, VkDevice);
+    bool resolve(const VulkanLoader&, VkDevice, VkDescriptorSetLayout,
                  std::span<VkWriteDescriptorSet>, VkDescriptorSet&, std::string&);
 };
 
@@ -194,7 +191,11 @@ public:
     ~Backend();
     void init(VkDevice device, const VulkanLoader& vk, const asagiri_create_info& info, asagiri_objects::Cache& cache);
     void invalidate(Span span);
-    void drain_invalidations();
+    void drain_invalidations(Batch& batch);
+    void apply_invalidations(const Batch& batch);
+    void commit_textures() noexcept { submit_tex_init_.finish(true); pending_invalid_.clear(); }
+    void rollback_textures() noexcept { submit_tex_init_.finish(false); }
+    bool validate_present(Batch& batch, asagiri_objects::Identity id, std::string& error);
     void notify(const asagiri_object_event& event) { shaders_.notify(event); }
     QueueState queue;
     StagingRing staging;
@@ -224,12 +225,20 @@ private:
     std::mutex invalid_mutex_;
     std::vector<Span> invalid_;
     TextureCache textures_;
+    TextureInitTracker submit_tex_init_{&memory_};
+    std::vector<Span> pending_invalid_;
+    bool validate_transfer(Batch& batch, const Op& op, std::string& error);
+    bool validate_storage(Descriptor& dst, uint32_t flags, std::string& error);
+    bool attachments(Batch& batch, const State& state, bool discard, bool preparing,
+                     asagiri_vk::RenderTargets& targets, std::array<Image, 9>& images,
+                     std::array<ImageViewKey, 9>& views, std::string& error);
+    bool validate_render(Batch& batch, Work& work, const State& state, const Op& op,
+                         uint32_t mask, std::string& error);
     asagiri_vk::ShaderCache shaders_;
     asagiri_vk::ShaderRef scale_shader_;
     Buffer feedback_counters_;
     VkDeviceSize counter_offset_ = 0;
     RecordContext record_;
-    DescriptorSetCache sets_;
     std::vector<VkWriteDescriptorSet> writes_;
     std::vector<VkBufferView> texels_;
     std::vector<VkDescriptorImageInfo> colors_, shadows_;
@@ -240,6 +249,8 @@ private:
     asagiri_vk::GraphicsPipelineCache pipelines_;
     std::mutex present_mutex_;
     std::list<Present> presents_;
+    std::array<Image, 4> free_present_{};
+    void recycle_present(Image& image);
 
     bool pin(Batch& batch, asagiri_objects::Identity id, std::string& error);
     static uint32_t feedback_stride(const asagiri_op::BindProgram&);
@@ -263,7 +274,6 @@ private:
     bool bind_storage(Batch&, Descriptor&, uint32_t flags, VkCommandBuffer, std::string& error);
     bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
                          std::string& error, bool storage = false);
-    bool allocate_pool(Batch& batch, std::string& error);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,

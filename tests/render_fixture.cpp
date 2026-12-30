@@ -4,7 +4,8 @@
 
 namespace render_test {
 
-bool Fixture::submit(const std::vector<uint32_t>& list, uint64_t present_object) {
+bool Fixture::submit(const std::vector<uint32_t>& list, uint64_t present_object,
+                     std::vector<asagiri_command_list> extra) {
     if (signal) { ctx.vk.destroySemaphore(ctx.device, signal, nullptr); }
     if (fence) { ctx.vk.destroyFence(ctx.device, fence, nullptr); }
     fence = VK_NULL_HANDLE;
@@ -19,8 +20,9 @@ bool Fixture::submit(const std::vector<uint32_t>& list, uint64_t present_object)
     submission.version = ASAGIRI_INTERFACE_VERSION;
     submission.sync_token = ++serial;
     submission.completion_fence = handle_to_u64(fence);
-    submission.command_list_count = !list.empty();
-    submission.command_lists = list.empty() ? nullptr : &commands;
+    if (!list.empty()) { extra.insert(extra.begin(), commands); }
+    submission.command_list_count = uint32_t(extra.size());
+    submission.command_lists = extra.data();
     char name[34]{};
     const asagiri_submission_target target{sizeof(target), ASAGIRI_INTERFACE_VERSION, name, VK_IMAGE_LAYOUT_UNDEFINED,
                                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};

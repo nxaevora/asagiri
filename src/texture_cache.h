@@ -2,6 +2,8 @@
 // Copyright 2026 the NXAevora contributors
 #pragma once
 
+#include <set>
+
 #include "asagiri/asagiri.h"
 #include "descriptor_decode.h"
 #include "image_layout.h"
@@ -102,6 +104,8 @@ public:
     std::shared_ptr<TextureSampler> fallback_sampler(std::string& error);
 
 private:
+    friend class TextureInitTracker;
+    bool metadata_only_ = false;
     struct Entry {
         uint64_t generation;
         std::shared_ptr<TextureImage> image;
@@ -122,6 +126,27 @@ private:
     std::shared_ptr<TextureSampler> default_sampler_, shadow_sampler_;
     std::vector<std::shared_ptr<TextureImage>> pending_fallbacks_;
     uint64_t serial_ = 0;
+};
+
+// Submit-side images have dimensions and subresource state but no Vulkan handles.
+// Save only the keys and layouts changed during speculative preparation.
+class TextureInitTracker : private TextureCache {
+    decltype(by_gva_) previous_;
+    std::set<uint64_t> saved_;
+    std::vector<std::pair<std::shared_ptr<TextureImage>, ImageLayoutTracker>> layouts_;
+    void remember(uint64_t address);
+public:
+    explicit TextureInitTracker(DeviceMemoryAllocator* memory) {
+        allocator_ = memory;
+        metadata_only_ = true;
+    }
+    using TextureCache::invalidate;
+    using TextureCache::initialized;
+    using TextureCache::view;
+    std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation);
+    std::shared_ptr<TextureImage> resolve(const asagiri_tex::DecodedTic& tic, uint32_t& layer, std::string& error);
+    void define(const std::shared_ptr<TextureImage>& image, ImageViewKey range);
+    void finish(bool accepted) noexcept;
 };
 
 } // namespace asagiri_res

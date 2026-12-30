@@ -31,6 +31,7 @@ struct Fixture {
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore signal = VK_NULL_HANDLE;
     bool split = false;
+    uint32_t ready_count = 0;
     uint32_t host_type = UINT32_MAX;
     std::mutex mutex;
     std::condition_variable cv;
@@ -72,6 +73,7 @@ struct Fixture {
 
     static void ready(void* data, uint64_t, const asagiri_vulkan_handle* buffers, uint32_t count) {
         auto& f = *static_cast<Fixture*>(data);
+        f.ready_count = count;
         std::vector<VkCommandBuffer> cbs;
         for (uint32_t i = 0; i < count; ++i) { cbs.push_back(u64_to_handle<VkCommandBuffer>(buffers[i])); }
         VkSubmitInfo submit{};
@@ -83,7 +85,7 @@ struct Fixture {
         if (f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, f.fence) != VK_SUCCESS) { std::abort(); }
     }
 
-    bool init(asagiri_log_fn log = nullptr) {
+    bool init(asagiri_log_fn log = nullptr, asagiri_command_buffers_ready_fn handoff = ready) {
         std::string error;
         if (!createTestContext(ctx, error)) {
             std::fprintf(stderr, "Vulkan bootstrap failed: %s\n", error.c_str());
@@ -115,7 +117,7 @@ struct Fixture {
         cb.version = ASAGIRI_INTERFACE_VERSION;
         cb.memory_find = find;
         cb.object_find = object;
-        cb.command_buffers_ready = ready;
+        cb.command_buffers_ready = handoff;
         cb.log = log ? log : [](void*, asagiri_log_level, const char* msg) { std::fprintf(stderr, "%s\n", msg); };
         cb.effect_point = [](void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {};
         cb.shader_get = [](void* data, uint64_t program, uint64_t, uint32_t stage, asagiri_shader* out) {
@@ -159,7 +161,8 @@ struct Fixture {
         return asagiri_create(&info, &instance) == ASAGIRI_RESULT_OK;
     }
 
-    bool submit(const std::vector<uint32_t>& list, uint64_t present_object = 0);
+    bool submit(const std::vector<uint32_t>& list, uint64_t present_object = 0,
+                std::vector<asagiri_command_list> extra = {});
     bool consume(const char* name);
 };
 

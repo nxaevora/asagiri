@@ -90,13 +90,13 @@ bool Backend::bind_texel(Batch& batch, Descriptor& descriptor, VkCommandBuffer c
         vk_->cmdFillBuffer(cb, info.buffer, 0, info.range, 0);
         memory_barrier(*vk_, cb);
     }
-    batch.texel_views.push_back(VK_NULL_HANDLE);
-    if (vk_->createBufferView(device_, &info, nullptr, &batch.texel_views.back()) != VK_SUCCESS) {
-        batch.texel_views.pop_back();
+    batch.arena->views.push_back(VK_NULL_HANDLE);
+    if (vk_->createBufferView(device_, &info, nullptr, &batch.arena->views.back()) != VK_SUCCESS) {
+        batch.arena->views.pop_back();
         error = "vkCreateBufferView failed for storage texel buffer";
         return false;
     }
-    out = batch.texel_views.back();
+    out = batch.arena->views.back();
     return true;
 }
 

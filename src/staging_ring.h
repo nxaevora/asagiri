@@ -21,12 +21,12 @@ struct StagingSlice {
     bool valid() const { return buffer != VK_NULL_HANDLE && mapped != nullptr; }
 };
 
-// Each submission owns its chunks exclusively through fence retirement, including the last partial chunk.
+// Coherent submissions may append to a live tail. Noncoherent flushes require exclusive chunks.
 // The caller supplies a monotonically increasing internal serial and finishes writing before flush_submission.
 class StagingRing {
 public:
     static constexpr VkDeviceSize kDefaultChunkBytes = 16ull * 1024 * 1024;
-    static constexpr size_t kMaxIdleChunks = 4;
+    static constexpr size_t kMaxIdleChunks = 16;
 
     ~StagingRing() { shutdown(); }
     void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator);
@@ -35,8 +35,8 @@ public:
     bool allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize alignment, StagingSlice& out,
                   std::string& error);
     bool flush_submission(uint64_t sync_token, std::string& error);
-    void reclaim(uint64_t completed_sync_token);
-    void discard_submission(uint64_t sync_token);
+    void reclaim(uint64_t completed_sync_token, bool confirmed = true) noexcept;
+    void discard_submission(uint64_t sync_token) noexcept;
 
 private:
     struct Chunk {
@@ -44,14 +44,22 @@ private:
         VkDeviceMemory memory = VK_NULL_HANDLE;
         uint8_t* mapped = nullptr;
         VkDeviceSize used = 0;
-        uint64_t owner = 0;
+        uint64_t first_owner = 0, last_owner = 0;
         bool oversized = false;
         bool dirty = false;
+        bool abandoned = false;
     };
 
     bool create_chunk_locked(VkDeviceSize size, Chunk& chunk, std::string& error);
     void destroy_chunk_locked(Chunk& chunk);
-    void release_locked(uint64_t first, uint64_t last);
+    void recycle_locked(size_t index) noexcept;
+    struct RollbackMark {
+        uint64_t serial = 0;
+        VkBuffer tail_buffer{};
+        VkDeviceSize prev_used = 0;
+        uint64_t prev_last_owner = 0;
+    } rollback_;
+    uint64_t completed_serial_ = 0;
     void shutdown_locked();
 
     VkDevice device_ = VK_NULL_HANDLE;

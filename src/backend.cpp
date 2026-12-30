@@ -46,11 +46,6 @@ bool fail(std::string& error, const char* reason) {
 
 } // namespace
 
-Batch::~Batch() {
-    if (pool) { vk->destroyDescriptorPool(device, pool, nullptr); }
-    for (auto view : texel_views) { vk->destroyBufferView(device, view, nullptr); }
-}
-
 Backend::~Backend() {
     if (constants_) { vk_->destroyBuffer(device_, constants_, nullptr); }
     if (constants_memory_) { memory_.free_host_dedicated(constants_memory_); }
@@ -86,10 +81,19 @@ void Backend::invalidate(Span span) {
     }
 }
 
-void Backend::drain_invalidations() {
-    std::lock_guard lock(invalid_mutex_);
-    for (const auto span : invalid_) { textures_.invalidate(span.address, span.size); }
-    invalid_.clear();
+void Backend::drain_invalidations(Batch& batch) {
+    {
+        std::lock_guard lock(invalid_mutex_);
+        pending_invalid_.insert(pending_invalid_.end(), invalid_.begin(), invalid_.end());
+        invalid_.clear();
+    }
+    // Keep the worker copy pending across rejected submissions.
+    for (auto span : pending_invalid_) { submit_tex_init_.invalidate(span.address, span.size); }
+    batch.invalidations = pending_invalid_;
+}
+
+void Backend::apply_invalidations(const Batch& batch) {
+    for (auto span : batch.invalidations) { textures_.invalidate(span.address, span.size); }
 }
 
 bool Backend::pin(Batch& batch, asagiri_objects::Identity id, std::string& error) {
@@ -106,6 +110,9 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         return batch.work.emplace_back();
     };
     auto& state = candidate.state;
+    if (const auto* clear = std::get_if<ClearColor>(&op.value); clear && (clear->index >= 8 || clear->mask > 15)) {
+        return fail(error, "invalid color clear slot or mask");
+    }
     if (no_work(state, op)) { return true; }
     if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
     if (op.code == kNvnOpTransformFeedback) {
@@ -139,6 +146,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
              region[5] != std::max(1u, desc.depth)) && !prepare_upload(batch, id, work.dst_upload, error)) {
             return false;
         }
+        if (!validate_transfer(batch, op, error)) { return false; }
         batch.mark_rendered(desc.address);
         return true;
     }
@@ -180,7 +188,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (!target(fb.depth)) { return false; }
         if (!any && !candidate.capturing) { return fail(error, "missing render targets"); }
     }
-    if (op.code != kNvnOpDraw) { return true; }
+    if (op.code != kNvnOpDraw) { return validate_render(batch, work, state, op, 0, error); }
     const auto& draw = std::get<Draw>(op.value);
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
     if (draw.kind >= kDrawKindIndexed) {
@@ -213,6 +221,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (!prepare_stage(batch, work, state, i, &draw, error)) { return false; }
     }
     const auto mask = work.stages.view(batch.stages).front().shader->bindings.header.in_mask;
+    if (!validate_render(batch, work, state, op, mask, error)) { return false; }
     for (unsigned bits = state.bindings.vb_mask; bits; bits &= bits - 1) {
         const uint32_t slot = std::countr_zero(bits);
         const auto& b = state.bindings.vb[slot];
@@ -275,14 +284,11 @@ bool Backend::init_constants(std::string& error) {
 }
 
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
-    batch.vk = vk_;
-    batch.device = device_;
-    sets_.clear();
     batch.previous_counters = feedback_counters_;
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
     shaders_.collect();
-    if (!init_constants(error) || !allocate_pool(batch, error) || !buffers.upload(batch.plan, cb, error)) { return false; }
+    if (!init_constants(error) || !buffers.upload(batch.plan, cb, error)) { return false; }
     if (batch.counter_slices) {
         const VkDeviceSize bytes = VkDeviceSize(batch.counter_slices) * 2 * kMaxXfbStreams * sizeof(uint32_t);
         batch.counters = buffers.scratch(batch.plan, bytes, error);
@@ -354,7 +360,7 @@ void Backend::finish(Batch& batch, bool submitted) {
         counter_offset_ = batch.previous_offset;
     }
     batch.layout_rollback.clear();
-    sets_.clear();
+    if (!submitted && !batch.present.empty()) { recycle_present(batch.present.front().image); }
     buffers.finish(batch.plan, submitted);
 }
 

@@ -171,6 +171,7 @@ bool copy_region(const VulkanLoader& vk, VkCommandBuffer cb, const TextureImage&
         return fail(error, "unsupported texture blit formats");
     }
 
+    if (!cb) { return true; }
     for (auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
         if (!(a.aspect & aspect)) { continue; }
         if (direct) {
@@ -200,6 +201,42 @@ bool copy_region(const VulkanLoader& vk, VkCommandBuffer cb, const TextureImage&
 }
 
 } // namespace
+
+bool Backend::validate_transfer(Batch& batch, const Op& op, std::string& error) {
+    auto desc = [&](const Target& t) -> const asagiri_texture_desc& {
+        return std::get<asagiri_texture_desc>(*batch.objects.at(identity(t)));
+    };
+    Region from, to;
+    if (const auto* clear = std::get_if<asagiri_op::ClearTexture>(&op.value)) {
+        const auto& t = clear->target;
+        auto dst = submit_tex_init_.resolve(desc(t), error, t.generation);
+        if (!dst || !region(*dst, t, desc(t).target, clear->region, to, error)) { return false; }
+        const auto aspects = clear_aspects(dst->format.aspect, clear->mask);
+        if (!aspects || to.empty()) { return true; }
+        if (compressed(dst->format)) { return fail(error, "compressed texture clear"); }
+        if (aspects == VK_IMAGE_ASPECT_COLOR_BIT && (clear->mask & 15) != 15) {
+            asagiri_vk::RenderTargets targets;
+            targets.color_count = 1;
+            targets.color[0] = {(VkImageView)1, dst->format.vk_format, {to.mip.width, to.mip.height}};
+            Op color;
+            asagiri_op::ClearColor value{};
+            value.mask = clear->mask & 15;
+            color.value = value;
+            if (!asagiri_vk::validate_graphics(targets, {}, color, 0, error)) { return false; }
+        }
+        submit_tex_init_.define(dst, to.view);
+        return true;
+    }
+    const auto& copy = std::get<asagiri_op::CopyTexture>(op.value);
+    auto src = submit_tex_init_.resolve(desc(copy.src), error, copy.src.generation);
+    auto dst = submit_tex_init_.resolve(desc(copy.dst), error, copy.dst.generation);
+    if (!src || !dst || !region(*src, copy.src, desc(copy.src).target, copy.src_region, from, error) ||
+        !region(*dst, copy.dst, desc(copy.dst).target, copy.dst_region, to, error)) { return false; }
+    if (from.empty() || to.empty()) { return true; }
+    if (!copy_region(*vk_, VK_NULL_HANDLE, *src, from, *dst, to, copy.flags, error)) { return false; }
+    submit_tex_init_.define(dst, to.view);
+    return true;
+}
 
 bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error) {
     auto desc = [&](const Target& t) -> const asagiri_texture_desc& {

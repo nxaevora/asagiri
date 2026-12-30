@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <mutex>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -74,7 +75,7 @@ private:
     bool host_coherent_ = true;
 
     mutable std::mutex mutex_;
-    bool probed_ = false;
+    std::atomic<bool> probed_{false};
     uint32_t device_type_index_ = 0;
     bool d24s8_supported_ = false;
     std::vector<Slab> slabs_;

@@ -989,7 +989,7 @@ void test_submission_snapshots() {
         g_loader_state.wait_cv.notify_all();
     }
     expect_result("destroy drains present", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
-    expect_true("only accepted submissions handed off", state.ready_counts == std::vector<uint32_t>{2, 1, 1});
+    expect_true("only accepted submissions handed off", state.ready_counts == std::vector<uint32_t>{1, 1, 1});
     expect_true("in-flight descriptor released", retained.expired());
 }
 
@@ -997,10 +997,8 @@ void test_failed_command_buffers(bool fail_begin) {
     TestState state;
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
-    asagiri_vulkan_handle first;
     {
         std::lock_guard<std::mutex> lock(g_loader_state.mutex);
-        first = g_loader_state.next_command_buffer;
         if (fail_begin) {
             g_loader_state.begin_result = VK_ERROR_DEVICE_LOST;
         } else {
@@ -1019,8 +1017,7 @@ void test_failed_command_buffers(bool fail_begin) {
     const char* operation = fail_begin ? "vkBeginCommandBuffer" : "vkEndCommandBuffer";
     expect_true("recording errors logged",
                 state.error_count == 1 && state.last_message.find(operation) != std::string::npos);
-    expect_true("each failed buffer freed once",
-                g_loader_state.freed_command_buffers == std::vector<asagiri_vulkan_handle>{first, first + 1});
+    expect_true("pool owns the primary", g_loader_state.freed_command_buffers.empty());
 }
 
 void test_range_table_split_and_merge() {

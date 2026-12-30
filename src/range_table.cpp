@@ -13,8 +13,8 @@ bool range_ok(uint64_t address, uint64_t length) {
 }
 
 bool same_metadata(const RangeEntry& a, const RangeEntry& b) {
-    return a.state == b.state && a.writer_sync_token == b.writer_sync_token && a.writer_fence == b.writer_fence &&
-           a.device_buffer == b.device_buffer;
+    return a.writer_serial == b.writer_serial && a.state == b.state && a.writer_sync_token == b.writer_sync_token &&
+           a.writer_fence == b.writer_fence && a.device_buffer == b.device_buffer;
 }
 
 bool device_contiguous(const RangeEntry& left, uint64_t device_offset) {
@@ -28,6 +28,8 @@ uint64_t clipped_device_offset(const RangeEntry& entry, uint64_t piece_start) {
 }
 
 bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
+    // Adjacent pending writes can resolve to distinct device buffers.
+    if (left.writer_serial && !left.device_buffer) { return false; }
     if (left.end != right.start || !same_metadata(left, right) || !device_contiguous(left, right.device_offset)) {
         return false;
     }
@@ -37,7 +39,7 @@ bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
 
 void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, RangeState state,
                 uint64_t writer_sync_token, asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                uint64_t device_offset, RangeOwner owner = {}) {
+                uint64_t device_offset, RangeOwner owner = {}, uint64_t serial = 0) {
     if (start >= end) { return; }
     if (device_buffer == 0) { device_offset = 0; }
     RangeEntry entry;
@@ -49,6 +51,7 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
     entry.device_buffer = device_buffer;
     entry.device_offset = device_offset;
     entry.owner = std::move(owner);
+    entry.writer_serial = serial;
     if (!out.empty() && merge_adjacent(out.back(), entry)) { return; }
     out.push_back(entry);
 }
@@ -56,7 +59,7 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
 void push_clipped(std::vector<RangeEntry>& out, const RangeEntry& entry, uint64_t start, uint64_t end) {
     if (start >= end) { return; }
     push_entry(out, start, end, entry.state, entry.writer_sync_token, entry.writer_fence, entry.device_buffer,
-               clipped_device_offset(entry, start), entry.owner);
+               clipped_device_offset(entry, start), entry.owner, entry.writer_serial);
 }
 
 auto first_after(auto& entries, uint64_t address) {
@@ -118,6 +121,10 @@ void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t wr
     entries_.erase(out, stop);
 }
 
+#ifdef ASAGIRI_TEST_PUBLICATION
+thread_local bool asagiri_test_fail_publication = false;
+#endif
+
 void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     if (writes.empty()) { return; }
     sorted_.clear();
@@ -128,6 +135,9 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     if (sorted_.empty()) { return; }
     // Each write can split at most one interval into three. Reserve before modifying any live entry.
     if (sorted_.size() > (merged_.max_size() - entries_.size()) / 2) { throw std::bad_alloc{}; }
+#ifdef ASAGIRI_TEST_PUBLICATION
+    if (asagiri_test_fail_publication) { throw std::bad_alloc{}; }
+#endif
     merged_.reserve(entries_.size() + 2 * sorted_.size());
     active_.reserve(sorted_.size());
     std::sort(sorted_.begin(), sorted_.end(), [&](size_t a, size_t b) {
@@ -169,7 +179,7 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
         const auto stop = std::min(start, w.address + w.length);
         keep_until(cursor);
         push_entry(merged_, cursor, stop, RangeState::GPU_WRITTEN, w.writer_sync_token, w.writer_fence,
-                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner);
+                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner, w.writer_serial);
         consumed = cursor = stop;
     }
     keep_until(UINT64_MAX);
@@ -196,18 +206,31 @@ void RangeTable::query_gpu_written(uint64_t address, uint64_t length, std::vecto
     }
 }
 
-void RangeTable::clear_writer_fence(uint64_t writer_sync_token) noexcept {
+void RangeTable::patch_device_binding(const RangeWrite& w) noexcept {
+    const auto end = w.address + w.length;
+    for (auto it = first_after(entries_, w.address); it != entries_.end() && it->start < end; ++it) {
+        if (it->state != RangeState::GPU_WRITTEN || it->writer_sync_token != w.writer_sync_token ||
+            it->writer_serial != w.writer_serial || it->start < w.address || it->end > end) { continue; }
+        it->device_buffer = w.device_buffer;
+        it->device_offset = w.device_offset + (it->start - w.address);
+        it->owner = w.owner;
+    }
+}
+
+void RangeTable::clear_writer_fence(uint64_t writer_sync_token, uint64_t serial) noexcept {
     // Clearing can only merge entries. Compact in place so completion never needs to allocate.
     auto out = entries_.begin();
     for (RangeEntry entry : entries_) {
-        if (entry.writer_sync_token == writer_sync_token) { entry.writer_fence = 0; }
+        if (entry.writer_sync_token == writer_sync_token && (!entry.writer_serial || entry.writer_serial == serial)) {
+            entry.writer_fence = 0;
+        }
         if (out != entries_.begin() && merge_adjacent(out[-1], entry)) { continue; }
         *out++ = entry;
     }
     entries_.erase(out, entries_.end());
 }
 
-void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token) {
+void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial) {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
     std::vector<RangeEntry> out;
@@ -215,13 +238,14 @@ void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writ
     for (const RangeEntry& entry : entries_) {
         if (entry.end <= address || entry.start >= end) {
             push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset, entry.owner);
+                       entry.device_buffer, entry.device_offset, entry.owner, entry.writer_serial);
             continue;
         }
         if (entry.start < address) { push_clipped(out, entry, entry.start, address); }
         const uint64_t mid_start = std::max(entry.start, address);
         const uint64_t mid_end = std::min(entry.end, end);
-        if (entry.state == RangeState::GPU_WRITTEN && entry.writer_sync_token == writer_sync_token) {
+        if (entry.state == RangeState::GPU_WRITTEN && entry.writer_sync_token == writer_sync_token &&
+            entry.writer_serial == serial) {
             push_entry(out, mid_start, mid_end, RangeState::CLEAN, 0, 0, entry.device_buffer,
                        clipped_device_offset(entry, mid_start));
         } else {
@@ -240,7 +264,7 @@ void RangeTable::invalidate(uint64_t address, uint64_t length) {
     for (const RangeEntry& entry : entries_) {
         if (entry.end <= address || entry.start >= end) {
             push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset, entry.owner);
+                       entry.device_buffer, entry.device_offset, entry.owner, entry.writer_serial);
             continue;
         }
         if (entry.start < address) { push_clipped(out, entry, entry.start, address); }

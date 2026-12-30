@@ -25,6 +25,8 @@ void StagingRing::shutdown() {
 void StagingRing::shutdown_locked() {
     for (auto& chunk : active_) { destroy_chunk_locked(chunk); }
     active_.clear();
+    rollback_ = {};
+    completed_serial_ = 0;
     while (idle_count_) { destroy_chunk_locked(idle_[--idle_count_]); }
     device_ = VK_NULL_HANDLE;
     loader_ = nullptr;
@@ -83,15 +85,22 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
             error = "invalid staging allocation";
             return false;
         }
+        // Keep the mark through flush. Publishing pending ranges can still fail afterwards.
+        if (rollback_.serial != sync_token) { rollback_ = {}; }
         alignment = std::max<VkDeviceSize>(alignment, 256);
         if (size <= kDefaultChunkBytes) {
             for (auto it = active_.rbegin(); it != active_.rend(); ++it) {
-                if (it->owner != sync_token || it->oversized || !it->dirty) { continue; }
+                if (it->oversized || it->abandoned || it->last_owner > sync_token) { continue; }
+                const bool shared = it->last_owner < sync_token;
+                if (shared && (!allocator_->host_coherent() || rollback_.tail_buffer)) { continue; }
                 const VkDeviceSize remainder = it->used % alignment;
                 const VkDeviceSize padding = remainder ? alignment - remainder : 0;
                 const VkDeviceSize available = kDefaultChunkBytes - it->used;
                 if (padding > available || size > available - padding) { break; }
                 const VkDeviceSize offset = it->used + padding;
+                if (shared) { rollback_ = {sync_token, it->buffer, it->used, it->last_owner}; }
+                it->last_owner = sync_token;
+                it->dirty = true;
                 it->used = offset + size;
                 out = {it->buffer, offset, size, it->mapped + offset};
                 return true;
@@ -106,7 +115,7 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
                 return false;
             }
         }
-        next.owner = sync_token;
+        next.first_owner = next.last_owner = sync_token;
         next.used = size;
         next.dirty = true;
         active_.push_back(next);
@@ -122,7 +131,7 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
 bool StagingRing::flush_submission(uint64_t sync_token, std::string& error) {
     std::lock_guard lock(mutex_);
     for (auto& chunk : active_) {
-        if (chunk.owner != sync_token || !chunk.dirty) { continue; }
+        if (chunk.last_owner != sync_token || !chunk.dirty) { continue; }
         if (!allocator_->host_coherent()) {
             // The engine does not expose nonCoherentAtomSize. Map and flush the entire exclusive allocation.
             VkMappedMemoryRange range{};
@@ -144,31 +153,49 @@ bool StagingRing::flush_submission(uint64_t sync_token, std::string& error) {
     return true;
 }
 
-void StagingRing::release_locked(uint64_t first, uint64_t last) {
-    for (size_t i = 0; i < active_.size();) {
-        Chunk& chunk = active_[i];
-        if (chunk.owner < first || chunk.owner > last) {
-            ++i;
-            continue;
+void StagingRing::recycle_locked(size_t index) noexcept {
+    auto& chunk = active_[index];
+    if (!chunk.oversized && idle_count_ < kMaxIdleChunks) {
+        chunk.used = chunk.first_owner = chunk.last_owner = 0;
+        chunk.dirty = false;
+        idle_[idle_count_++] = chunk;
+    } else {
+        destroy_chunk_locked(chunk);
+    }
+    chunk = active_.back();
+    active_.pop_back();
+}
+
+void StagingRing::reclaim(uint64_t completed, bool confirmed) noexcept {
+    std::lock_guard lock(mutex_);
+    completed_serial_ = std::max(completed_serial_, completed);
+    for (size_t i = active_.size(); i--;) {
+        auto& chunk = active_[i];
+        // Retain just the chunks that could contain unconfirmed work. A later
+        // coherent append can already have advanced the shared tail.
+        if (!confirmed && chunk.first_owner <= completed_serial_ && completed_serial_ <= chunk.last_owner) {
+            chunk.abandoned = true;
         }
-        if (!chunk.oversized && idle_count_ < kMaxIdleChunks) {
-            idle_[idle_count_++] = chunk;
-        } else {
-            destroy_chunk_locked(chunk);
-        }
-        chunk = active_.back();
-        active_.pop_back();
+        if (!chunk.abandoned && chunk.last_owner <= completed_serial_) { recycle_locked(i); }
     }
 }
 
-void StagingRing::reclaim(uint64_t completed_sync_token) {
+void StagingRing::discard_submission(uint64_t serial) noexcept {
     std::lock_guard lock(mutex_);
-    release_locked(0, completed_sync_token);
-}
-
-void StagingRing::discard_submission(uint64_t sync_token) {
-    std::lock_guard lock(mutex_);
-    release_locked(sync_token, sync_token);
+    for (size_t i = active_.size(); i--;) {
+        if (active_[i].first_owner == serial) { recycle_locked(i); }
+    }
+    if (rollback_.serial != serial) { return; }
+    for (size_t i = 0; i < active_.size(); ++i) {
+        auto& chunk = active_[i];
+        if (chunk.buffer != rollback_.tail_buffer) { continue; }
+        chunk.used = rollback_.prev_used;
+        chunk.last_owner = rollback_.prev_last_owner;
+        chunk.dirty = false;
+        if (!chunk.abandoned && chunk.last_owner <= completed_serial_) { recycle_locked(i); }
+        break;
+    }
+    rollback_ = {};
 }
 
 } // namespace asagiri_res

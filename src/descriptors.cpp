@@ -9,13 +9,82 @@
 
 namespace asagiri_res {
 
-void DescriptorSetCache::clear() {
+void DescriptorPoolArena::destroy(const VulkanLoader& vk, VkDevice device) {
+    for (auto view : views) { vk.destroyBufferView(device, view, nullptr); }
+    for (auto& chunk : chunks_) { vk.destroyDescriptorPool(device, chunk.pool, nullptr); }
+}
+
+bool DescriptorPoolArena::reset(const VulkanLoader& vk, VkDevice device) {
+    for (size_t i = 0; i < chunks_.size() && i <= active_; ++i) {
+        auto& chunk = chunks_[i];
+        if (vk.resetDescriptorPool(device, chunk.pool, 0) != VK_SUCCESS) { return false; }
+        chunk.sets = 0;
+        chunk.remaining = chunk.capacity;
+    }
+    active_ = 0;
+    for (auto view : views) { vk.destroyBufferView(device, view, nullptr); }
+    views.clear();
     if (used_) { std::fill(slots_.begin(), slots_.end(), Entry{}); }
     arena_.clear();
     used_ = 0;
+    return true;
 }
 
-void DescriptorSetCache::grow() {
+bool DescriptorPoolArena::allocate(const VulkanLoader& vk, VkDevice device, VkDescriptorSetLayout layout,
+                                   std::span<VkWriteDescriptorSet> writes, VkDescriptorSet& set, std::string& error) {
+    constexpr uint32_t max_sets = 4096;
+    constexpr VkDescriptorType types[] = {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+    constexpr uint32_t defaults[] = {16384, 32768, 8192, 1024, 1024};
+    std::array<uint32_t, std::size(types)> need{};
+    for (auto& w : writes) {
+        for (size_t i = 0; i < need.size(); ++i) {
+            if (w.descriptorType == types[i]) { need[i] += w.descriptorCount; }
+        }
+    }
+    for (;; ++active_) {
+        const bool fresh = active_ == chunks_.size();
+        if (fresh) {
+            auto& chunk = chunks_.emplace_back();
+            VkDescriptorPoolSize sizes[std::size(types)];
+            for (size_t i = 0; i < need.size(); ++i) {
+                chunk.remaining[i] = chunk.capacity[i] = std::max(defaults[i], need[i]);
+                sizes[i] = {types[i], chunk.capacity[i]};
+            }
+            VkDescriptorPoolCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            info.maxSets = max_sets;
+            info.poolSizeCount = std::size(types);
+            info.pPoolSizes = sizes;
+            if (vk.createDescriptorPool(device, &info, nullptr, &chunk.pool) != VK_SUCCESS) {
+                chunks_.pop_back();
+                error = "vkCreateDescriptorPool failed";
+                return false;
+            }
+        }
+        auto& chunk = chunks_[active_];
+        bool fits = chunk.sets < max_sets;
+        for (size_t i = 0; i < need.size(); ++i) { fits &= chunk.remaining[i] >= need[i]; }
+        if (!fits) { continue; }
+        VkDescriptorSetAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        alloc.descriptorPool = chunk.pool;
+        alloc.descriptorSetCount = 1;
+        alloc.pSetLayouts = &layout;
+        auto result = vk.allocateDescriptorSets(device, &alloc, &set);
+        if (result == VK_SUCCESS) {
+            ++chunk.sets;
+            for (size_t i = 0; i < need.size(); ++i) { chunk.remaining[i] -= need[i]; }
+            return true;
+        }
+        if (fresh || (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)) {
+            error = "vkAllocateDescriptorSets failed";
+            return false;
+        }
+    }
+}
+
+void DescriptorPoolArena::grow() {
     std::vector<Entry> table(std::max<size_t>(4096, slots_.size() * 2));
     const size_t mask = table.size() - 1;
     for (const auto& entry : slots_) {
@@ -27,7 +96,7 @@ void DescriptorSetCache::grow() {
     slots_.swap(table);
 }
 
-bool DescriptorSetCache::resolve(const VulkanLoader& vk, VkDevice device, const VkDescriptorSetAllocateInfo& alloc,
+bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDescriptorSetLayout layout,
                                  std::span<VkWriteDescriptorSet> writes, VkDescriptorSet& set, std::string& error) {
     // Serialize values only. Neither stack pointers nor struct padding identify a binding.
     key_.clear();
@@ -35,7 +104,7 @@ bool DescriptorSetCache::resolve(const VulkanLoader& vk, VkDevice device, const 
         const auto* p = reinterpret_cast<const uint8_t*>(&value);
         key_.insert(key_.end(), p, p + sizeof(value));
     };
-    append(*alloc.pSetLayouts);
+    append(layout);
     append(static_cast<uint32_t>(writes.size()));
     uint32_t total = 0;
     for (const auto& w : writes) { total += w.descriptorCount; }
@@ -71,10 +140,7 @@ bool DescriptorSetCache::resolve(const VulkanLoader& vk, VkDevice device, const 
         }
         i = (i + 1) & mask;
     }
-    if (vk.allocateDescriptorSets(device, &alloc, &set) != VK_SUCCESS) {
-        error = "vkAllocateDescriptorSets failed";
-        return false;
-    }
+    if (!allocate(vk, device, layout, writes, set, error)) { return false; }
     for (auto& w : writes) { w.dstSet = set; }
     vk.updateDescriptorSets(device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     const auto offset = arena_.size();
@@ -142,7 +208,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     pass.shader = batch.shaders.at(key);
     const auto& meta = pass.shader->bindings;
     if (meta.entries.empty()) { return true; }
-    ++batch.sets;
     auto allocate = [&](uint32_t size, StagingSlice& slice) {
         if (!staging.allocate(batch.plan.serial, size, 256, slice, error)) { return false; }
         std::memset(slice.mapped, 0, size);
@@ -173,7 +238,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     for (const auto& entry : meta.entries) {
         auto& dst = pass.descriptors.append(batch.descriptors);
         if (entry.aux_flags & kSharedBinding) { continue; }
-        batch.count(static_cast<VkDescriptorType>(entry.descriptor_type)) += entry.descriptor_count;
         if (entry.binding == kArray || entry.binding == kDepth) { continue; }
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
@@ -252,7 +316,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 continue;
             }
             work.storage = true;
-            if (tic.gva && tic.tic0) { batch.mark_rendered(tic.gva); }
+            if (tic.gva && tic.tic0) {
+                if (!validate_storage(dst, flags, error)) { return false; }
+                batch.mark_rendered(tic.gva);
+            }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
         if (dst.device.size) {
@@ -297,25 +364,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     return true;
 }
 
-bool Backend::allocate_pool(Batch& batch, std::string& error) {
-    if (!batch.sets) { return true; }
-    VkDescriptorPoolSize sizes[std::size(Batch::types)];
-    uint32_t count = 0;
-    for (size_t i = 0; i < std::size(Batch::types); ++i) {
-        if (batch.desc_counts[i]) { sizes[count++] = {Batch::types[i], batch.desc_counts[i]}; }
-    }
-    VkDescriptorPoolCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    info.maxSets = batch.sets;
-    info.poolSizeCount = count;
-    info.pPoolSizes = sizes;
-    if (vk_->createDescriptorPool(device_, &info, nullptr, &batch.pool) != VK_SUCCESS) {
-        error = "vkCreateDescriptorPool failed";
-        return false;
-    }
-    return true;
-}
-
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                         const Image& depth, bool& read_only, std::string& error) {
     // Resolve storage views first so simultaneous sampled aliases can use the same GENERAL layout.
@@ -330,11 +378,6 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
     for (auto& stage : work.stages.view(batch.stages)) {
         const auto& meta = stage.shader->bindings;
         if (meta.entries.empty()) { continue; }
-        VkDescriptorSetAllocateInfo alloc{};
-        alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-        alloc.descriptorPool = batch.pool;
-        alloc.descriptorSetCount = 1;
-        alloc.pSetLayouts = &stage.shader->set_layout;
         VkDescriptorSet set{};
         auto& writes = writes_;
         auto& texels = texels_;
@@ -398,7 +441,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 write.pBufferInfo = &binding.host;
             }
         }
-        if (!sets_.resolve(*vk_, device_, alloc, writes, set, error)) { return false; }
+        if (!batch.arena->resolve(*vk_, device_, stage.shader->set_layout, writes, set, error)) { return false; }
         if (!compute) {
             auto& shadow = record_.shadow;
             if (shadow.set_layout != layout) {

@@ -73,7 +73,7 @@ int main() {
         }
         if (!matches(f, color)) { return 6; }
     }
-    // A late refusal must roll back both the display lease and the first clear's recorded layout.
+    // Reject the entire list before recording the first clear or acquiring a display lease.
     Words rejected = clear(2);
     auto masked = clear(3);
     masked[5] = 1;
@@ -81,7 +81,7 @@ int main() {
     render_test::observe(f.instance);
     if (f.submit(rejected, kAddress)) { return 9; }
     if (f.frame == f.serial || f.done == f.serial) { return 10; }
-    if (render_test::counts.begin != 1 || render_test::counts.end != 1) { return 13; }
+    if (render_test::counts.begin != 0 || render_test::counts.end != 0) { return 13; }
     // The previous successful present left the source in TRANSFER_SRC. A leaked
     // COLOR_ATTACHMENT layout would cause a spurious transition on this retry.
     render_test::counts = {};

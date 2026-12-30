@@ -39,6 +39,26 @@ VkFormat storage_format(const asagiri_tex::FormatInfo& format, uint32_t kind) {
 
 } // namespace
 
+bool Backend::validate_storage(Descriptor& dst, uint32_t flags, std::string& error) {
+    const auto& tic = dst.sample.tic;
+    uint32_t layer = 0;
+    auto image = submit_tex_init_.resolve(tic, layer, error);
+    if (!image) { return false; }
+    dst.storage_gva = image->gva;
+    ImageViewKey key;
+    key.is_storage = true;
+    key.view_type = storage_type(flags, tic);
+    key.format = storage_format(asagiri_tex::map_tic_format(tic.tic0, false, true), (flags >> 4) & 3);
+    if (key.format == VK_FORMAT_UNDEFINED || !(image->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+        error = "unsupported storage TIC format " + std::to_string(tic.tic0 & 127);
+        return false;
+    }
+    key.base_layer = layer;
+    key.base_mip = std::min(tic.base_level, image->levels - 1);
+    if (key.view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) { key.layer_count = tic.depth; }
+    return submit_tex_init_.view(*image, key, error) != VK_NULL_HANDLE;
+}
+
 bool Backend::bind_storage(Batch& batch, Descriptor& dst, uint32_t flags, VkCommandBuffer cb, std::string& error) {
     const auto& tic = dst.sample.tic;
     const uint32_t kind = (flags >> 4) & 3;

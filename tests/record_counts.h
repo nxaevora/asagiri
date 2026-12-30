@@ -13,6 +13,7 @@ namespace render_test {
 struct RecordCounts {
     unsigned begin{}, end{}, graphics{}, viewport{}, scissor{}, cull{}, allocate{}, update{}, vertex{}, index{};
     unsigned read_only{}, feedback_barriers{}, in_pass_barriers{}, from_color{};
+    unsigned pools{}, buffers{}, freed{}, sets{}, destroyed{}, images{}, released{};
     bool open{};
 };
 inline RecordCounts counts;

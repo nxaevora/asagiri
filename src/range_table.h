@@ -29,6 +29,7 @@ struct RangeEntry {
     asagiri_vulkan_handle device_buffer = 0;
     uint64_t device_offset = 0;
     RangeOwner owner;
+    uint64_t writer_serial = 0;
 };
 
 struct RangeWrite {
@@ -36,6 +37,7 @@ struct RangeWrite {
     asagiri_vulkan_handle writer_fence, device_buffer;
     uint64_t device_offset;
     RangeOwner owner;
+    uint64_t writer_serial = 0;
 };
 
 // Sorted, non-overlapping intervals [start, end) with sub-range split and adjacent merge.
@@ -47,13 +49,14 @@ public:
                           uint64_t device_offset, RangeOwner owner = {});
     // Apply all valid writes at once, with later writes taking precedence.
     void mark_gpu_written_batch(std::span<const RangeWrite> writes);
+    void patch_device_binding(const RangeWrite& write) noexcept;
     bool overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept;
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
     // Retires a completed writer's fence without discarding its pending device data.
-    void clear_writer_fence(uint64_t writer_sync_token) noexcept;
+    void clear_writer_fence(uint64_t writer_sync_token, uint64_t serial = 0) noexcept;
     // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
-    void mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token);
+    void mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial = 0);
     // Sets [address, address + length) to INVALIDATED and clears its writer metadata.
     void invalidate(uint64_t address, uint64_t length);
     void clear();

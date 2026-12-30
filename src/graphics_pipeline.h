@@ -24,6 +24,9 @@ struct RenderTargets {
 };
 
 // Binding 16 is the constant stream in the zero buffer at byte 65504.
+bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,
+                       uint32_t mask, std::string& error);
+
 struct VertexBindings {
     bool used[17] = {};
     uint32_t source[16] = {};
