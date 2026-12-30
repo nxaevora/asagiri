@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri*, uint64_t, uint64_t, uint64_t,
@@ -56,12 +57,18 @@ void page_digests() {
     // These pages all start in slot 4095. Deletion must shift through the wrap to slot zero.
     asagiri_res::PageDigestTable chain;
     for (uint64_t i : {2584, 6765, 9349}) { chain.insert_or_assign(i * 4096, {i, i}); }
+    chain.mark_clean(9349 * 4096);
     chain.erase_range(2584 * 4096, 2584 * 4096 + 1);
     check(chain.find(6765 * 4096) && chain.find(9349 * 4096), "wrapped backward shift");
+    bool clean;
+    check(chain.find(9349 * 4096, &clean) && clean, "shift preserves clean bit");
+    chain.mark_dirty_range(0, UINT64_MAX);
+    check(chain.find(9349 * 4096, &clean) && !clean, "full invalidation preserves digest");
     asagiri_res::PageDigestTable table;
-    for (uint64_t i = 0; i < 8192; ++i) { table.insert_or_assign(i * 4096, {i, ~i}); }
+    for (uint64_t i = 0; i < 8192; ++i) { table.insert_or_assign(i * 4096, {i, ~i}, i % 2); }
     for (uint64_t i = 0; i < 8192; ++i) {
-        const auto* d = table.find(i * 4096);
+        const auto* d = table.find(i * 4096, &clean);
+        check(clean == bool(i % 2), "rehash retained clean bit");
         check(d && *d == Digest128{i, ~i}, "rehash retained every page");
     }
     table.erase_range(4095, 4097);
@@ -434,6 +441,56 @@ void staging(Fixture& f) {
     check(mixed.write({base, 65 * 4096}, error), "track large write");
     stage(mixed, 4096);
     check(mixed.uploads.size() == 3, "large GPU write covers page");
+
+    Profile profile;
+    BufferPlan watched;
+    cache.set_trust_write_notify(true);
+    uint64_t serial = 20;
+    auto start = [&] {
+        watched.reset();
+        watched.serial = ++serial;
+        watched.profile = &profile;
+        watched.digest_gen = cache.invalid_gen();
+    };
+    auto probe = [&](uint64_t bytes, size_t uploads, const char* why) {
+        start();
+        stage(watched, 0);
+        check(watched.hash_bytes == bytes && watched.uploads.size() == uploads, why);
+    };
+    cache.erase_digests(base, 4096);
+    probe(4096, 1, "initial watched page");
+    cache.commit(watched);
+    ++src[0];
+    probe(0, 0, "clean page skips hash");
+    cache.invalidate(base, 1);
+    probe(4096, 1, "changed page uploads");
+    cache.commit(watched);
+    cache.invalidate(base + 1, 1);
+    probe(4096, 0, "false dirty keeps digest");
+    check(watched.reverified_pages.size() == 1, "reverified page queued");
+    cache.commit(watched);
+    probe(0, 0, "reverified page clean");
+    cache.invalidate(base, 4096);
+    ++src[1];
+    probe(4096, 1, "changed before race");
+    std::thread writer([&] { cache.invalidate(base, 1); });
+    writer.join();
+    cache.commit(watched);
+    probe(4096, 0, "invalidation survives commit");
+    cache.commit(watched);
+    start();
+    watched.owned.mark_gpu_written(base + 256, 16);
+    check(cache.stage(watched, {base, 64}, "partial", callbacks, &f, error), "partial upload");
+    probe(4096, 1, "partial upload erases digest");
+    cache.commit(watched);
+    cache.invalidate(base, 1);
+    probe(4096, 0, "reverify before large write");
+    check(watched.write({base, 65 * 4096}, error), "large write after recheck");
+    cache.commit(watched);
+    probe(4096, 1, "large write erases reverified page");
+    cache.commit(watched);
+    cache.set_trust_write_notify(false);
+    probe(4096, 0, "default hashes every page");
 }
 
 void counters(Fixture& f) {

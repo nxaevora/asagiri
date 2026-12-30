@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 
@@ -15,6 +16,9 @@ constexpr uint64_t kPage = asagiri_mem::kGuestPageBytes;
 constexpr uint64_t kMask = kRegionSize - 1;
 constexpr uint64_t kUploadBatch = 1024 * 1024;
 constexpr uint64_t kEmpty = UINT64_MAX;
+constexpr uint64_t kCleanBit = 1;
+constexpr uint64_t slot_page(uint64_t raw) { return raw & ~kCleanBit; }
+constexpr bool slot_clean(uint64_t raw) { return (raw & kCleanBit) != 0; }
 }
 
 static size_t home_slot(uint64_t page, size_t capacity) {
@@ -96,18 +100,23 @@ void PageSet::erase_range(uint64_t lo, uint64_t hi) {
 }
 
 size_t PageDigestTable::locate(uint64_t page) const {
+    page = slot_page(page);
     size_t i = home_slot(page, slots_.size());
-    while (slots_[i].page != kEmpty && slots_[i].page != page) { i = (i + 1) & (slots_.size() - 1); }
+    while (slots_[i].page != kEmpty && slot_page(slots_[i].page) != page) { i = (i + 1) & (slots_.size() - 1); }
     return i;
 }
 
-const asagiri_mem::Digest128* PageDigestTable::find(uint64_t page) const {
+const asagiri_mem::Digest128* PageDigestTable::find(uint64_t page, bool* clean) const {
+    if (clean) { *clean = false; }
     if (!count_) { return nullptr; }
     const auto& slot = slots_[locate(page)];
-    return slot.page == kEmpty ? nullptr : &slot.digest;
+    if (slot.page == kEmpty) { return nullptr; }
+    if (clean) { *clean = slot_clean(slot.page); }
+    return &slot.digest;
 }
 
-void PageDigestTable::insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest) {
+void PageDigestTable::insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest, bool clean) {
+    page &= ~(kPage - 1);
     if (count_ * 2 >= slots_.size()) {
         std::vector<Slot> old(std::max<size_t>(4096, 2 * slots_.size()));
         slots_.swap(old);
@@ -117,7 +126,29 @@ void PageDigestTable::insert_or_assign(uint64_t page, asagiri_mem::Digest128 dig
     }
     auto& slot = slots_[locate(page)];
     if (slot.page == kEmpty) { ++count_; }
-    slot = {page, digest};
+    slot = {page | (clean ? kCleanBit : 0), digest};
+}
+
+void PageDigestTable::mark_clean(uint64_t page) {
+    if (!count_) { return; }
+    auto& raw = slots_[locate(page)].page;
+    if (raw != kEmpty) { raw |= kCleanBit; }
+}
+
+void PageDigestTable::mark_dirty_range(uint64_t lo, uint64_t hi) {
+    if (!count_ || lo >= hi) { return; }
+    const auto first = lo / kPage, last = (hi - 1) / kPage;
+    if ((hi - lo) / kPage <= count_ / 4 || first == last) {
+        for (auto i = first; i <= last; ++i) {
+            auto& raw = slots_[locate(i * kPage)].page;
+            if (raw != kEmpty) { raw = slot_page(raw); }
+        }
+    } else {
+        for (auto& slot : slots_) {
+            const auto page = slot_page(slot.page);
+            if (slot.page != kEmpty && page >= first * kPage && page < hi) { slot.page = page; }
+        }
+    }
 }
 
 void PageDigestTable::erase(size_t hole) {
@@ -125,7 +156,7 @@ void PageDigestTable::erase(size_t hole) {
     --count_;
     const size_t mask = slots_.size() - 1;
     for (size_t i = (hole + 1) & mask; slots_[i].page != kEmpty; i = (i + 1) & mask) {
-        const auto start = home_slot(slots_[i].page, slots_.size());
+        const auto start = home_slot(slot_page(slots_[i].page), slots_.size());
         if (((hole - start) & mask) < ((i - start) & mask)) {
             slots_[hole] = slots_[i];
             hole = i;
@@ -144,7 +175,7 @@ void PageDigestTable::erase_range(uint64_t lo, uint64_t hi) {
     }
     // Recheck the same slot after deletion because another page may have shifted into it.
     for (size_t i = 0; count_ && i < slots_.size();) {
-        if (slots_[i].page >= first * kPage && slots_[i].page < hi) { erase(i); }
+        if (slots_[i].page != kEmpty && slot_page(slots_[i].page) >= first * kPage && slot_page(slots_[i].page) < hi) { erase(i); }
         else { ++i; }
     }
 }
@@ -289,6 +320,11 @@ void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllo
     vk_ = vk;
     allocator_ = allocator;
     staging_ = staging;
+#if defined(_WIN32)
+    const char* env = std::getenv("SNX_ARCEUS_ASAGIRI_WW_BUFFERS");
+    if (!env) { env = std::getenv("ASAGIRI_WW_BUFFERS"); }
+    set_trust_write_notify(env && std::atoi(env) > 0);
+#endif
 }
 
 void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user) {
@@ -328,17 +364,27 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         has_data = true;
         asagiri_mem::Digest128 hashes[kUploadBatch / kPage];
         bool unchanged[kUploadBatch / kPage];
-        if (plan.profile) { plan.hash_bytes += length; }
+        asagiri_mem::Digest128 previous[kUploadBatch / kPage];
+        bool known[kUploadBatch / kPage], clean[kUploadBatch / kPage], trust;
         const auto count = length / kPage;
-        for (size_t i = 0; i < count; ++i) {
-            hashes[i] = asagiri_mem::hash_bytes_128(bytes + i * kPage, kPage);
-        }
         {
             std::lock_guard lock(digest_mutex_);
+            trust = trust_write_notify_;
             for (size_t i = 0; i < count; ++i) {
-                const auto* old = digests_.find(address + i * kPage);
-                unchanged[i] = old && *old == hashes[i];
+                const auto* old = digests_.find(address + i * kPage, &clean[i]);
+                known[i] = old != nullptr;
+                if (old) { previous[i] = *old; }
             }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (trust && clean[i]) {
+                unchanged[i] = true;
+                continue;
+            }
+            hashes[i] = asagiri_mem::hash_bytes_128(bytes + i * kPage, kPage);
+            if (plan.profile) { plan.hash_bytes += kPage; }
+            unchanged[i] = known[i] && previous[i] == hashes[i];
+            if (trust && unchanged[i]) { plan.reverified_pages.push_back(address + i * kPage); }
         }
         uint64_t run = 0;
         for (size_t i = 0; i < count; ++i) {
@@ -410,7 +456,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 }
                 const auto len = (it == spans.end() ? limit : std::min(limit, it->start)) - cursor;
                 plan.written_pages.insert(page);
-                invalidate(cursor, len);
+                erase_digests(cursor, len);
                 const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, len));
                 if (bytes) { has_data = true; }
                 else {
@@ -446,8 +492,30 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     return true;
 }
 
+void BufferCache::set_trust_write_notify(bool on) noexcept {
+    std::lock_guard lock(digest_mutex_);
+    if (on == trust_write_notify_) { return; }
+    ++invalid_gen_;
+    trust_write_notify_ = on;
+    digests_.mark_dirty_range(0, UINT64_MAX);
+}
+
+uint64_t BufferCache::invalid_gen() {
+    std::lock_guard lock(digest_mutex_);
+    return invalid_gen_;
+}
+
 void BufferCache::invalidate(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
+    ++invalid_gen_;
+    const auto end = address + std::min(size, UINT64_MAX - address);
+    if (trust_write_notify_) { digests_.mark_dirty_range(address, end); }
+    else { digests_.erase_range(address, end); }
+}
+
+void BufferCache::erase_digests(uint64_t address, uint64_t size) {
+    std::lock_guard lock(digest_mutex_);
+    ++invalid_gen_;
     const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
     digests_.erase_range(address, end);
 }
@@ -464,12 +532,19 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
 
 void BufferCache::commit(const BufferPlan& plan) {
     std::lock_guard lock(digest_mutex_);
+    // An invalidation during preparation must survive publication of this snapshot.
+    const bool mark_clean = trust_write_notify_ && invalid_gen_ == plan.digest_gen;
     for (const auto& w : plan.writes) {
         const auto span = w.span;
         if (span.size <= 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
     }
     for (const auto& [address, digest] : plan.digests) {
-        if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest); }
+        if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest, mark_clean); }
+    }
+    if (mark_clean) {
+        for (auto address : plan.reverified_pages) {
+            if (!plan.written_pages.contains(address)) { digests_.mark_clean(address); }
+        }
     }
     // Large writes bypass the page index and must also remove any newly staged digests.
     for (const auto& w : plan.writes) {

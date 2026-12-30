@@ -1330,6 +1330,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             });
         }
         backend.drain_invalidations(*batch);
+        batch->plan.digest_gen = backend.buffers.invalid_gen();
         batch->initial = candidate.state;
         const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
         if (result != ASAGIRI_RESULT_OK) { return result; }
@@ -1368,7 +1369,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             try {
                 backend.buffers.commit(batch->plan);
             } catch (const std::bad_alloc&) {
-                backend.buffers.invalidate(0, UINT64_MAX);
+                backend.buffers.erase_digests(0, UINT64_MAX);
             }
         }
         if (instance->profile) {

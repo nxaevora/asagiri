@@ -53,8 +53,10 @@ private:
 
 class PageDigestTable {
 public:
-    const asagiri_mem::Digest128* find(uint64_t page) const;
-    void insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest);
+    const asagiri_mem::Digest128* find(uint64_t page, bool* clean = nullptr) const;
+    void insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest, bool clean = false);
+    void mark_clean(uint64_t page);
+    void mark_dirty_range(uint64_t lo, uint64_t hi);
     void erase_range(uint64_t lo, uint64_t hi);
 
 private:
@@ -96,6 +98,8 @@ struct BufferPlan {
         StagingSlice source;
     };
     Profile* profile = nullptr;
+    uint64_t digest_gen = 0;
+    std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
     uint64_t sync_token = 0;
     OwnedSpans owned;
@@ -121,6 +125,8 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
+        digest_gen = 0;
+        reverified_pages.clear();
         serial = sync_token = last_req_start = last_req_end = 0;
         hash_bytes = upload_bytes = 0;
         has_fallback = has_large_write = migrated = false;
@@ -156,6 +162,9 @@ public:
                std::string& error);
     void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
+    void set_trust_write_notify(bool on) noexcept;
+    uint64_t invalid_gen();
+    void erase_digests(uint64_t address, uint64_t size);
     void seed_digests(std::span<const PendingDigest> pages, const RangeTable& live);
     void commit(const BufferPlan& plan);
 
@@ -175,6 +184,8 @@ private:
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
     std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
+    bool trust_write_notify_ = false;
+    uint64_t invalid_gen_ = 0;
     PageDigestTable digests_;
 
     // Recorder only. Keep the last region index valid across vector reallocations.
