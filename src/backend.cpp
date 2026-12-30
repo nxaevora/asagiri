@@ -42,12 +42,6 @@ bool fail(std::string& error, const char* reason) {
     return false;
 }
 
-bool vertex_used(const VertexLayoutKey& layout, uint32_t slot, uint32_t mask) {
-    for (uint32_t i = 0; i < layout.attrib_count; ++i) {
-        if ((mask & (1u << i)) && layout.attribs[i].enabled && layout.attribs[i].stream_index == slot) { return true; }
-    }
-    return false;
-}
 } // namespace
 
 Batch::~Batch() {
@@ -199,8 +193,9 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     }
     const auto mask = work.stages.front().shader->bindings.header.in_mask;
     for (const auto& b : state.bindings.buffers) {
-        if (b.kind == 2 && b.size && vertex_used(state.pipeline.vertex_layout, b.slot, mask) &&
-            !buffers.stage(batch.plan, {b.addr, b.size}, "vertex", callbacks_, user_, error)) { return false; }
+        if (b.kind == 2 && b.size && !prepare_vertex(batch, state.pipeline.vertex_layout, mask, b, error)) {
+            return false;
+        }
     }
     ++candidate.counters.draws;
     return true;

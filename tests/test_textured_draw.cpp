@@ -20,6 +20,13 @@ constexpr uint32_t kTargetBytes = 0x100000, kTexTable = 0x200000, kSamplerTable 
 constexpr uint32_t kVertices = 0x300000, kIndices = 0x310000, kUniform = 0x320000, kStorage = 0x330000;
 constexpr Pixel kTexels[] = {{255, 0, 0, 255}, {0, 255, 0, 127}, {0, 0, 255, 128}, {37, 83, 229, 255}};
 
+struct VertexInput {
+    uint32_t format, address, stride;
+};
+constexpr VertexInput kFloat{0x16, kVertices, 8};
+constexpr VertexInput kSnorm{0x69, kVertices + 256, 4};
+constexpr VertexInput kScaled{0x5c, kVertices + 512, 8};
+
 template <size_t N> struct Bindings {
     asagiri_binding_layout header;
     asagiri_binding_entry entries[N];
@@ -86,7 +93,15 @@ void setup(Fixture& f) {
     std::memcpy(source.data() + 32, kTexels + 2, 8);
 
     // Vertex zero is a sentinel. Indexed instancing must apply base vertex one and base instance seven.
-    constexpr float vertices[][2] = {{0, 0}, {-1, 1}, {1, 1}, {1, -1}, {-1, -1}};
+    constexpr int32_t xy[][2] = {{0, 0}, {-1, 1}, {1, 1}, {1, -1}, {-1, -1}};
+    float vertices[std::size(xy)][2];
+    uint32_t packed[std::size(xy)];
+    for (size_t i = 0; i < std::size(xy); ++i) {
+        const auto [x, y] = xy[i];
+        vertices[i][0] = float(x);
+        vertices[i][1] = float(y);
+        packed[i] = (uint32_t(x * 511) & 0x3ffu) | ((uint32_t(y * 511) & 0x3ffu) << 10);
+    }
     constexpr uint16_t indices[] = {0, 1, 2, 0, 2, 3};
     constexpr float first[4] = {-0.5f}, second[4] = {0.25f};
     constexpr uint32_t storage[4] = {0xdead1234};
@@ -95,7 +110,9 @@ void setup(Fixture& f) {
         bytes.resize(sizeof(value));
         std::memcpy(bytes.data(), &value, sizeof(value));
     };
-    store(kVertices, vertices);
+    store(kFloat.address, vertices);
+    store(kSnorm.address, packed);
+    store(kScaled.address, xy);
     store(kIndices, indices);
     store(kUniform, first);
     store(kUniform + 256, second);
@@ -104,7 +121,7 @@ void setup(Fixture& f) {
 
 uint32_t bits(float f) { return std::bit_cast<uint32_t>(f); }
 
-Words draw(uint32_t mode) {
+Words draw(uint32_t mode, VertexInput input) {
     Words list;
     auto append = [&](uint32_t op, const Words& raw, const Words& native = {}) {
         const auto r = uint32_t(raw.size() * 4), n = uint32_t(native.size() * 4);
@@ -131,14 +148,14 @@ Words draw(uint32_t mode) {
     append(kNvnOpBindTexture, {1, 0, (1 << 20) | 1, 0, 0, 0});
     append(kNvnOpBindBuffer, {0, 0, 0, 0, kUniform + mode * 256, 0, 16, 0});
     append(kNvnOpBindBuffer, {1, 1, 0, 0, kStorage, 0, 16, 0});
-    append(kNvnOpBindBuffer, {2, 0, 0, 0, kVertices, 0, 40, 0});
+    append(kNvnOpBindBuffer, {2, 0, 0, 0, input.address, 0, 5 * input.stride, 0});
 
-    Words stream{1, 8};
+    Words stream{1, input.stride};
     stream.resize(136 / 4);
     append(kNvnOpBindVertexStream, stream);
     Words attrib{1};
     attrib.resize(72 / 4);
-    append(kNvnOpBindVertexAttrib, attrib, {kNativeVersion, 24, 1, 0x16, 0, 0});
+    append(kNvnOpBindVertexAttrib, attrib, {kNativeVersion, 24, 1, input.format, 0, 0});
     Words color{kNativeVersion, 56, 0, 3, 5}; // COPY, GREATER
     color.resize(56 / 4);
     append(kNvnOpBindState, {0, 1, 0, 0, 0, 0, 0, 0}, color);
@@ -173,8 +190,13 @@ int main() {
     Fixture fixture;
     if (!fixture.init()) { return 1; }
     setup(fixture);
-    for (uint32_t mode : {0u, 1u}) {
-        if (!fixture.submit(draw(mode), kTarget) || !verify(fixture, mode)) { return 1; }
+    for (const auto input : {kFloat, kSnorm, kScaled}) {
+        for (uint32_t mode : {0u, 1u}) {
+            if (!fixture.submit(draw(mode, input), kTarget) || !verify(fixture, mode)) {
+                std::fprintf(stderr, "vertex format 0x%x failed in depth mode %u\n", input.format, mode);
+                return 1;
+            }
+        }
     }
     return 0;
 }

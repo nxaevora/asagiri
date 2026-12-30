@@ -162,42 +162,6 @@ Numeric numeric(VkFormat format) {
     }
 }
 
-// Vertex streams preserve RGB strides, unlike textures. Scaled 32-bit inputs require CPU conversion.
-VkFormat vertex_format(uint32_t index) {
-    static constexpr VkFormat regular[] = {
-        VK_FORMAT_UNDEFINED,
-        VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
-        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
-        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
-        VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT,
-        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT,
-        VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT,
-        VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8_SINT,
-        VK_FORMAT_R16G16B16_SFLOAT, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16_UINT,
-        VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT,
-        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
-        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM,
-        VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
-        VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT};
-    static constexpr VkFormat packed[] = {
-        VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16,
-        VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
-        VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
-    static constexpr VkFormat scaled[] = {
-        VK_FORMAT_R8_USCALED, VK_FORMAT_R8_SSCALED, VK_FORMAT_R16_USCALED, VK_FORMAT_R16_SSCALED,
-        VK_FORMAT_R8G8_USCALED, VK_FORMAT_R8G8_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16_SSCALED,
-        VK_FORMAT_R8G8B8_USCALED, VK_FORMAT_R8G8B8_SSCALED, VK_FORMAT_R16G16B16_USCALED, VK_FORMAT_R16G16B16_SSCALED,
-        VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R8G8B8A8_SSCALED, VK_FORMAT_R16G16B16A16_USCALED,
-        VK_FORMAT_R16G16B16A16_SSCALED, VK_FORMAT_A2B10G10R10_SNORM_PACK32, VK_FORMAT_A2B10G10R10_SINT_PACK32,
-        VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32};
-    if (index < std::size(regular)) { return regular[index]; }
-    if (index >= 0x39 && index <= 0x40) { return packed[index - 0x39]; }
-    if (index >= 0x51 && index <= 0x64) { return scaled[index - 0x51]; }
-    if (index >= 0x6d && index <= 0x78) { return regular[index - 0x6d + 0x25]; }
-    if (index == 0x99 || index == 0x9a) { return VK_FORMAT_B8G8R8A8_UNORM; }
-    return VK_FORMAT_UNDEFINED;
-}
-
 struct Module {
     VkShaderModule module{};
     // ShaderCache may retire an entry and Vulkan may immediately recycle its module handle. Compare ownership
@@ -287,6 +251,8 @@ bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t
             }
             if (bound[slot]) {
                 attrib = {i, slot, input.relative_offset, format};
+                if (vertex_scale(input.format_index) != VertexScale::None) { continue; }
+                output.source[slot] = slot;
             } else if (numeric(format) != Numeric::Float) {
                 attrib.format = numeric(format) == Numeric::Uint ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT;
                 attrib.offset = 16;
@@ -294,13 +260,29 @@ bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t
         }
         output.used[attrib.slot] = true;
     }
+    // Converted inputs may share a stream with ordinary inputs or with the opposite signedness.
+    // Keep direct bindings intact and give each distinct conversion its own scratch stream.
+    for (uint32_t i = 0; i < key.attrib_count; ++i) {
+        auto& attrib = key.attribs[i];
+        if (attrib.slot == kConstantBinding) { continue; }
+        const auto scale = vertex_scale(layout.attribs[attrib.location].format_index);
+        if (scale == VertexScale::None) { continue; }
+        uint32_t slot = 0;
+        while (slot < kConstantBinding && output.used[slot] &&
+               (output.source[slot] != attrib.slot || output.scale[slot] != scale)) { ++slot; }
+        if (slot == kConstantBinding) { return fail(error, "vertex binding limit exceeded"); }
+        output.source[slot] = attrib.slot;
+        output.scale[slot] = scale;
+        output.used[slot] = true;
+        attrib.slot = slot;
+    }
     for (uint32_t i = 0; i <= kConstantBinding; ++i) {
         if (!output.used[i]) { continue; }
         auto& stream = key.streams[key.stream_count++];
         stream.slot = i;
-        if (i < kConstantBinding && i < layout.stream_count) {
-            stream.stride = layout.stride[i];
-            stream.divisor = layout.divisor[i];
+        if (i < kConstantBinding && output.source[i] < layout.stream_count) {
+            stream.stride = layout.stride[output.source[i]];
+            stream.divisor = layout.divisor[output.source[i]];
         }
     }
     return true;

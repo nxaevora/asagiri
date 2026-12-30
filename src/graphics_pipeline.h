@@ -3,6 +3,7 @@
 #pragma once
 
 #include "shader_cache.h"
+#include "vertex_format.h"
 
 namespace asagiri_vk {
 
@@ -25,6 +26,8 @@ struct RenderTargets {
 // Binding 16 is the constant stream in the zero buffer at byte 65504.
 struct VertexBindings {
     bool used[17] = {};
+    uint32_t source[16] = {};
+    VertexScale scale[16] = {};
 };
 
 class GraphicsPipelineCache {

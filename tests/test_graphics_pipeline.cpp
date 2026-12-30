@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "graphics_pipeline.h"
+#include "vertex_format.h"
 #include "vk_mock.h"
 
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 namespace {
 
@@ -18,6 +20,48 @@ void check(bool ok, const char* message) {
     if (!ok) {
         std::fprintf(stderr, "test_graphics_pipeline: %s\n", message);
         std::exit(1);
+    }
+}
+
+void vertex_formats() {
+    auto range = [](uint32_t index, std::initializer_list<VkFormat> expected) {
+        for (auto format : expected) {
+            if (vertex_format(index) != format) {
+                std::fprintf(stderr, "unexpected vertex format at NVN index 0x%x\n", index);
+                std::exit(1);
+            }
+            ++index;
+        }
+    };
+    range(0x22, {VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT,
+                 VK_FORMAT_R8G8B8A8_UNORM});
+    range(0x3d, {VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+                 VK_FORMAT_B10G11R11_UFLOAT_PACK32});
+    // Each channel count has 8-, 16- and 32-bit pairs. The converted 32-bit pairs reach vertex fetch as floats.
+    range(0x51, {VK_FORMAT_R8_USCALED, VK_FORMAT_R8_SSCALED, VK_FORMAT_R16_USCALED, VK_FORMAT_R16_SSCALED,
+                 VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_SFLOAT});
+    range(0x57, {VK_FORMAT_R8G8_USCALED, VK_FORMAT_R8G8_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16_SSCALED,
+                 VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_SFLOAT});
+    range(0x5d, {VK_FORMAT_R8G8B8_USCALED, VK_FORMAT_R8G8B8_SSCALED, VK_FORMAT_R16G16B16_USCALED,
+                 VK_FORMAT_R16G16B16_SSCALED, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_SFLOAT});
+    range(0x63, {VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R8G8B8A8_SSCALED, VK_FORMAT_R16G16B16A16_USCALED,
+                 VK_FORMAT_R16G16B16A16_SSCALED, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT});
+    range(0x69, {VK_FORMAT_A2B10G10R10_SNORM_PACK32, VK_FORMAT_A2B10G10R10_SINT_PACK32,
+                 VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32});
+    for (uint32_t i = 0; i < 12; ++i) {
+        check(vertex_format(0x6d + i) == vertex_format(0x25 + i), "RGBX uses the matching RGBA vertex format");
+    }
+    for (uint32_t i = 0x99; i <= 0x9c; ++i) {
+        check(vertex_format(i) == VK_FORMAT_B8G8R8A8_UNORM, "BGRA vertex fetch always uses UNORM");
+    }
+    for (uint32_t i = 0; i < 0x400; ++i) {
+        const bool valid = (i >= 1 && i <= 0x30) || (i >= 0x37 && i <= 0x40) ||
+                           (i >= 0x51 && i <= 0x78) || (i >= 0x95 && i <= 0x9c);
+        check((vertex_format(i) != VK_FORMAT_UNDEFINED) == valid, "10-bit vertex format domain");
+    }
+    for (uint32_t i : {0x55u, 0x5bu, 0x61u, 0x67u}) {
+        check(vertex_scale(i) == VertexScale::Unsigned && vertex_scale(i + 1) == VertexScale::Signed,
+              "32-bit scaled input signedness");
     }
 }
 
@@ -293,6 +337,20 @@ void pipelines(bool dynamic) {
     input.attribs[0].stream_index = 0;
     poly.polygon_mode = 3;
     check(!bind() && capture.create == before, "refuse invalid polygon mode");
+    poly.polygon_mode = 2;
+    input.attrib_count = 4;
+    input.attribs[0] = {1, 0x69, 0, 2};
+    input.attribs[2] = {1, 0x55, 4, 2};
+    input.attribs[3] = {1, 0x5c, 8, 2};
+    check(bind() && capture.streams == 3 && capture.inputs[0].format == VK_FORMAT_A2B10G10R10_SNORM_PACK32,
+          "interleaved packed and scaled attributes");
+    const VertexScale scales[]{VertexScale::None, VertexScale::Unsigned, VertexScale::Signed};
+    for (uint32_t i = 0; i < 3; ++i) {
+        const auto slot = capture.inputs[i].binding;
+        check(slot < 3 && used.source[slot] == 2 && used.scale[slot] == scales[i] &&
+                  capture.bindings[slot].stride == 24 && capture.bindings[slot].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE,
+              "converted bindings retain stride and divisor of the source stream");
+    }
     cache.reset();
     check(capture.destroy == capture.create - 1 && capture.destroyed_caches == 1, "pipeline lifetime");
 }
@@ -300,6 +358,7 @@ void pipelines(bool dynamic) {
 } // namespace
 
 int main() {
+    vertex_formats();
     passes();
     pipelines(false);
     pipelines(true);

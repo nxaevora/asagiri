@@ -54,6 +54,7 @@ add_library(asagiri STATIC
     src/storage_image.cpp
     src/texel_buffer.cpp
     src/indexed_textures.cpp
+    src/vertex_scale.cpp
     src/vk_memory.cpp
     src/object_cache.cpp
     src/op_decode.cpp

@@ -142,11 +142,16 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             VkDeviceSize offset = batch.zero.offset + 65504;
             if (slot != 16) {
                 for (const auto& b : state.bindings.buffers) {
-                    if (b.kind != 2 || b.slot != slot || !b.size) { continue; }
+                    if (b.kind != 2 || b.slot != bindings.source[slot] || !b.size) { continue; }
                     const auto buffer = buffers.resolve({b.addr, b.size});
                     if (!buffer) { error = "missing vertex stream"; return false; }
                     vertex = buffer->buffer;
                     offset = b.addr - buffer->start;
+                    if (bindings.scale[slot] != VertexScale::None &&
+                        !scale_vertex(batch, cb, bindings.scale[slot], b.size, vertex, offset, error)) {
+                        return false;
+                    }
+                    break;
                 }
             }
             vk_->cmdBindVertexBuffers(cb, slot, 1, &vertex, &offset);

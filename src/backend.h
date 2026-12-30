@@ -83,6 +83,7 @@ struct Batch {
     std::map<const Op*, Work> work;
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
     StagingSlice zero, rs, smap;
+    StagingSlice scale_modes[2];
     std::vector<Image> images;
     std::set<TextureImage*> storage_images;
     std::vector<VkBufferView> texel_views;
@@ -134,11 +135,16 @@ private:
     std::vector<Span> invalid_;
     TextureCache textures_;
     asagiri_vk::ShaderCache shaders_;
+    asagiri_vk::ShaderRef scale_shader_;
     asagiri_vk::GraphicsPipelineCache pipelines_;
     std::mutex present_mutex_;
     std::list<Present> presents_;
 
     bool pin(Batch& batch, asagiri_objects::Identity id, std::string& error);
+    bool prepare_vertex(Batch& batch, const asagiri_vk::VertexLayoutKey& layout, uint32_t mask,
+                        const asagiri_vk::BufferBinding& binding, std::string& error);
+    bool scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
+                      VkBuffer& vertex, VkDeviceSize& offset, std::string& error);
     bool prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage, const asagiri_op::Draw* draw,
                        std::string& error);
     bool prepare_indexed(Batch&, Stage&, const State&, const std::function<uint32_t(uint32_t, uint64_t)>& word,
