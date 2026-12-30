@@ -386,6 +386,7 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
                 auto& mask = entry.slot < 32 ? state.bindings.image_bound_mask[value.stage]
                                               : state.bindings.image_bound_high[value.stage][entry.slot / 32 - 1];
                 mask |= 1u << (entry.slot % 32);
+                ++state.bindings.cb2_rev[value.stage];
                 state.bindings.cb2_words[value.stage][72 + 2 * entry.slot] = static_cast<uint32_t>(entry.handle);
             }
             break;
@@ -536,6 +537,7 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             const auto& tex = std::get<BindTexture>(op.value);
             if (legacy) { store_texture_binding(state.bindings, tex); }
             if (tex.stage < kMaxProgramStages && tex.slot < kMaxBindSlots) {
+                ++state.bindings.cb2_rev[tex.stage];
                 state.bindings.cb2_words[tex.stage][8 + 2 * tex.slot] = static_cast<uint32_t>(tex.handle);
             }
             break;

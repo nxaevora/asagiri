@@ -229,7 +229,14 @@ void coherent_lifetime() {
     check(pending.buffer == first.buffer && pending.offset == 1280 && first.mapped[0] == 0x7f, "shared tail");
     m.ring.discard_submission(2);
     check(m.slice(3, 1).offset == pending.offset && m.creates == 1, "restore previous offset");
-    std::thread completion([&] { m.ring.reclaim(1); });
+    std::thread completion([&] {
+        for (int i = 0; i < 1000; ++i) { m.ring.reclaim(1); }
+    });
+    for (int i = 1; i <= 1000; ++i) {
+        auto s = m.slice(3, 16);
+        check(s.buffer == first.buffer && s.offset == pending.offset + i * 256, "hot append during reclaim");
+        s.mapped[0] = 42;
+    }
     check(m.slice(3, StagingRing::kDefaultChunkBytes).buffer != first.buffer, "multi-chunk overflow");
     completion.join();
     check(m.ring.flush_submission(3, m.error), "flush before publication");

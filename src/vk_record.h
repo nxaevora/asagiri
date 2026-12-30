@@ -138,6 +138,7 @@ struct BindingTable {
     uint32_t image_bound_mask[asagiri_op::kMaxProgramStages]{};
     uint32_t image_bound_high[asagiri_op::kMaxProgramStages][3]{};
     ProgramBinding active_program[asagiri_op::kMaxProgramStages] = {};
+    uint32_t cb2_rev[asagiri_op::kMaxProgramStages]{};
     uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
 
     void set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size);

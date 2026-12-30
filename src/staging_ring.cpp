@@ -22,7 +22,29 @@ void StagingRing::shutdown() {
     shutdown_locked();
 }
 
+void StagingRing::cache_tail(const Chunk& chunk) noexcept {
+    if (chunk.oversized) { return; }
+    hot_buffer_ = chunk.buffer;
+    hot_mapped_ = chunk.mapped;
+    hot_used_ = chunk.used;
+    hot_serial_ = chunk.last_owner;
+}
+
+void StagingRing::sync_hot_locked() noexcept {
+    if (!hot_buffer_) { return; }
+    for (auto it = active_.rbegin(); it != active_.rend(); ++it) {
+        if (it->buffer == hot_buffer_) {
+            it->used = hot_used_;
+            break;
+        }
+    }
+    hot_buffer_ = {};
+    hot_mapped_ = nullptr;
+    hot_used_ = hot_serial_ = 0;
+}
+
 void StagingRing::shutdown_locked() {
+    sync_hot_locked();
     for (auto& chunk : active_) { destroy_chunk_locked(chunk); }
     active_.clear();
     rollback_ = {};
@@ -77,7 +99,20 @@ void StagingRing::destroy_chunk_locked(Chunk& chunk) {
 
 bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize alignment, StagingSlice& out,
                            std::string& error) {
+    alignment = std::max<VkDeviceSize>(alignment, 256);
+    if (hot_buffer_ && hot_serial_ == sync_token && size && size <= kDefaultChunkBytes) {
+        const auto remainder = hot_used_ % alignment;
+        const auto padding = remainder ? alignment - remainder : 0;
+        const auto available = kDefaultChunkBytes - hot_used_;
+        if (padding <= available && size <= available - padding) {
+            const auto offset = hot_used_ + padding;
+            hot_used_ = offset + size;
+            out = {hot_buffer_, offset, size, hot_mapped_ + offset};
+            return true;
+        }
+    }
     std::lock_guard lock(mutex_);
+    sync_hot_locked();
     out = {};
     Chunk next;
     try {
@@ -87,7 +122,6 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
         }
         // Keep the mark through flush. Publishing pending ranges can still fail afterwards.
         if (rollback_.serial != sync_token) { rollback_ = {}; }
-        alignment = std::max<VkDeviceSize>(alignment, 256);
         if (size <= kDefaultChunkBytes) {
             for (auto it = active_.rbegin(); it != active_.rend(); ++it) {
                 if (it->oversized || it->abandoned || it->last_owner > sync_token) { continue; }
@@ -102,6 +136,7 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
                 it->last_owner = sync_token;
                 it->dirty = true;
                 it->used = offset + size;
+                cache_tail(*it);
                 out = {it->buffer, offset, size, it->mapped + offset};
                 return true;
             }
@@ -119,6 +154,7 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
         next.used = size;
         next.dirty = true;
         active_.push_back(next);
+        cache_tail(next);
         out = {next.buffer, 0, size, next.mapped};
         return true;
     } catch (const std::bad_alloc&) {
@@ -130,6 +166,7 @@ bool StagingRing::allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize 
 
 bool StagingRing::flush_submission(uint64_t sync_token, std::string& error) {
     std::lock_guard lock(mutex_);
+    sync_hot_locked();
     for (auto& chunk : active_) {
         if (chunk.last_owner != sync_token || !chunk.dirty) { continue; }
         if (!allocator_->host_coherent()) {
@@ -182,6 +219,7 @@ void StagingRing::reclaim(uint64_t completed, bool confirmed) noexcept {
 
 void StagingRing::discard_submission(uint64_t serial) noexcept {
     std::lock_guard lock(mutex_);
+    sync_hot_locked();
     for (size_t i = active_.size(); i--;) {
         if (active_[i].first_owner == serial) { recycle_locked(i); }
     }

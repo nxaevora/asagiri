@@ -116,6 +116,22 @@ struct BufferPlan {
     std::vector<Buffer> original;
     bool migrated = false;
 
+    void reset() noexcept {
+        profile = nullptr;
+        serial = sync_token = last_req_start = last_req_end = 0;
+        has_fallback = migrated = false;
+        owned.clear();
+        staged_subpages.clear();
+        requests.clear();
+        digests.clear();
+        written_pages.clear();
+        staged_pages.clear();
+        uploads.clear();
+        writes.clear();
+        pins.clear();
+        original.clear();
+    }
+
     void pin(const Buffer& buffer) {
         if (serial && buffer->pinned_serial == serial) { return; }
         pins.push_back(buffer);

@@ -88,6 +88,36 @@ struct asagiri {
     std::mutex stream_pool_mutex;
     asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
     size_t pooled = 0;
+    std::mutex batch_pool_mutex;
+    std::array<std::shared_ptr<asagiri_res::Batch>, kSnapshotQueueBound> batch_pool{};
+    size_t pooled_batches = 0, pooled_bytes = 0;
+
+    std::shared_ptr<asagiri_res::Batch> take_batch() {
+        std::lock_guard lock(batch_pool_mutex);
+        if (!pooled_batches) { return std::make_shared<asagiri_res::Batch>(); }
+        auto batch = std::move(batch_pool[--pooled_batches]);
+        pooled_bytes -= batch->arena_bytes();
+        return batch;
+    }
+
+    // Completion can beat the last range_gpu_written callback. Both owners
+    // drop their references here so only the second can clear the arenas.
+    void release_batch(std::shared_ptr<asagiri_res::Batch> batch) {
+        {
+            std::lock_guard lock(batch_pool_mutex);
+            if (batch.use_count() != 1) {
+                batch.reset();
+                return;
+            }
+        }
+        batch->reset();
+        std::lock_guard lock(batch_pool_mutex);
+        const auto bytes = batch->arena_bytes();
+        if (pooled_batches < batch_pool.size() && bytes <= 32 * 1024 * 1024 - pooled_bytes) {
+            pooled_bytes += bytes;
+            batch_pool[pooled_batches++] = std::move(batch);
+        }
+    }
     asagiri_callbacks callbacks{};
     void* user_data = nullptr;
     VkDevice device = VK_NULL_HANDLE;
@@ -776,6 +806,7 @@ const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapsho
 
 asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& submission, Snapshot& snapshot,
                                   asagiri_res::QueueState& candidate, const char** out_reason) {
+    ProfileTimer timer_total(instance->profile.get(), &Profile::prep_total);
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
@@ -1015,7 +1046,8 @@ void completion_thread_main(asagiri* instance) {
         if (pooled && wait_result != VK_SUCCESS) {
             instance->slots[snapshot.slot_id].abandoned = std::move(snapshot.batch);
         }
-        snapshot.batch.reset();
+        if (wait_result == VK_SUCCESS) { instance->release_batch(std::move(snapshot.batch)); }
+        else { snapshot.batch.reset(); }
         if (pooled && wait_result == VK_SUCCESS) {
             std::lock_guard lock(instance->retire_mutex);
             instance->retire_slots |= 1u << snapshot.slot_id;
@@ -1054,6 +1086,15 @@ extern "C" const char* asagiri_validate_range(const asagiri_range* range) { retu
 void asagiri_test_wait_retired(asagiri* instance) {
     std::unique_lock lock(instance->submit_mutex);
     instance->submit_cv.wait(lock, [instance] { return instance->in_flight == 0; });
+}
+
+const void* asagiri_test_pooled_batch(asagiri* instance) {
+    std::lock_guard lock(instance->batch_pool_mutex);
+    if (instance->pooled_batches != 1) { return nullptr; }
+    const auto& batch = instance->batch_pool[0];
+    if (batch->plan.serial || !batch->images.empty() || !batch->samplers.empty() ||
+        !batch->work.empty() || batch->prep_cache.fb_valid || batch->arena) { return nullptr; }
+    return batch.get();
 }
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
@@ -1263,7 +1304,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     } rollback{backend, serial};
     try {
         Snapshot snapshot;
-        auto batch = snapshot.batch = std::make_shared<asagiri_res::Batch>();
+        auto batch = snapshot.batch = instance->take_batch();
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
@@ -1292,8 +1333,11 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             snapshot.writes.push_back({span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
                                        0, 0, {}, serial, w.inline_len, w.inline_data});
         }
-        if (!backend.staging.flush_submission(serial, batch->error)) {
-            return reject_list(instance, 0, batch->error, out_reason);
+        {
+            ProfileTimer flush_timer(instance->profile.get(), &Profile::submit_commit);
+            if (!backend.staging.flush_submission(serial, batch->error)) {
+                return reject_list(instance, 0, batch->error, out_reason);
+            }
         }
         // The sole producer reserves capacity before exposing any pending writer.
         {
@@ -1310,6 +1354,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                 return refuse(instance, "asagiri recording unavailable", out_reason);
             }
         }
+        ProfileTimer commit_timer(instance->profile.get(), &Profile::submit_commit);
         {
             std::lock_guard lock(instance->range_mutex);
             if (!snapshot.writes.empty()) { instance->range_table.mark_gpu_written_batch(snapshot.writes); }
@@ -1337,6 +1382,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             const auto span = w.span;
             instance->callbacks.range_gpu_written(instance->user_data, span.address, span.size);
         }
+        instance->release_batch(std::move(batch));
         return ASAGIRI_RESULT_OK;
     } catch (const std::bad_alloc&) {
         return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);

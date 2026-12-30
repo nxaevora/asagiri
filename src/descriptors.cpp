@@ -130,9 +130,14 @@ bool DescriptorPoolArena::resolve(const VulkanLoader& vk, VkDevice device, VkDes
         }
     }
     if (used_ * 2 >= slots_.size()) { grow(); }
-    const auto digest = asagiri_mem::hash_bytes_128(reinterpret_cast<const uint8_t*>(key_.data()),
-                                                    key_.size() * sizeof(uint64_t));
-    const auto hash = digest.lo ^ digest.hi;
+    uint64_t hash = 0x9e3779b97f4a7c15ull;
+    for (auto word : key_) {
+        hash = (hash ^ word) * 0x9e3779b185ebca87ull;
+        hash ^= hash >> 29;
+    }
+    hash = (hash ^ (hash >> 30)) * 0xbf58476d1ce4e5b9ull;
+    hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
+    hash ^= hash >> 31;
     const size_t mask = slots_.size() - 1;
     size_t i = hash & mask;
     while (slots_[i].set) {
@@ -200,17 +205,26 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const auto& active = state.bindings.active_program[stage];
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_PROGRAM, active.program, active.generation};
     if (!id.address) { error = "no bound shader for stage " + std::to_string(stage); return false; }
-    const auto* payload = pin_payload(batch, id, error);
-    if (!payload) { return false; }
-    const auto& program = std::get<asagiri_program_desc>(*payload);
-    if (active.set_ns != program.set_ns || !(program.stage_mask & (1u << stage))) {
-        error = "stale program binding";
-        return false;
+    ProfileTimer timer(batch.plan.profile, &Profile::prep_stage);
+    auto& memo = batch.prep_cache.programs[stage];
+    if (!memo.desc || !memo.shader || memo.binding.program != active.program ||
+        memo.binding.generation != active.generation || memo.binding.set_ns != active.set_ns) {
+        const auto* payload = pin_payload(batch, id, error);
+        if (!payload) { return false; }
+        const auto& program = std::get<asagiri_program_desc>(*payload);
+        if (active.set_ns != program.set_ns || !(program.stage_mask & (1u << stage))) {
+            error = "stale program binding";
+            return false;
+        }
+        const asagiri_vk::ShaderKey key{id.address, id.generation, stage, active.set_ns};
+        memo.shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
+        if (!memo.shader) { return false; }
+        memo.desc = &program;
+        memo.binding = active;
     }
-    const asagiri_vk::ShaderKey key{id.address, id.generation, stage, active.set_ns};
+    const auto& program = *memo.desc;
     auto& pass = work.stages.append(batch.stages);
-    pass.shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
-    if (!pass.shader) { return false; }
+    pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
     if (meta.entries.empty()) { return true; }
     auto allocate = [&](uint32_t size, StagingSlice& slice) {
@@ -249,7 +263,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return value;
     };
-    if (!prepare_indexed(batch, pass, state, word, error)) { return false; }
+    if (!meta.indexed_tables.empty() && !prepare_indexed(batch, pass, state, word, error)) { return false; }
     if (stale) { error = "indexed table depends on GPU-written bytes"; return false; }
     StagingSlice formats;
     for (const auto& entry : meta.entries) {
@@ -283,10 +297,17 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                     dst.host = host_info(slice, bytes);
                     continue;
                 }
+                if (bank == 2 && memo.cb2.valid() && memo.cb2_rev == state.bindings.cb2_rev[stage] &&
+                    memo.cb2.size >= bytes) {
+                    dst.host = host_info(memo.cb2, bytes);
+                    continue;
+                }
                 if (!allocate(bytes, slice)) { return false; }
                 if (bank == 0) {
                     driver_constants(state, draw, slice.mapped, bytes);
                 } else if (bank == 2) {
+                    memo.cb2 = slice;
+                    memo.cb2_rev = state.bindings.cb2_rev[stage];
                     const auto& table = state.bindings.cb2_words[stage];
                     std::memcpy(slice.mapped, table, std::min<size_t>(bytes, sizeof(table)));
                 }

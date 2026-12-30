@@ -324,7 +324,41 @@ Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDevic
     return storage_;
 }
 
+void Batch::reset() noexcept {
+    prep_cache = {};
+    pipe_rev = 1;
+    zero_cb = {};
+    scratch = nullptr;
+    arena = nullptr;
+    invalidations.clear();
+    initial = {};
+    plan.reset();
+    objects.clear();
+    shaders.clear();
+    work.clear();
+    stages.clear();
+    descriptors.clear();
+    samples.clear();
+    indexed_samples.clear();
+    upload_levels.clear();
+    uploads.clear();
+    counter_slices = 0;
+    counter_cursor = previous_offset = 0;
+    counters.reset();
+    previous_counters.reset();
+    recording_started = false;
+    images.clear();
+    storage_images.clear();
+    samplers.clear();
+    layout_rollback.clear();
+    present.clear();
+    display_upload = {};
+    rendered.clear();
+    error.clear();
+}
+
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
+    record_.memo = {};
     batch.previous_counters = feedback_counters_;
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
@@ -386,6 +420,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
 }
 
 void Backend::finish(Batch& batch, bool submitted) {
+    record_.memo = {};
     textures_.finish_recording(submitted);
     if (!submitted && batch.recording_started) {
         for (auto it = batch.layout_rollback.rbegin(); it != batch.layout_rollback.rend(); ++it) {

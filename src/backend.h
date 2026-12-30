@@ -67,6 +67,10 @@ public:
         bool valid = false;
     };
     Entry& lookup(Key key);
+    void clear() noexcept {
+        std::fill(slots_.begin(), slots_.end(), Entry{});
+        used_ = 0;
+    }
 private:
     std::vector<Entry> slots_;
     size_t used_ = 0;
@@ -132,6 +136,13 @@ public:
 class DescriptorPoolArena;
 
 struct PrepareCache {
+    struct Program {
+        asagiri_vk::ProgramBinding binding{};
+        const asagiri_program_desc* desc = nullptr;
+        asagiri_vk::ShaderRef shader;
+        uint32_t cb2_rev = 0;
+        StagingSlice cb2;
+    } programs[asagiri_op::kMaxProgramStages];
     bool fb_valid = false, fb_discard = false;
     uint64_t tex_gen = 0, fb_serial = 0;
     asagiri_vk::FramebufferKey fb_key{};
@@ -144,6 +155,11 @@ struct PrepareCache {
 };
 
 struct Batch {
+    void reset() noexcept;
+    size_t arena_bytes() const {
+        return work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
+               descriptors.capacity() * sizeof(Descriptor);
+    }
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1;
     StagingSlice zero_cb;
@@ -223,6 +239,22 @@ public:
 };
 
 struct RecordContext {
+    struct Memo {
+        bool valid = false, discard = false;
+        uint64_t tex_gen = 0;
+        asagiri_vk::FramebufferKey key{};
+        asagiri_vk::RenderTargets targets{};
+        std::array<Image, 9> images{};
+        std::array<ImageViewKey, 9> views{};
+        struct Variant {
+            const asagiri_vk::CachedShader* base = nullptr;
+            asagiri_vk::InterfaceKey key{};
+            asagiri_vk::ShaderRef shader;
+        } variants[5];
+        std::array<uint64_t, 5> uids{};
+        VkPipelineLayout layout{};
+    } memo;
+
     asagiri_vk::RenderPassController pass;
     asagiri_vk::RecordedStateShadow shadow;
     struct DeferredXfbUpdate { VkBuffer dst; VkDeviceSize offset; uint32_t word; };
@@ -295,6 +327,7 @@ private:
     std::vector<Span> pending_invalid_;
     bool validate_transfer(Batch& batch, const Op& op, std::string& error);
     bool validate_storage(Descriptor& dst, uint32_t flags, std::string& error);
+    bool record_targets(Batch&, const State&, bool discard, std::string&);
     bool attachments(Batch& batch, const State& state, bool discard, bool preparing,
                      asagiri_vk::RenderTargets& targets, std::array<Image, 9>& images,
                      std::array<ImageViewKey, 9>& views, std::string& error);

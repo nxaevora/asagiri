@@ -254,6 +254,41 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
     return true;
 }
 
+static bool same_framebuffer(const asagiri_vk::FramebufferKey& a, const asagiri_vk::FramebufferKey& b) {
+    auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
+        return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
+               (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));
+    };
+    return a.count == b.count && same(a.depth, b.depth) &&
+           std::equal(a.color, a.color + a.count, b.color, same);
+}
+
+bool Backend::record_targets(Batch& batch, const State& state, bool discard, std::string& error) {
+    auto& m = record_.memo;
+    if (!m.valid || m.discard != discard || m.tex_gen != textures_.generation() ||
+        !same_framebuffer(m.key, state.framebuffer)) {
+        m.valid = false;
+        m.targets = {};
+        m.images = {};
+        m.views = {};
+        if (!attachments(batch, state, discard, false, m.targets, m.images, m.views, error)) { return false; }
+        m.key = state.framebuffer;
+        m.discard = discard;
+        m.tex_gen = textures_.generation();
+        m.valid = true;
+    } else {
+        // A preceding clear or draw may have initialized an attachment.
+        for (size_t i = 0; i < m.images.size(); ++i) {
+            auto& a = i == 8 ? m.targets.depth : m.targets.color[i];
+            if (!a.defined && m.images[i]) {
+                const auto& v = m.views[i];
+                a.defined = m.images[i]->layout.state(v.base_mip, v.base_layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED;
+            }
+        }
+    }
+    return true;
+}
+
 bool Backend::validate_render(Batch& batch, Work& work, const State& state, const Op& op,
                               uint32_t mask, std::string& error) {
     auto& cache = batch.prep_cache;
@@ -262,14 +297,9 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
     auto& views = cache.views;
     const auto* draw = std::get_if<asagiri_op::Draw>(&op.value);
     const bool discard = draw && state.pipeline.raster.discard;
-    auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
-        return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
-               (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));
-    };
     const auto& fb = state.framebuffer;
     const bool hit = cache.fb_valid && cache.fb_discard == discard && cache.tex_gen == submit_tex_init_.generation() &&
-                     cache.fb_key.count == fb.count && same(cache.fb_key.depth, fb.depth) &&
-                     std::equal(fb.color, fb.color + fb.count, cache.fb_key.color, same);
+                     same_framebuffer(cache.fb_key, fb);
     if (!hit) {
         cache.fb_valid = false;
         targets = {};
@@ -346,11 +376,13 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         if (empty_draw(*draw)) { return true; }
     }
 
-    RenderTargets targets;
     const bool discard = draw && state.pipeline.raster.discard;
-    std::array<Image, 9> images;
-    std::array<ImageViewKey, 9> views;
-    if (!attachments(batch, state, discard, false, targets, images, views, error)) { return false; }
+    if (!record_targets(batch, state, discard, error)) { return false; }
+    auto& memo = record_.memo;
+    auto targets = memo.targets;
+    targets.depth_read_only = false;
+    const auto& images = memo.images;
+    const auto& views = memo.views;
 
     GraphicsShaders shaders;
     if (draw) {
@@ -376,13 +408,30 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             } else if (shader->key.stage == 1) {
                 for (uint32_t i = 0; i < targets.color_count; ++i) { classify(i, targets.color[i].format); }
             }
-            if (!shaders_.specialize(shader, key, error)) { return false; }
+            auto& variant = memo.variants[shader->key.stage];
+            if (variant.base == shader.get() && variant.key == key) {
+                shader = variant.shader;
+            } else {
+                const auto* base = shader.get();
+                if (!shaders_.specialize(shader, key, error)) { return false; }
+                variant = {base, key, shader};
+            }
             shaders[shader->key.stage] = shader;
         }
         // Resolve descriptors first. Each image transition or scratch copy closes an
         // open scope before recording commands. This also establishes depth_read_only.
-        if (!shaders_.graphics_layout(shaders, layout, error) ||
-            !bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only, error)) { return false; }
+        std::array<uint64_t, 5> uids{};
+        for (size_t i = 0; i < shaders.size(); ++i) {
+            if (shaders[i]) { uids[i] = shaders[i]->uid; }
+        }
+        if (memo.layout && memo.uids == uids) {
+            layout = memo.layout;
+        } else {
+            if (!shaders_.graphics_layout(shaders, layout, error)) { return false; }
+            memo.layout = layout;
+            memo.uids = uids;
+        }
+        if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only, error)) { return false; }
     }
     VertexBindings bindings;
     if (draw) {

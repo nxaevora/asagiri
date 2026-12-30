@@ -116,6 +116,9 @@ void profile() {
         check(level == ASAGIRI_LOG_INFO, "info level");
         *static_cast<std::string*>(user) = text;
     };
+    p.prep_stage = 6000;
+    p.prep_total = 9000;
+    p.submit_commit = 11000;
     p.decode = 5000;
     p.draws = 24;
     p.rb_wait = 7000;
@@ -129,6 +132,8 @@ void profile() {
     p.complete(true, p.start + 5s, log, &line);
     check(line.contains("rb_wait_us=3.5 rb_copy_us=5.5 rb_calls=1.5 rb_entries=4.5 rb_kb=2.5 rb_inline=1.0") &&
           !p.rb_wait && !p.rb_copy && !p.rb_calls && !p.rb_entries && !p.rb_bytes && !p.rb_inline, "readback averages and reset");
+    check(line.contains("prep_stage_us=3.0 prep_total_us=4.5 submit_commit_us=5.5") &&
+          !p.prep_stage && !p.prep_total && !p.submit_commit, "preparation averages and reset");
     check(line.starts_with("ASAGIRI_PROFILE frames=2 decode_us=2.5") && line.contains("draws=12.0") &&
           !p.draws && !p.decode && !p.frames, "five second averages and reset");
 }

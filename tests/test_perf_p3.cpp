@@ -10,6 +10,7 @@
 #include <utility>
 
 extern thread_local bool asagiri_test_fail_publication;
+const void* asagiri_test_pooled_batch(asagiri*);
 bool asagiri_test_has_reader(asagiri*);
 extern "C" size_t asagiri_test_range_count(asagiri*);
 extern "C" bool asagiri_test_range_get(asagiri*, size_t, uint64_t*, uint64_t*, uint32_t*, uint64_t*,
@@ -72,10 +73,17 @@ void frames() {
     Words last(list.end() - 14, list.end());
     list.resize(list.size() - last.size());
     const asagiri_command_list extra{sizeof(extra), kVersion, last.data(), last.size() * 4};
+    const void* pooled = nullptr;
     for (int i = 0; i < 200; ++i) {
         if (i == 24) { counts = {}; resets = set_resets = 0; }
         check(f.submit(list, kTarget, {extra, extra, extra}) && verify(f, 0), "multi-list output");
         check(f.ready_count == 1, "one primary");
+        if (i < 6) {
+            asagiri_test_wait_retired(f.instance);
+            const auto* batch = asagiri_test_pooled_batch(f.instance);
+            check(batch && (!i || batch == pooled), "reuse clean batch");
+            pooled = batch;
+        }
     }
     check(counts.begin == 176 && counts.end == 176, "one pass per four lists");
     check(!counts.pools && !counts.buffers && !counts.freed && !counts.sets && !counts.destroyed &&

@@ -65,6 +65,13 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
+    // Only the producer touches the unpublished tail. Reclaim uses owner serials.
+    VkBuffer hot_buffer_{};
+    uint8_t* hot_mapped_ = nullptr;
+    VkDeviceSize hot_used_ = 0;
+    uint64_t hot_serial_ = 0;
+    void sync_hot_locked() noexcept;
+    void cache_tail(const Chunk& chunk) noexcept;
     std::mutex mutex_;
     std::vector<Chunk> active_;
     // The completion and rollback paths must never allocate.

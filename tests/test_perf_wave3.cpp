@@ -183,6 +183,56 @@ struct PrepareTest {
         backend.rollback_textures();
     }
 
+    static void record_cache(Backend& backend) {
+        Batch b;
+        b.plan.serial = 19;
+        State state{};
+        state.framebuffer.count = 1;
+        auto& color = state.framebuffer.color[0];
+        color.texture = color.generation = 1;
+        for (unsigned i : {1, 2}) {
+            b.objects[{ASAGIRI_OBJECT_TEXTURE, i, 1}] =
+                std::make_shared<asagiri_objects::Payload>(surface(i * 65536));
+        }
+        std::string error;
+        auto& m = backend.record_.memo;
+        auto resolve = [&] { check(backend.record_targets(b, state, false, error), "resolve attachment"); };
+        resolve();
+        const auto first = m.images[0];
+        check(first && !m.targets.color[0].defined, "new attachment");
+        check(first->layout.set_external_layout(0, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), "define");
+        auto node = b.objects.extract({ASAGIRI_OBJECT_TEXTURE, 1, 1});
+        resolve();
+        check(m.images[0] == first && m.targets.color[0].defined, "refresh defined on memo hit");
+        b.objects.insert(std::move(node));
+        backend.textures_.invalidate(65536, 1);
+        resolve();
+        check(m.images[0] != first, "record generation changed");
+        color.texture = 2;
+        resolve();
+        check(m.images[0] == b.images.back() && b.images.size() == 3, "record framebuffer changed");
+        backend.finish(b, true);
+        check(!m.images[0] && !m.valid, "release recorded images");
+
+        auto image = std::make_shared<TextureImage>();
+        auto sampler = std::make_shared<TextureSampler>();
+        auto levels = std::make_shared<std::vector<UploadLevel>>();
+        b.prep_cache.images[1] = image;
+        b.images.push_back(image);
+        b.samplers.push_back(sampler);
+        b.indexed_samples.emplace_back().upload = levels;
+        b.samples.lookup({}).sample.upload = levels;
+        b.upload_levels.emplace_back();
+        b.plan.staged_pages.insert(4096);
+        b.plan.staged_subpages.mark_gpu_written(4096, 1);
+        b.plan.request({4096, 8}, error);
+        b.reset();
+        check(image.use_count() == 1 && sampler.use_count() == 1 && levels.use_count() == 1 &&
+              b.upload_levels.empty() && b.indexed_samples.empty() && !b.plan.serial &&
+              !b.plan.staged_pages.contains(4096) && b.plan.staged_subpages.empty() &&
+              b.plan.request({4096, 8}, error) && b.plan.requests.size() == 1, "release pooled state");
+    }
+
     static void constants(Backend& backend) {
         Batch b;
         b.plan.serial = 1;
@@ -213,7 +263,18 @@ struct PrepareTest {
         draw.base_vertex = 0;
         state.bindings.ssbo_mask[3] = 1;
         check(issue()[0].host.offset != offset, "other stage storage binding requires constants");
+        shader->bindings.entries[0].source_bank = 2;
+        const auto first = issue()[0].host.offset;
+        check(issue()[0].host.offset == first, "unchanged handle table");
+        asagiri_vk::update_queue_state(state, {asagiri_op::kNvnOpBindTexture, asagiri_op::BindTexture{0, 3, 123}});
+        check(issue()[0].host.offset != first, "texture binding invalidates handle slice");
+        uint32_t word;
+        std::memcpy(&word, b.prep_cache.programs[0].cb2.mapped + 14 * 4, sizeof(word));
+        check(word == 123, "new handle bytes");
         backend.staging.discard_submission(1);
+        b.reset();
+        check(!b.prep_cache.programs[0].shader && !b.prep_cache.programs[0].cb2.valid() &&
+              b.descriptors.empty() && b.objects.empty() && b.shaders.empty(), "drop stage memo");
     }
 };
 } // namespace asagiri_res
@@ -231,5 +292,6 @@ int main() {
     backend.init(f.ctx.device, f.ctx.vk.loader, info, objects);
     PrepareTest::textures(backend);
     PrepareTest::memo(backend);
+    PrepareTest::record_cache(backend);
     PrepareTest::constants(backend);
 }
