@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 // Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
-#define ASAGIRI_INTERFACE_VERSION 3u
+#define ASAGIRI_INTERFACE_VERSION 4u
 
 // Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
 typedef uint64_t asagiri_vulkan_handle;
@@ -52,8 +52,8 @@ typedef struct asagiri asagiri;
 
 // The engine thread calls submission_submit. memory_find, object_find and shader_get run on the
 // thread that calls submission_submit. memory_find also runs on the thread that calls
-// range_need_read or range_need_write. They never run on the Asagiri thread while guest threads
-// can mutate the range.
+// range_need_read or range_need_write. memory_find_run runs on the thread that calls
+// range_need_read. They never run on the Asagiri thread while guest threads can mutate the range.
 
 // The Asagiri thread records command buffers and calls command_buffers_ready.
 // Only the table of GPU-written ranges is shared by guest threads and the Asagiri thread, and it has its own lock.
@@ -244,6 +244,8 @@ typedef struct asagiri_target {
 } asagiri_target;
 
 typedef void* (*asagiri_memory_find_fn)(void* user_data, uint64_t address, uint64_t length);
+typedef void* (*asagiri_memory_find_run_fn)(void* user_data, uint64_t address, uint64_t max_length,
+                                            uint64_t* out_length);
 typedef bool (*asagiri_object_find_fn)(void* user_data, uint64_t address, uint64_t generation,
                                        asagiri_object_desc* out_desc);
 typedef asagiri_result (*asagiri_shader_get_fn)(void* user_data, uint64_t program_address,
@@ -273,6 +275,7 @@ typedef struct asagiri_callbacks {
     uint32_t size;
     uint32_t version;
     asagiri_memory_find_fn memory_find;
+    asagiri_memory_find_run_fn memory_find_run;
     asagiri_object_find_fn object_find;
     asagiri_shader_get_fn shader_get;
     asagiri_submission_done_fn submission_done;

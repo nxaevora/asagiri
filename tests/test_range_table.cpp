@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
+#include "op_decode.h"
 #include "range_table.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -19,14 +23,12 @@
 extern "C" const char* asagiri_validate_range(const asagiri_range* range);
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
                                                              uint64_t writer_sync_token,
-                                                             asagiri_vulkan_handle writer_fence,
                                                              asagiri_vulkan_handle device_buffer = 0,
                                                              uint64_t device_offset = 0);
 extern "C" size_t asagiri_test_range_count(asagiri* instance);
 extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
                                        uint32_t* state, uint64_t* writer_sync_token,
-                                       asagiri_vulkan_handle* writer_fence, asagiri_vulkan_handle* device_buffer,
-                                       uint64_t* device_offset);
+                                       asagiri_vulkan_handle* device_buffer, uint64_t* device_offset);
 
 namespace {
 
@@ -36,12 +38,25 @@ constexpr uint64_t kSubOffset = 256;
 constexpr uint64_t kSubLength = 256;
 constexpr uint64_t kHalfRange = kRangeSize / 2;
 constexpr asagiri_vulkan_handle kFenceA = 0x101;
-constexpr asagiri_vulkan_handle kFenceB = 0x102;
-constexpr asagiri_vulkan_handle kFenceOther = 0x55;
+constexpr int kWaitTimeoutSeconds = 30;
 constexpr uint32_t kHostMemoryTypeIndex = 7;
 constexpr uint64_t kDesignReadbackChunkBytes = 16ull * 1024ull * 1024ull;
 constexpr asagiri_vulkan_handle kDeviceBufferA = 0x9001;
 constexpr uint64_t kDeviceOffset = 4096;
+constexpr uint64_t kMultiRunPageBytes = 4096;
+constexpr uint64_t kMultiRunLength = 3 * kMultiRunPageBytes;
+constexpr uint64_t kTargetPoolObject = 0x300000;
+constexpr uint32_t kTargetPoolGeneration = 3;
+constexpr uint64_t kTargetPoolGpuAddress = 0x4000000;
+constexpr uint64_t kTargetPoolOffset = 0x1000;
+constexpr uint64_t kTargetStorageSize = 0x2000;
+constexpr uint64_t kTargetTextureObject = 0x200000;
+constexpr uint32_t kTargetTextureGeneration = 1;
+constexpr uint64_t kStorageBufferAddress = 0x5000000;
+constexpr uint64_t kStorageBufferSize = 0x4000;
+constexpr uint64_t kUniformBufferAddress = 0x6000000;
+constexpr uint64_t kUniformBufferSize = 0x1000;
+constexpr int kProbeTimeoutSeconds = 5;
 
 int failures = 0;
 
@@ -110,7 +125,11 @@ struct RecordedMemoryAllocate {
 
 struct LoaderRecorder {
     std::mutex mutex;
+    std::condition_variable wait_cv;
     std::vector<asagiri_vulkan_handle> waited_fences;
+    bool block_waits = false;
+    bool wait_entered = false;
+    bool release_wait = false;
     VkResult wait_result = VK_SUCCESS;
     VkResult create_pool_result = VK_SUCCESS;
     VkResult allocate_buffers_result = VK_SUCCESS;
@@ -187,11 +206,16 @@ VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer) {
 }
 
 VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t fence_count, const VkFence* fences, VkBool32, uint64_t) {
-    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    std::unique_lock<std::mutex> lock(g_loader_state.mutex);
     if (fences != nullptr) {
         for (uint32_t i = 0; i < fence_count; ++i) {
             g_loader_state.waited_fences.push_back(handle_to_u64(fences[i]));
         }
+    }
+    if (g_loader_state.block_waits) {
+        g_loader_state.wait_entered = true;
+        g_loader_state.wait_cv.notify_all();
+        g_loader_state.wait_cv.wait(lock, [] { return g_loader_state.release_wait; });
     }
     return g_loader_state.wait_result;
 }
@@ -383,6 +407,9 @@ void VKAPI_CALL fake_cmd_copy_buffer(VkCommandBuffer command_buffer, VkBuffer so
 void reset_loader(VkResult wait_result = VK_SUCCESS) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
     g_loader_state.waited_fences.clear();
+    g_loader_state.block_waits = false;
+    g_loader_state.wait_entered = false;
+    g_loader_state.release_wait = false;
     g_loader_state.wait_result = wait_result;
     g_loader_state.create_pool_result = VK_SUCCESS;
     g_loader_state.allocate_buffers_result = VK_SUCCESS;
@@ -413,6 +440,31 @@ void reset_loader(VkResult wait_result = VK_SUCCESS) {
     g_loader_state.host_memories.clear();
     g_loader_state.buffer_memory.clear();
     g_loader_state.buffer_sizes.clear();
+}
+
+void set_wait_blocked(bool blocked) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.block_waits = blocked;
+    g_loader_state.wait_entered = false;
+    g_loader_state.release_wait = false;
+}
+
+bool wait_for_fence_wait_entered() {
+    std::unique_lock<std::mutex> lock(g_loader_state.mutex);
+    return g_loader_state.wait_cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                                           [] { return g_loader_state.wait_entered; });
+}
+
+void release_fence_wait() {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.block_waits = false;
+    g_loader_state.release_wait = true;
+    g_loader_state.wait_cv.notify_all();
+}
+
+void set_wait_result(VkResult result) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.wait_result = result;
 }
 
 std::vector<asagiri_vulkan_handle> waited_fences() {
@@ -511,17 +563,61 @@ struct MemoryFindCall {
     std::thread::id thread;
 };
 
+struct MockTexture {
+    uint64_t address = 0;
+    uint64_t generation = 0;
+    asagiri_texture_desc desc{};
+};
+
+struct MockPool {
+    uint64_t address = 0;
+    uint64_t generation = 0;
+    asagiri_pool_desc desc{};
+};
+
+struct RangeWrittenCall {
+    uint64_t address = 0;
+    uint64_t length = 0;
+    std::thread::id thread;
+    bool saw_marked = false;
+    uint64_t saw_token = 0;
+};
+
+struct ProbeResult {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool done = false;
+    bool marked = false;
+    uint64_t writer_token = 0;
+};
+
 struct TestState {
     std::mutex mutex;
+    std::condition_variable cv;
     int log_count = 0;
     int warning_count = 0;
     int error_count = 0;
     std::string last_message;
     std::vector<MemoryFindCall> finds;
+    std::vector<uint64_t> ready_tokens;
+    std::vector<uint64_t> done_tokens;
+    bool block_done = false;
+    bool done_entered = false;
+    bool release_done = false;
     bool find_null = false;
+    bool split_run = false;
+    uint64_t split_base = 0;
+    bool hole_run = false;
+    uint64_t hole_start = 0;
+    uint64_t hole_end = 0;
     std::vector<uint8_t> host_buffer = std::vector<uint8_t>(kRangeSize);
     asagiri_result submit_result = ASAGIRI_RESULT_OK;
     std::vector<RecordedSubmit> submits;
+    asagiri* instance = nullptr;
+    std::vector<MockTexture> textures;
+    std::vector<MockPool> pools;
+    std::vector<RangeWrittenCall> written;
+    std::vector<std::thread> probe_threads;
 };
 
 void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
@@ -536,19 +632,113 @@ void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
     return state->host_buffer.data();
 }
 
-bool dummy_object_find(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
+void* on_memory_find_run(void* user_data, uint64_t address, uint64_t max_length, uint64_t* out_length) {
+    TestState* state = static_cast<TestState*>(user_data);
+    if (out_length == nullptr) { return nullptr; }
+    *out_length = 0;
+    std::lock_guard<std::mutex> lock(state->mutex);
+    MemoryFindCall call;
+    call.address = address;
+    call.length = max_length;
+    call.thread = std::this_thread::get_id();
+    state->finds.push_back(call);
+    if (state->find_null) { return nullptr; }
+    if (state->hole_run) {
+        if (address < state->hole_end && address + max_length > state->hole_start) {
+            if (address >= state->hole_start) { return nullptr; }
+            max_length = state->hole_start - address;
+        }
+        const uint64_t offset = address - state->split_base;
+        if (offset > state->host_buffer.size() || max_length > state->host_buffer.size() - offset) {
+            return nullptr;
+        }
+        *out_length = max_length;
+        return state->host_buffer.data() + offset;
+    }
+    if (!state->split_run) {
+        *out_length = max_length;
+        return state->host_buffer.data();
+    }
+    const uint64_t offset = address - state->split_base;
+    uint64_t run_end = 0;
+    if (offset < kMultiRunPageBytes) {
+        run_end = kMultiRunPageBytes;
+    } else if (offset < 2 * kMultiRunPageBytes) {
+        return nullptr;
+    } else if (offset < kMultiRunLength) {
+        run_end = kMultiRunLength;
+    } else {
+        return nullptr;
+    }
+    uint64_t run_len = run_end - offset;
+    if (run_len > max_length) { run_len = max_length; }
+    if (offset > state->host_buffer.size() || run_len > state->host_buffer.size() - offset) { return nullptr; }
+    *out_length = run_len;
+    return state->host_buffer.data() + offset;
+}
+
+bool on_object_find(void* user_data, uint64_t address, uint64_t generation, asagiri_object_desc* out_desc) {
+    TestState* state = static_cast<TestState*>(user_data);
+    if (out_desc == nullptr) { return false; }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    for (MockTexture& texture : state->textures) {
+        if (texture.address == address && texture.generation == generation) {
+            out_desc->size = sizeof(*out_desc);
+            out_desc->version = ASAGIRI_INTERFACE_VERSION;
+            out_desc->kind = ASAGIRI_OBJECT_TEXTURE;
+            out_desc->data = &texture.desc;
+            out_desc->data_size = sizeof(texture.desc);
+            return true;
+        }
+    }
+    for (MockPool& pool : state->pools) {
+        if (pool.address == address && pool.generation == generation) {
+            out_desc->size = sizeof(*out_desc);
+            out_desc->version = ASAGIRI_INTERFACE_VERSION;
+            out_desc->kind = ASAGIRI_OBJECT_POOL;
+            out_desc->data = &pool.desc;
+            out_desc->data_size = sizeof(pool.desc);
+            return true;
+        }
+    }
+    return false;
+}
 
 asagiri_result dummy_shader_get(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) {
     return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
-void dummy_submission_done(void*, uint64_t) {}
+void on_submission_done(void* user_data, uint64_t sync_token) {
+    TestState* state = static_cast<TestState*>(user_data);
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->block_done) {
+        state->done_entered = true;
+        state->cv.notify_all();
+        state->cv.wait(lock, [state] { return state->release_done; });
+    }
+    state->done_tokens.push_back(sync_token);
+    state->cv.notify_all();
+}
+
+void on_command_buffers_ready(void* user_data, uint64_t sync_token, const asagiri_vulkan_handle*, uint32_t) {
+    TestState* state = static_cast<TestState*>(user_data);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->ready_tokens.push_back(sync_token);
+    state->cv.notify_all();
+}
+
+bool wait_for_done_token(TestState& state, uint64_t token) {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    return state.cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                             [&state, token] {
+                                 return std::find(state.done_tokens.begin(), state.done_tokens.end(), token) !=
+                                        state.done_tokens.end();
+                             });
+}
 
 void dummy_frame_done(void*, uint64_t) {}
 
 void dummy_effect_point(void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {}
-
-void dummy_command_buffers_ready(void*, uint64_t, const asagiri_vulkan_handle*, uint32_t) {}
 
 asagiri_result on_submit_readback(void* user_data, asagiri_vulkan_handle command_buffer,
                                   asagiri_vulkan_handle fence) {
@@ -562,7 +752,54 @@ asagiri_result on_submit_readback(void* user_data, asagiri_vulkan_handle command
     return state->submit_result;
 }
 
-void dummy_range_gpu_written(void*, uint64_t, uint64_t) {}
+void on_range_gpu_written(void* user_data, uint64_t address, uint64_t length) {
+    TestState* state = static_cast<TestState*>(user_data);
+    asagiri* instance = state->instance;
+    RangeWrittenCall call;
+    call.address = address;
+    call.length = length;
+    call.thread = std::this_thread::get_id();
+    std::shared_ptr<ProbeResult> probe = std::make_shared<ProbeResult>();
+    std::thread probe_thread([instance, address, length, probe] {
+        bool found = false;
+        uint64_t token = 0;
+        const size_t count = asagiri_test_range_count(instance);
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t start = 0;
+            uint64_t end = 0;
+            uint32_t state_value = 0;
+            uint64_t writer_token = 0;
+            asagiri_vulkan_handle device_buffer = 0;
+            uint64_t device_offset = 0;
+            if (asagiri_test_range_get(instance, i, &start, &end, &state_value, &writer_token,
+                                       &device_buffer, &device_offset) &&
+                start == address && end == address + length &&
+                state_value == static_cast<uint32_t>(RangeState::GPU_WRITTEN)) {
+                found = true;
+                token = writer_token;
+                break;
+            }
+        }
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        probe->marked = found;
+        probe->writer_token = token;
+        probe->done = true;
+        probe->cv.notify_all();
+    });
+    bool probe_done = false;
+    {
+        std::unique_lock<std::mutex> lock(probe->mutex);
+        probe_done = probe->cv.wait_for(lock, std::chrono::seconds(kProbeTimeoutSeconds),
+                                        [&probe] { return probe->done; });
+        call.saw_marked = probe_done && probe->marked;
+        call.saw_token = probe->writer_token;
+    }
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->written.push_back(call);
+        state->probe_threads.push_back(std::move(probe_thread));
+    }
+}
 
 void on_log(void* user_data, asagiri_log_level level, const char* message) {
     TestState* state = static_cast<TestState*>(user_data);
@@ -588,15 +825,16 @@ asagiri_create_info make_create_info(TestState* state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = on_memory_find;
-    info.callbacks.object_find = dummy_object_find;
+    info.callbacks.memory_find_run = on_memory_find_run;
+    info.callbacks.object_find = on_object_find;
     info.callbacks.shader_get = dummy_shader_get;
-    info.callbacks.submission_done = dummy_submission_done;
+    info.callbacks.submission_done = on_submission_done;
     info.callbacks.frame_done = dummy_frame_done;
     info.callbacks.effect_point = dummy_effect_point;
     info.callbacks.log = on_log;
-    info.callbacks.command_buffers_ready = dummy_command_buffers_ready;
+    info.callbacks.command_buffers_ready = on_command_buffers_ready;
     info.callbacks.submit_readback = on_submit_readback;
-    info.callbacks.range_gpu_written = dummy_range_gpu_written;
+    info.callbacks.range_gpu_written = on_range_gpu_written;
     info.user_data = state;
     return info;
 }
@@ -610,6 +848,29 @@ asagiri_range make_range(uint64_t address, uint64_t length) {
     return range;
 }
 
+struct TestSubmission {
+    std::vector<uint8_t> bytes;
+    asagiri_command_list list{};
+    asagiri_submission submission{};
+};
+
+void init_test_submission(TestSubmission& out, uint64_t sync_token, asagiri_vulkan_handle completion_fence,
+                          const std::vector<uint8_t>& bytes = {}) {
+    out.bytes = bytes;
+    out.list.size = sizeof(out.list);
+    out.list.version = ASAGIRI_INTERFACE_VERSION;
+    out.list.data = out.bytes.empty() ? nullptr : out.bytes.data();
+    out.list.length = out.bytes.size();
+    out.submission.size = sizeof(out.submission);
+    out.submission.version = ASAGIRI_INTERFACE_VERSION;
+    out.submission.command_lists = &out.list;
+    out.submission.command_list_count = 1;
+    out.submission.sync_token = sync_token;
+    out.submission.frame_number = 0;
+    out.submission.completion_fence = completion_fence;
+    out.submission.is_frame_last = 0;
+}
+
 asagiri* create_instance(TestState& state, uint32_t host_memory_coherent = 1u) {
     reset_loader();
     asagiri_create_info info = make_create_info(&state);
@@ -618,38 +879,35 @@ asagiri* create_instance(TestState& state, uint32_t host_memory_coherent = 1u) {
     asagiri* instance = nullptr;
     expect_result("create(valid)", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
     expect_true("create(valid) sets instance", instance != nullptr);
+    state.instance = instance;
     return instance;
 }
 
 void expect_fields(const char* what, uint64_t got_start, uint64_t got_end, uint32_t got_state, uint64_t got_token,
-                   uint64_t got_fence, asagiri_vulkan_handle got_device_buffer, uint64_t got_device_offset,
-                   uint64_t start, uint64_t end, RangeState state, uint64_t token, uint64_t fence,
+                   asagiri_vulkan_handle got_device_buffer, uint64_t got_device_offset,
+                   uint64_t start, uint64_t end, RangeState state, uint64_t token,
                    asagiri_vulkan_handle device_buffer = 0, uint64_t device_offset = 0) {
     if (got_start != start || got_end != end || got_state != static_cast<uint32_t>(state) ||
-        got_token != token || got_fence != fence || got_device_buffer != device_buffer ||
-        got_device_offset != device_offset) {
+        got_token != token || got_device_buffer != device_buffer || got_device_offset != device_offset) {
         std::fprintf(stderr,
-                     "%s: entry [%llu, %llu) state %u token %llu fence %llu device buffer %llu offset %llu differs "
-                     "from [%llu, %llu) state %u token %llu fence %llu device buffer %llu offset %llu\n",
+                     "%s: entry [%llu, %llu) state %u token %llu device buffer %llu offset %llu differs "
+                     "from [%llu, %llu) state %u token %llu device buffer %llu offset %llu\n",
                      what, static_cast<unsigned long long>(got_start), static_cast<unsigned long long>(got_end),
                      static_cast<unsigned>(got_state), static_cast<unsigned long long>(got_token),
-                     static_cast<unsigned long long>(got_fence),
                      static_cast<unsigned long long>(got_device_buffer),
                      static_cast<unsigned long long>(got_device_offset), static_cast<unsigned long long>(start),
                      static_cast<unsigned long long>(end), static_cast<unsigned>(state),
-                     static_cast<unsigned long long>(token), static_cast<unsigned long long>(fence),
-                     static_cast<unsigned long long>(device_buffer),
+                     static_cast<unsigned long long>(token), static_cast<unsigned long long>(device_buffer),
                      static_cast<unsigned long long>(device_offset));
         failures++;
     }
 }
 
 void expect_table_entry(const char* what, const RangeEntry& got, uint64_t start, uint64_t end, RangeState state,
-                        uint64_t token, asagiri_vulkan_handle fence, asagiri_vulkan_handle device_buffer = 0,
+                        uint64_t token, asagiri_vulkan_handle device_buffer = 0,
                         uint64_t device_offset = 0) {
-    expect_fields(what, got.start, got.end, static_cast<uint32_t>(got.state), got.writer_sync_token, got.writer_fence,
-                  got.device_buffer, got.device_offset, start, end, state, token, fence, device_buffer,
-                  device_offset);
+    expect_fields(what, got.start, got.end, static_cast<uint32_t>(got.state), got.writer_sync_token,
+                  got.device_buffer, got.device_offset, start, end, state, token, device_buffer, device_offset);
 }
 
 struct EntryView {
@@ -657,7 +915,6 @@ struct EntryView {
     uint64_t end = 0;
     uint32_t state = 0;
     uint64_t writer_sync_token = 0;
-    asagiri_vulkan_handle writer_fence = 0;
     asagiri_vulkan_handle device_buffer = 0;
     uint64_t device_offset = 0;
 };
@@ -669,7 +926,7 @@ std::vector<EntryView> read_entries(asagiri* instance) {
     for (size_t i = 0; i < count; ++i) {
         EntryView entry;
         if (!asagiri_test_range_get(instance, i, &entry.start, &entry.end, &entry.state, &entry.writer_sync_token,
-                                    &entry.writer_fence, &entry.device_buffer, &entry.device_offset)) {
+                                    &entry.device_buffer, &entry.device_offset)) {
             expect_true("range entry get", false);
         }
         entries.push_back(entry);
@@ -678,14 +935,14 @@ std::vector<EntryView> read_entries(asagiri* instance) {
 }
 
 void expect_view_entry(const char* what, const EntryView& got, uint64_t start, uint64_t end, RangeState state,
-                       uint64_t token, asagiri_vulkan_handle fence, asagiri_vulkan_handle device_buffer = 0,
+                       uint64_t token, asagiri_vulkan_handle device_buffer = 0,
                        uint64_t device_offset = 0) {
-    expect_fields(what, got.start, got.end, got.state, got.writer_sync_token, got.writer_fence, got.device_buffer,
-                  got.device_offset, start, end, state, token, fence, device_buffer, device_offset);
+    expect_fields(what, got.start, got.end, got.state, got.writer_sync_token, got.device_buffer,
+                  got.device_offset, start, end, state, token, device_buffer, device_offset);
 }
 
 void test_interface_contract() {
-    expect_true("interface version is 3", ASAGIRI_INTERFACE_VERSION == 3u);
+    expect_true("interface version is 4", ASAGIRI_INTERFACE_VERSION == 4u);
     expect_true("range all address is 0", ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     expect_true("range all length is UINT64_MAX", ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
 
@@ -722,22 +979,22 @@ void test_interface_contract() {
 
 void test_range_table_split_and_merge() {
     RangeTable table;
-    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA, 0, 0);
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, 0, 0);
     expect_true("mark_gpu_written makes one entry", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("mark_gpu_written entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
-                           RangeState::GPU_WRITTEN, 1, kFenceA);
+                           RangeState::GPU_WRITTEN, 1);
     }
 
     table.invalidate(kBaseAddress + kSubOffset, kSubLength);
     expect_true("invalidate splits into three entries", table.entries().size() == 3);
     if (table.entries().size() == 3) {
         expect_table_entry("split left", table.entries()[0], kBaseAddress, kBaseAddress + kSubOffset,
-                           RangeState::GPU_WRITTEN, 1, kFenceA);
+                           RangeState::GPU_WRITTEN, 1);
         expect_table_entry("split middle", table.entries()[1], kBaseAddress + kSubOffset,
                            kBaseAddress + kSubOffset + kSubLength, RangeState::INVALIDATED, 0, 0);
         expect_table_entry("split right", table.entries()[2], kBaseAddress + kSubOffset + kSubLength,
-                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kFenceA);
+                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1);
     }
 
     std::vector<RangeEntry> written;
@@ -745,36 +1002,36 @@ void test_range_table_split_and_merge() {
     expect_true("query_gpu_written skips invalidated", written.size() == 2);
     if (written.size() == 2) {
         expect_table_entry("query left", written[0], kBaseAddress, kBaseAddress + kSubOffset,
-                           RangeState::GPU_WRITTEN, 1, kFenceA);
+                           RangeState::GPU_WRITTEN, 1);
         expect_table_entry("query right", written[1], kBaseAddress + kSubOffset + kSubLength,
-                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kFenceA);
+                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1);
     }
 
-    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kFenceA, 0, 0);
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, 0, 0);
     expect_true("adjacent entries merge back", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("merged entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
-                           RangeState::GPU_WRITTEN, 1, kFenceA);
+                           RangeState::GPU_WRITTEN, 1);
     }
 
     RangeTable adjacent;
-    adjacent.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB, 0, 0);
-    adjacent.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 2, kFenceB, 0, 0);
+    adjacent.mark_gpu_written(kBaseAddress, kHalfRange, 2, 0, 0);
+    adjacent.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 2, 0, 0);
     expect_true("adjacent same metadata merge", adjacent.entries().size() == 1);
     if (adjacent.entries().size() == 1) {
         expect_table_entry("adjacent merged entry", adjacent.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
-                           RangeState::GPU_WRITTEN, 2, kFenceB);
+                           RangeState::GPU_WRITTEN, 2);
     }
 
     RangeTable different;
-    different.mark_gpu_written(kBaseAddress, kHalfRange, 2, kFenceB, 0, 0);
-    different.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 3, kFenceA, 0, 0);
+    different.mark_gpu_written(kBaseAddress, kHalfRange, 2, 0, 0);
+    different.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 3, 0, 0);
     expect_true("adjacent different metadata stay split", different.entries().size() == 2);
 }
 
 void test_range_table_read_back_guard() {
     RangeTable table;
-    table.mark_gpu_written(kBaseAddress, kRangeSize, 5, kFenceA, 0, 0);
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 5, 0, 0);
     table.mark_read_back(kBaseAddress, kRangeSize, 4);
     expect_true("older token does not clear",
                 table.entries().size() == 1 && table.entries()[0].state == RangeState::GPU_WRITTEN);
@@ -782,10 +1039,9 @@ void test_range_table_read_back_guard() {
     table.mark_read_back(kBaseAddress, kRangeSize, 5);
     expect_true("matching token clears", table.entries().size() == 1 &&
                                              table.entries()[0].state == RangeState::CLEAN &&
-                                             table.entries()[0].writer_sync_token == 0 &&
-                                             table.entries()[0].writer_fence == 0);
+                                             table.entries()[0].writer_sync_token == 0);
 
-    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 6, kFenceB, 0, 0);
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 6, 0, 0);
     table.mark_read_back(kBaseAddress, kRangeSize, 5);
     const std::vector<RangeEntry>& entries = table.entries();
     expect_true("newer write survives older read-back", entries.size() == 3);
@@ -793,7 +1049,7 @@ void test_range_table_read_back_guard() {
         expect_table_entry("guard left clean", entries[0], kBaseAddress, kBaseAddress + kSubOffset, RangeState::CLEAN,
                            0, 0);
         expect_table_entry("guard middle written", entries[1], kBaseAddress + kSubOffset,
-                           kBaseAddress + kSubOffset + kSubLength, RangeState::GPU_WRITTEN, 6, kFenceB);
+                           kBaseAddress + kSubOffset + kSubLength, RangeState::GPU_WRITTEN, 6);
         expect_table_entry("guard right clean", entries[2], kBaseAddress + kSubOffset + kSubLength,
                            kBaseAddress + kRangeSize, RangeState::CLEAN, 0, 0);
     }
@@ -861,7 +1117,7 @@ void test_range_need_write_invalidates_covered_subrange() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed GPU_WRITTEN range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 7, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 7),
                   ASAGIRI_RESULT_OK);
     asagiri_range write_range = make_range(kBaseAddress + kSubOffset, kSubLength);
     expect_result("range_need_write covered sub-range", asagiri_range_need_write(instance, &write_range),
@@ -871,11 +1127,11 @@ void test_range_need_write_invalidates_covered_subrange() {
     expect_true("invalidate makes three entries", entries.size() == 3);
     if (entries.size() == 3) {
         expect_view_entry("write invalidate left", entries[0], kBaseAddress, kBaseAddress + kSubOffset,
-                          RangeState::GPU_WRITTEN, 7, kFenceA);
+                          RangeState::GPU_WRITTEN, 7);
         expect_view_entry("write invalidate middle", entries[1], kBaseAddress + kSubOffset,
                           kBaseAddress + kSubOffset + kSubLength, RangeState::INVALIDATED, 0, 0);
         expect_view_entry("write invalidate right", entries[2], kBaseAddress + kSubOffset + kSubLength,
-                          kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 7, kFenceA);
+                          kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 7);
     }
     expect_true("range_need_write does not call memory_find", state.finds.empty());
     expect_true("range_need_write does not wait on fences", waited_fences().empty());
@@ -887,7 +1143,7 @@ void test_range_need_read_calls_memory_find_on_caller_thread() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed GPU_WRITTEN range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 3, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 3),
                   ASAGIRI_RESULT_OK);
     reset_loader();
     const std::thread::id caller_thread = std::this_thread::get_id();
@@ -896,7 +1152,7 @@ void test_range_need_read_calls_memory_find_on_caller_thread() {
                   ASAGIRI_RESULT_OK);
 
     const std::vector<asagiri_vulkan_handle> fences = waited_fences();
-    expect_true("read waits on one fence", fences.size() == 1 && fences[0] == kFenceA);
+    expect_true("read does not wait on fences", fences.empty());
     expect_true("read calls memory_find once", state.finds.size() == 1);
     if (state.finds.size() == 1) {
         expect_true("memory_find receives start", state.finds[0].address == kBaseAddress);
@@ -908,7 +1164,7 @@ void test_range_need_read_calls_memory_find_on_caller_thread() {
     const std::vector<EntryView> entries = read_entries(instance);
     expect_true("read marks entry CLEAN", entries.size() == 1 &&
                                               entries[0].state == static_cast<uint32_t>(RangeState::CLEAN) &&
-                                              entries[0].writer_sync_token == 0 && entries[0].writer_fence == 0);
+                                              entries[0].writer_sync_token == 0);
 
     reset_loader();
     const size_t finds_after_read = state.finds.size();
@@ -923,14 +1179,14 @@ void test_range_need_read_partial_range_splits_table() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed GPU_WRITTEN range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 4, kFenceB),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 4),
                   ASAGIRI_RESULT_OK);
     reset_loader();
     asagiri_range read_range = make_range(kBaseAddress + kSubOffset, kSubLength);
     expect_result("range_need_read partial range", asagiri_range_need_read(instance, &read_range), ASAGIRI_RESULT_OK);
 
     const std::vector<asagiri_vulkan_handle> fences = waited_fences();
-    expect_true("partial read waits on fence", fences.size() == 1 && fences[0] == kFenceB);
+    expect_true("partial read does not wait on fences", fences.empty());
     expect_true("partial read calls memory_find once", state.finds.size() == 1);
     if (state.finds.size() == 1) {
         expect_true("partial read memory_find address", state.finds[0].address == kBaseAddress + kSubOffset);
@@ -941,11 +1197,11 @@ void test_range_need_read_partial_range_splits_table() {
     expect_true("partial read makes three entries", entries.size() == 3);
     if (entries.size() == 3) {
         expect_view_entry("partial read left", entries[0], kBaseAddress, kBaseAddress + kSubOffset,
-                          RangeState::GPU_WRITTEN, 4, kFenceB);
+                          RangeState::GPU_WRITTEN, 4);
         expect_view_entry("partial read middle", entries[1], kBaseAddress + kSubOffset,
                           kBaseAddress + kSubOffset + kSubLength, RangeState::CLEAN, 0, 0);
         expect_view_entry("partial read right", entries[2], kBaseAddress + kSubOffset + kSubLength,
-                          kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 4, kFenceB);
+                          kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 4);
     }
     expect_result("destroy instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
@@ -955,7 +1211,7 @@ void test_range_need_read_null_memory_find() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed GPU_WRITTEN range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 5, kFenceOther),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 5),
                   ASAGIRI_RESULT_OK);
     reset_loader();
     state.find_null = true;
@@ -984,22 +1240,20 @@ void test_range_need_read_flush_all_sentinel() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed flush range 0",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, 512, 10, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, 512, 10),
                   ASAGIRI_RESULT_OK);
     expect_result("seed flush range 1",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 1024, 1024, 11, kFenceB),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 1024, 1024, 11),
                   ASAGIRI_RESULT_OK);
     expect_result("seed flush range 2",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, 512, 12, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, 512, 12),
                   ASAGIRI_RESULT_OK);
     reset_loader();
     asagiri_range all = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
     expect_result("range_need_read flush-all", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
 
-    std::vector<asagiri_vulkan_handle> fences = waited_fences();
-    std::sort(fences.begin(), fences.end());
-    expect_true("flush-all waits each unique fence once",
-                fences.size() == 2 && fences[0] == kFenceA && fences[1] == kFenceB);
+    const std::vector<asagiri_vulkan_handle> fences = waited_fences();
+    expect_true("flush-all does not wait on fences", fences.empty());
     expect_true("flush-all calls memory_find for each entry", state.finds.size() == 3);
     if (state.finds.size() == 3) {
         expect_true("flush-all find 0",
@@ -1037,10 +1291,10 @@ void test_range_need_write_flush_all_sentinel() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed write flush range 0",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 13, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 13),
                   ASAGIRI_RESULT_OK);
     expect_result("seed write flush range 1",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, kRangeSize, 14, kFenceB),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, kRangeSize, 14),
                   ASAGIRI_RESULT_OK);
     asagiri_range bad = make_range(1, UINT64_MAX);
     expect_result("range_need_write (1, UINT64_MAX)", asagiri_range_need_write(instance, &bad),
@@ -1057,17 +1311,25 @@ void test_range_need_read_wait_failure_keeps_range() {
     TestState state;
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
+    constexpr uint64_t kToken = 9;
     expect_result("seed wait failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 9, kFenceOther),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, kToken),
                   ASAGIRI_RESULT_OK);
-    reset_loader(VK_ERROR_DEVICE_LOST);
+    TestSubmission submission;
+    init_test_submission(submission, kToken, kFenceA);
+    set_wait_result(VK_ERROR_DEVICE_LOST);
+    const char* reason = nullptr;
+    expect_result("submit failing completion fence",
+                  asagiri_submission_submit(instance, &submission.submission, &reason), ASAGIRI_RESULT_OK);
+    expect_true("completion wait failure arrives", wait_for_done_token(state, kToken));
+    const int errors_before = state.error_count;
     asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
-    expect_result("range_need_read wait failure", asagiri_range_need_read(instance, &read_range),
+    expect_result("range_need_read completion wait failure", asagiri_range_need_read(instance, &read_range),
                   ASAGIRI_RESULT_UNSUPPORTED);
-    expect_true("wait failure logs one error", state.error_count == 1);
-    expect_true("wait failure does not call memory_find", state.finds.empty());
+    expect_true("completion wait failure logs one error", state.error_count == errors_before + 1);
+    expect_true("completion wait failure does not call memory_find", state.finds.empty());
     const std::vector<EntryView> entries = read_entries(instance);
-    expect_true("wait failure leaves entry GPU_WRITTEN",
+    expect_true("completion wait failure leaves entry GPU_WRITTEN",
                 entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::GPU_WRITTEN));
     expect_result("destroy instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
@@ -1077,10 +1339,10 @@ void test_concurrent_range_calls() {
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     expect_result("seed concurrent range 0",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 20, kFenceA),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 20),
                   ASAGIRI_RESULT_OK);
     expect_result("seed concurrent range 1",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, kRangeSize, 21, kFenceB),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress + 4096, kRangeSize, 21),
                   ASAGIRI_RESULT_OK);
     constexpr int kThreadCount = 4;
     constexpr int kIterationCount = 100;
@@ -1135,47 +1397,47 @@ bool all_bytes_equal(const std::vector<uint8_t>& bytes, uint8_t value) {
 void test_range_table_device_buffer_metadata() {
     RangeTable table;
     constexpr uint64_t kBufferBase = 0x4000;
-    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kFenceA, kDeviceBufferA, kBufferBase);
+    table.mark_gpu_written(kBaseAddress, kRangeSize, 1, kDeviceBufferA, kBufferBase);
     expect_true("device entry count", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("device entry", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
-                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+                           RangeState::GPU_WRITTEN, 1, kDeviceBufferA, kBufferBase);
     }
     std::vector<RangeEntry> written;
     table.query_gpu_written(kBaseAddress + kSubOffset, kSubLength, written);
     expect_true("device query count", written.size() == 1);
     if (written.size() == 1) {
         expect_table_entry("device query", written[0], kBaseAddress + kSubOffset,
-                           kBaseAddress + kSubOffset + kSubLength, RangeState::GPU_WRITTEN, 1, kFenceA,
+                           kBaseAddress + kSubOffset + kSubLength, RangeState::GPU_WRITTEN, 1,
                            kDeviceBufferA, kBufferBase + kSubOffset);
     }
     table.invalidate(kBaseAddress + kSubOffset, kSubLength);
     expect_true("device invalidate count", table.entries().size() == 3);
     if (table.entries().size() == 3) {
         expect_table_entry("device invalidate left", table.entries()[0], kBaseAddress, kBaseAddress + kSubOffset,
-                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+                           RangeState::GPU_WRITTEN, 1, kDeviceBufferA, kBufferBase);
         expect_table_entry("device invalidate middle", table.entries()[1], kBaseAddress + kSubOffset,
-                           kBaseAddress + kSubOffset + kSubLength, RangeState::INVALIDATED, 0, 0, 0, 0);
+                           kBaseAddress + kSubOffset + kSubLength, RangeState::INVALIDATED, 0, 0, 0);
         expect_table_entry("device invalidate right", table.entries()[2], kBaseAddress + kSubOffset + kSubLength,
-                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA,
+                           kBaseAddress + kRangeSize, RangeState::GPU_WRITTEN, 1, kDeviceBufferA,
                            kBufferBase + kSubOffset + kSubLength);
     }
-    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kFenceA, kDeviceBufferA,
+    table.mark_gpu_written(kBaseAddress + kSubOffset, kSubLength, 1, kDeviceBufferA,
                            kBufferBase + kSubOffset);
     expect_true("device contiguous merge count", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("device contiguous merge", table.entries()[0], kBaseAddress, kBaseAddress + kRangeSize,
-                           RangeState::GPU_WRITTEN, 1, kFenceA, kDeviceBufferA, kBufferBase);
+                           RangeState::GPU_WRITTEN, 1, kDeviceBufferA, kBufferBase);
     }
     table.mark_read_back(kBaseAddress, kRangeSize, 1);
     expect_true("device read-back count", table.entries().size() == 1);
     if (table.entries().size() == 1) {
         expect_table_entry("device read-back keeps buffer", table.entries()[0], kBaseAddress,
-                           kBaseAddress + kRangeSize, RangeState::CLEAN, 0, 0, kDeviceBufferA, kBufferBase);
+                           kBaseAddress + kRangeSize, RangeState::CLEAN, 0, kDeviceBufferA, kBufferBase);
     }
     RangeTable gap;
-    gap.mark_gpu_written(kBaseAddress, kHalfRange, 1, kFenceA, kDeviceBufferA, kBufferBase);
-    gap.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 1, kFenceA, kDeviceBufferA,
+    gap.mark_gpu_written(kBaseAddress, kHalfRange, 1, kDeviceBufferA, kBufferBase);
+    gap.mark_gpu_written(kBaseAddress + kHalfRange, kHalfRange, 1, kDeviceBufferA,
                          kBufferBase + kHalfRange + 64);
     expect_true("device non-contiguous stays split", gap.entries().size() == 2);
 }
@@ -1186,7 +1448,7 @@ void test_range_need_read_device_buffer_coherent() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kDeviceOffset + kRangeSize), 3);
     expect_result("seed coherent device range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 30, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 30,
                                                       kDeviceBufferA, kDeviceOffset),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1245,9 +1507,9 @@ void test_range_need_read_device_buffer_coherent() {
         expect_true("submit runs on caller thread", submits[0].thread == caller_thread);
     }
     const std::vector<asagiri_vulkan_handle> fence_waits = waited_fences();
-    expect_true("coherent waits writer fence and readback fence",
-                fence_waits.size() == 2 && created_readback_fences.size() == 1 && fence_waits[0] == kFenceA &&
-                    fence_waits[1] == created_readback_fences[0]);
+    expect_true("coherent waits readback fence only",
+                fence_waits.size() == 1 && created_readback_fences.size() == 1 &&
+                    fence_waits[0] == created_readback_fences[0]);
     expect_true("coherent does not invalidate mapped ranges", recorded_invalidates().empty());
     expect_true("coherent logs no warning", state.warning_count == 0 && state.error_count == 0);
     const std::vector<EntryView> entries = read_entries(instance);
@@ -1267,7 +1529,7 @@ void test_range_need_read_non_coherent_invalidates() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 4);
     expect_result("seed non-coherent device range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 31, kFenceB,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 31,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1295,7 +1557,7 @@ void test_range_need_read_chunked_copy() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kPayloadOffset + kLargeLength), 5);
     expect_result("seed chunked device range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kLargeLength, 32, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kLargeLength, 32,
                                                       kDeviceBufferA, kPayloadOffset),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1332,7 +1594,7 @@ void test_range_need_read_staging_allocation_failure() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 6);
     expect_result("seed allocation failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 33, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 33,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1352,7 +1614,7 @@ void test_range_need_read_staging_allocation_failure() {
     expect_true("staging allocation failure leaves entry GPU_WRITTEN", entries.size() == 1);
     if (entries.size() == 1) {
         expect_view_entry("staging allocation failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
-                          RangeState::GPU_WRITTEN, 33, kFenceA, kDeviceBufferA, 0);
+                          RangeState::GPU_WRITTEN, 33, kDeviceBufferA, 0);
     }
     expect_true("staging allocation failure frees partial buffer", destroyed_buffers().size() == 1);
 
@@ -1374,7 +1636,7 @@ void test_range_need_read_map_memory_failure() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 7);
     expect_result("seed map failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 34, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 34,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1399,7 +1661,7 @@ void test_range_need_read_create_buffer_failure() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 11);
     expect_result("seed create buffer failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 39, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 39,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1424,7 +1686,7 @@ void test_range_need_read_create_buffer_failure() {
     expect_true("staging create buffer failure leaves entry GPU_WRITTEN", entries.size() == 1);
     if (entries.size() == 1) {
         expect_view_entry("staging create buffer failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
-                          RangeState::GPU_WRITTEN, 39, kFenceA, kDeviceBufferA, 0);
+                          RangeState::GPU_WRITTEN, 39, kDeviceBufferA, 0);
     }
     expect_result("destroy create buffer failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
@@ -1435,7 +1697,7 @@ void test_range_need_read_submit_failure() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 8);
     expect_result("seed submit failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 35, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 35,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1449,13 +1711,13 @@ void test_range_need_read_submit_failure() {
     expect_true("submit_readback failure logs one error",
                 state.error_count == 1 && state.last_message.find("submit_readback") != std::string::npos);
     expect_true("submit_readback failure leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0xAA));
-    expect_true("submit_readback failure does not wait on readback fence", waited_fences().size() == 1);
+    expect_true("submit_readback failure does not wait on fences", waited_fences().empty());
     expect_true("submit_readback failure does not invalidate", recorded_invalidates().empty());
     const std::vector<EntryView> entries = read_entries(instance);
     expect_true("submit_readback failure leaves entry GPU_WRITTEN", entries.size() == 1);
     if (entries.size() == 1) {
         expect_view_entry("submit_readback failure entry", entries[0], kBaseAddress, kBaseAddress + kRangeSize,
-                          RangeState::GPU_WRITTEN, 35, kFenceA, kDeviceBufferA, 0);
+                          RangeState::GPU_WRITTEN, 35, kDeviceBufferA, 0);
     }
     state.submit_result = ASAGIRI_RESULT_OK;
     expect_result("destroy submit failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
@@ -1467,7 +1729,7 @@ void test_range_need_read_begin_command_buffer_failure() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 9);
     expect_result("seed begin failure range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 36, kFenceA,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 36,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1493,7 +1755,7 @@ void test_range_need_read_null_device_buffer_skips_copy() {
     asagiri* instance = create_instance(state, 1u);
     if (instance == nullptr) { return; }
     expect_result("seed null device buffer range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 37, kFenceA, 0, 0),
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 37, 0, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
     state.host_buffer.assign(kRangeSize, 0x5A);
@@ -1507,7 +1769,7 @@ void test_range_need_read_null_device_buffer_skips_copy() {
     expect_true("null device buffer invalidates nothing", recorded_invalidates().empty());
     expect_true("null device buffer leaves bytes unchanged", all_bytes_equal(state.host_buffer, 0x5A));
     const std::vector<asagiri_vulkan_handle> fence_waits = waited_fences();
-    expect_true("null device buffer waits writer fence only", fence_waits.size() == 1 && fence_waits[0] == kFenceA);
+    expect_true("null device buffer does not wait on fences", fence_waits.empty());
     const std::vector<EntryView> entries = read_entries(instance);
     expect_true("null device buffer marks entry CLEAN", entries.size() == 1 &&
                                                            entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
@@ -1520,7 +1782,7 @@ void test_range_need_read_flush_all_copies_device_buffer() {
     if (instance == nullptr) { return; }
     const std::vector<uint8_t> source = make_pattern(kRangeSize, 10);
     expect_result("seed flush-all device range",
-                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 38, kFenceB,
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 38,
                                                       kDeviceBufferA, 0),
                   ASAGIRI_RESULT_OK);
     reset_loader();
@@ -1537,6 +1799,532 @@ void test_range_need_read_flush_all_copies_device_buffer() {
     expect_true("flush-all marks device entry CLEAN",
                 entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
     expect_result("destroy flush-all device instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_after_submission_completion() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    constexpr uint64_t kToken = 40;
+    const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kDeviceOffset + kRangeSize), 12);
+    expect_result("seed completed token range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, kToken,
+                                                      kDeviceBufferA, kDeviceOffset),
+                  ASAGIRI_RESULT_OK);
+    TestSubmission submission;
+    init_test_submission(submission, kToken, kFenceA);
+    const char* reason = nullptr;
+    expect_result("submit completion fence",
+                  asagiri_submission_submit(instance, &submission.submission, &reason), ASAGIRI_RESULT_OK);
+    expect_true("completion thread finishes submission", wait_for_done_token(state, kToken));
+    const std::vector<asagiri_vulkan_handle> completion_waits = waited_fences();
+    expect_true("completion thread waits completion fence once",
+                completion_waits.size() == 1 && completion_waits[0] == kFenceA);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0);
+    asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+    expect_result("range_need_read after completion", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OK);
+    const std::vector<asagiri_vulkan_handle> read_waits = waited_fences();
+    expect_true("range_need_read does not wait completion fence",
+                read_waits.size() == 1 && read_waits[0] != kFenceA);
+    expect_true("readback copies exact bytes",
+                bytes_equal(state.host_buffer.data(), source, kDeviceOffset, kRangeSize));
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("completed token read marks CLEAN",
+                entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_result("destroy completed instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_waits_for_in_flight_token() {
+    TestState state;
+    asagiri* instance = create_instance(state, 0u);
+    if (instance == nullptr) { return; }
+    constexpr uint64_t kToken = 41;
+    expect_result("seed in-flight token range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, kToken),
+                  ASAGIRI_RESULT_OK);
+    set_wait_blocked(true);
+    state.block_done = true;
+    TestSubmission submission;
+    init_test_submission(submission, kToken, kFenceA);
+    const char* reason = nullptr;
+    expect_result("submit blocked completion fence",
+                  asagiri_submission_submit(instance, &submission.submission, &reason), ASAGIRI_RESULT_OK);
+    expect_true("completion thread waits on fence", wait_for_fence_wait_entered());
+    std::atomic<bool> reader_started{false};
+    std::atomic<bool> reader_done{false};
+    asagiri_result reader_result = ASAGIRI_RESULT_INVALID_ARGUMENT;
+    std::thread reader([instance, &state, &reader_started, &reader_done, &reader_result] {
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            reader_started.store(true, std::memory_order_release);
+        }
+        state.cv.notify_all();
+        asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
+        reader_result = asagiri_range_need_read(instance, &read_range);
+        reader_done.store(true, std::memory_order_release);
+        state.cv.notify_all();
+    });
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        state.cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                          [&reader_started] { return reader_started.load(std::memory_order_acquire); });
+        const bool reader_finished_early =
+            state.cv.wait_for(lock, std::chrono::milliseconds(100),
+                              [&reader_done] { return reader_done.load(std::memory_order_acquire); });
+        expect_true("reader blocks on in-flight token", !reader_finished_early);
+        expect_true("reader does not read before token completion", state.finds.empty());
+    }
+    release_fence_wait();
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        const bool done_entered =
+            state.cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                              [&state] { return state.done_entered; });
+        expect_true("submission_done starts after token notify", done_entered);
+        const bool reader_finished_before_done =
+            state.cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                              [&reader_done] { return reader_done.load(std::memory_order_acquire); });
+        expect_true("reader finishes before submission_done returns", reader_finished_before_done);
+        state.release_done = true;
+        state.cv.notify_all();
+    }
+    reader.join();
+    expect_result("in-flight wait read result", reader_result, ASAGIRI_RESULT_OK);
+    expect_true("wait read calls memory_find once", state.finds.size() == 1);
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("wait read marks entry CLEAN",
+                entries.size() == 1 && entries[0].state == static_cast<uint32_t>(RangeState::CLEAN));
+    expect_true("done arrives after release", wait_for_done_token(state, kToken));
+    expect_result("destroy in-flight wait instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_unaligned_start_hole() {
+    constexpr uint64_t kStart = 0x1800;
+    constexpr uint64_t kLength = 0x1800;
+    constexpr uint64_t kHoleStart = 0x1000;
+    constexpr uint64_t kHoleEnd = 0x2000;
+    constexpr uint64_t kMappedStart = kHoleEnd;
+    constexpr uint64_t kMappedLength = 0x1000;
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kDeviceOffset + kLength), 17);
+    expect_result("seed unaligned-start device range",
+                  asagiri_test_range_mark_gpu_written(instance, kStart, kLength, 60, kDeviceBufferA, kDeviceOffset),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(static_cast<size_t>(kLength), 0xA5);
+    state.hole_run = true;
+    state.split_base = kStart;
+    state.hole_start = kHoleStart;
+    state.hole_end = kHoleEnd;
+    asagiri_range read_range = make_range(kStart, kLength);
+    expect_result("unaligned-start hole range_need_read", asagiri_range_need_read(instance, &read_range),
+                  ASAGIRI_RESULT_OK);
+
+    expect_true("unaligned hole calls memory_find_run for hole and mapped bytes", state.finds.size() == 2);
+    if (state.finds.size() == 2) {
+        expect_true("unaligned hole find 0 address and length",
+                    state.finds[0].address == kStart && state.finds[0].length == kLength);
+        expect_true("unaligned hole find 1 address and length",
+                    state.finds[1].address == kMappedStart && state.finds[1].length == kMappedLength);
+    }
+    const std::vector<RecordedCopy> copies = recorded_copies();
+    expect_true("unaligned hole makes one device copy", copies.size() == 1);
+    if (copies.size() == 1) {
+        expect_true("unaligned hole copy source offset and size",
+                    copies[0].source_offset == kDeviceOffset + (kMappedStart - kStart) &&
+                        copies[0].size == kMappedLength);
+    }
+    expect_true("unaligned hole copies mapped bytes",
+                bytes_equal(state.host_buffer.data() + (kMappedStart - kStart), source,
+                            kDeviceOffset + (kMappedStart - kStart), kMappedLength));
+    bool hole_unchanged = true;
+    for (size_t i = 0; i < static_cast<size_t>(kMappedStart - kStart); ++i) {
+        if (state.host_buffer[i] != 0xA5) { hole_unchanged = false; }
+    }
+    expect_true("unaligned hole leaves hole bytes unchanged", hole_unchanged);
+
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("unaligned hole makes two entries", entries.size() == 2);
+    if (entries.size() == 2) {
+        expect_view_entry("unaligned hole unmapped part stays GPU_WRITTEN", entries[0], kStart, kMappedStart,
+                          RangeState::GPU_WRITTEN, 60, kDeviceBufferA, kDeviceOffset);
+        expect_view_entry("unaligned hole mapped part CLEAN", entries[1], kMappedStart, kStart + kLength,
+                          RangeState::CLEAN, 0, kDeviceBufferA,
+                          kDeviceOffset + (kMappedStart - kStart));
+    }
+    expect_result("destroy unaligned hole instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_range_need_read_multi_run_readback() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    const std::vector<uint8_t> source = make_pattern(static_cast<size_t>(kDeviceOffset + kMultiRunLength), 13);
+    expect_result("seed multi-run device range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kMultiRunLength, 50,
+                                                      kDeviceBufferA, kDeviceOffset),
+                  ASAGIRI_RESULT_OK);
+    reset_loader();
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(static_cast<size_t>(kMultiRunLength), 0xA5);
+    state.split_run = true;
+    state.split_base = kBaseAddress;
+    asagiri_range all = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
+    expect_result("multi-run range_need_read", asagiri_range_need_read(instance, &all), ASAGIRI_RESULT_OK);
+
+    expect_true("multi-run calls memory_find_run for both runs and the hole", state.finds.size() == 3);
+    if (state.finds.size() == 3) {
+        expect_true("multi-run find 0 address and length",
+                    state.finds[0].address == kBaseAddress && state.finds[0].length == kMultiRunLength);
+        expect_true("multi-run find 1 address and length",
+                    state.finds[1].address == kBaseAddress + kMultiRunPageBytes &&
+                        state.finds[1].length == kMultiRunLength - kMultiRunPageBytes);
+        expect_true("multi-run find 2 address and length",
+                    state.finds[2].address == kBaseAddress + 2 * kMultiRunPageBytes &&
+                        state.finds[2].length == kMultiRunPageBytes);
+    }
+    expect_true("multi-run logs one warning", state.warning_count == 1 && state.error_count == 0);
+    expect_true("multi-run warning names memory_find_run",
+                state.last_message.find("memory_find_run") != std::string::npos);
+
+    const std::vector<RecordedCopy> copies = recorded_copies();
+    expect_true("multi-run makes two device copies", copies.size() == 2);
+    if (copies.size() == 2) {
+        expect_true("multi-run copy 0 source offset is device_offset",
+                    copies[0].source_offset == kDeviceOffset && copies[0].size == kMultiRunPageBytes);
+        expect_true("multi-run copy 1 source offset is device_offset + two pages",
+                    copies[1].source_offset == kDeviceOffset + 2 * kMultiRunPageBytes &&
+                        copies[1].size == kMultiRunPageBytes);
+    }
+    expect_true("multi-run copies exact bytes of first run",
+                bytes_equal(state.host_buffer.data(), source, kDeviceOffset, kMultiRunPageBytes));
+    bool hole_unchanged = true;
+    for (size_t i = static_cast<size_t>(kMultiRunPageBytes); i < static_cast<size_t>(2 * kMultiRunPageBytes); ++i) {
+        if (state.host_buffer[i] != 0xA5) { hole_unchanged = false; }
+    }
+    expect_true("multi-run leaves hole bytes unchanged", hole_unchanged);
+    expect_true("multi-run copies exact bytes of second run",
+                bytes_equal(state.host_buffer.data() + 2 * kMultiRunPageBytes, source,
+                            kDeviceOffset + 2 * kMultiRunPageBytes, kMultiRunPageBytes));
+
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("multi-run makes three entries", entries.size() == 3);
+    if (entries.size() == 3) {
+        expect_view_entry("multi-run first run CLEAN", entries[0], kBaseAddress, kBaseAddress + kMultiRunPageBytes,
+                          RangeState::CLEAN, 0, kDeviceBufferA, kDeviceOffset);
+        expect_view_entry("multi-run hole stays GPU_WRITTEN", entries[1], kBaseAddress + kMultiRunPageBytes,
+                          kBaseAddress + 2 * kMultiRunPageBytes, RangeState::GPU_WRITTEN, 50, kDeviceBufferA,
+                          kDeviceOffset + kMultiRunPageBytes);
+        expect_view_entry("multi-run second run CLEAN", entries[2], kBaseAddress + 2 * kMultiRunPageBytes,
+                          kBaseAddress + kMultiRunLength, RangeState::CLEAN, 0, kDeviceBufferA,
+                          kDeviceOffset + 2 * kMultiRunPageBytes);
+    }
+    expect_result("destroy multi-run instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void put_u32(std::vector<uint8_t>& out, size_t offset, uint32_t value) {
+    out[offset] = static_cast<uint8_t>(value & 0xFFu);
+    out[offset + 1] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+    out[offset + 2] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+    out[offset + 3] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+}
+
+void put_u64(std::vector<uint8_t>& out, size_t offset, uint64_t value) {
+    put_u32(out, offset, static_cast<uint32_t>(value & 0xFFFFFFFFu));
+    put_u32(out, offset + 4, static_cast<uint32_t>(value >> 32));
+}
+
+void append_u32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+void append_entry(std::vector<uint8_t>& list, uint32_t code, const std::vector<uint8_t>& legacy) {
+    const uint32_t payload_bytes = static_cast<uint32_t>(legacy.size());
+    append_u32(list, code);
+    append_u32(list, payload_bytes);
+    append_u32(list, payload_bytes);
+    append_u32(list, 0);
+    list.insert(list.end(), legacy.begin(), legacy.end());
+}
+
+void append_set_render_targets(std::vector<uint8_t>& list, uint64_t texture, uint32_t generation) {
+    std::vector<uint8_t> legacy(512, 0);
+    put_u32(legacy, 0, 1);
+    put_u64(legacy, 8, texture);
+    put_u32(legacy, 16, generation);
+    append_entry(list, asagiri_op::kNvnOpSetRenderTargets, legacy);
+}
+
+void append_clear_color(std::vector<uint8_t>& list) {
+    std::vector<uint8_t> legacy(24, 0);
+    put_u32(legacy, 4, 0xFu);
+    append_entry(list, asagiri_op::kNvnOpClearColor, legacy);
+}
+
+void append_clear_depth_stencil(std::vector<uint8_t>& list) {
+    std::vector<uint8_t> legacy(16, 0);
+    put_u32(legacy, 4, 1);
+    append_entry(list, asagiri_op::kNvnOpClearDepthStencil, legacy);
+}
+
+void append_draw(std::vector<uint8_t>& list) {
+    std::vector<uint8_t> legacy(40, 0);
+    put_u32(legacy, 12, 3);
+    append_entry(list, asagiri_op::kNvnOpDraw, legacy);
+}
+
+void append_bind_buffer(std::vector<uint8_t>& list, uint32_t kind, uint32_t stage, uint32_t slot, uint64_t address,
+                        uint64_t size) {
+    std::vector<uint8_t> legacy(32, 0);
+    put_u32(legacy, 0, kind);
+    put_u32(legacy, 4, stage);
+    put_u32(legacy, 8, slot);
+    put_u64(legacy, 16, address);
+    put_u64(legacy, 24, size);
+    append_entry(list, asagiri_op::kNvnOpBindBuffer, legacy);
+}
+
+asagiri_texture_desc make_texture_desc(uint64_t pool_address, uint32_t pool_generation, uint64_t pool_offset,
+                                       uint64_t storage_size) {
+    asagiri_texture_desc desc{};
+    desc.size = sizeof(desc);
+    desc.version = ASAGIRI_INTERFACE_VERSION;
+    desc.pool = pool_address;
+    desc.pool_offset = pool_offset;
+    desc.storage_size = storage_size;
+    desc.pool_generation = pool_generation;
+    return desc;
+}
+
+asagiri_pool_desc make_pool_desc(uint64_t gpu_address) {
+    asagiri_pool_desc desc{};
+    desc.size = sizeof(desc);
+    desc.version = ASAGIRI_INTERFACE_VERSION;
+    desc.pool_kind = ASAGIRI_POOL_MEMORY;
+    desc.gpu_address = gpu_address;
+    return desc;
+}
+
+void register_target_objects(TestState& state) {
+    MockPool pool;
+    pool.address = kTargetPoolObject;
+    pool.generation = kTargetPoolGeneration;
+    pool.desc = make_pool_desc(kTargetPoolGpuAddress);
+    state.pools.push_back(pool);
+    MockTexture texture;
+    texture.address = kTargetTextureObject;
+    texture.generation = kTargetTextureGeneration;
+    texture.desc = make_texture_desc(kTargetPoolObject, kTargetPoolGeneration, kTargetPoolOffset, kTargetStorageSize);
+    state.textures.push_back(texture);
+}
+
+void join_probe_threads(TestState& state) {
+    std::vector<std::thread> threads;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        threads.swap(state.probe_threads);
+    }
+    for (std::thread& thread : threads) {
+        if (thread.joinable()) { thread.join(); }
+    }
+}
+
+void expect_no_submission_events(TestState& state, const char* what) {
+    std::unique_lock<std::mutex> lock(state.mutex);
+    const bool got_event = state.cv.wait_for(lock, std::chrono::milliseconds(100), [&state] {
+        return !state.ready_tokens.empty() || !state.done_tokens.empty();
+    });
+    expect_true(what, !got_event);
+}
+
+void test_submission_marks_render_target() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    register_target_objects(state);
+    std::vector<uint8_t> list;
+    append_set_render_targets(list, kTargetTextureObject, kTargetTextureGeneration);
+    append_clear_color(list);
+    append_clear_depth_stencil(list);
+    append_draw(list);
+    constexpr uint64_t kToken = 61;
+    TestSubmission submission;
+    init_test_submission(submission, kToken, kFenceA, list);
+    const char* reason = nullptr;
+    expect_result("target submission submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_OK);
+    expect_true("target submission sets no reason", reason == nullptr);
+    expect_true("target submission completes", wait_for_done_token(state, kToken));
+    join_probe_threads(state);
+    const uint64_t expected_start = kTargetPoolGpuAddress + kTargetPoolOffset;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("target callback fires once", state.written.size() == 1);
+        if (state.written.size() == 1) {
+            expect_true("target callback address", state.written[0].address == expected_start);
+            expect_true("target callback length", state.written[0].length == kTargetStorageSize);
+            expect_true("target callback on submit thread", state.written[0].thread == std::this_thread::get_id());
+            expect_true("target callback sees marked range", state.written[0].saw_marked);
+            expect_true("target callback sees writer token", state.written[0].saw_token == kToken);
+        }
+    }
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("target marks one entry", entries.size() == 1);
+    if (entries.size() == 1) {
+        expect_view_entry("target entry", entries[0], expected_start, expected_start + kTargetStorageSize,
+                          RangeState::GPU_WRITTEN, kToken);
+    }
+    expect_result("destroy target instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_submission_marks_storage_buffer_and_deduplicates() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_bind_buffer(list, 0, 0, 2, kUniformBufferAddress, kUniformBufferSize);
+    append_bind_buffer(list, 1, 0, 0, kStorageBufferAddress, kStorageBufferSize);
+    append_bind_buffer(list, 1, 0, 1, kStorageBufferAddress, kStorageBufferSize);
+    append_draw(list);
+    constexpr uint64_t kToken = 62;
+    TestSubmission submission;
+    init_test_submission(submission, kToken, kFenceA, list);
+    const char* reason = nullptr;
+    expect_result("storage submission submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_OK);
+    expect_true("storage submission sets no reason", reason == nullptr);
+    expect_true("storage submission completes", wait_for_done_token(state, kToken));
+    join_probe_threads(state);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("storage callback fires once", state.written.size() == 1);
+        bool uniform_reported = false;
+        for (const RangeWrittenCall& call : state.written) {
+            if (call.address == kUniformBufferAddress) { uniform_reported = true; }
+        }
+        expect_true("uniform bind does not call range_gpu_written", !uniform_reported);
+        if (state.written.size() == 1) {
+            expect_true("storage callback address", state.written[0].address == kStorageBufferAddress);
+            expect_true("storage callback length", state.written[0].length == kStorageBufferSize);
+            expect_true("storage callback on submit thread", state.written[0].thread == std::this_thread::get_id());
+            expect_true("storage callback sees marked range", state.written[0].saw_marked);
+            expect_true("storage callback sees writer token", state.written[0].saw_token == kToken);
+        }
+    }
+    const std::vector<EntryView> entries = read_entries(instance);
+    expect_true("storage marks one deduplicated entry", entries.size() == 1);
+    bool uniform_marked = false;
+    for (const EntryView& entry : entries) {
+        if (entry.start <= kUniformBufferAddress && kUniformBufferAddress < entry.end) { uniform_marked = true; }
+    }
+    expect_true("uniform bind leaves no range-table entry", !uniform_marked);
+    if (entries.size() == 1) {
+        expect_view_entry("storage entry", entries[0], kStorageBufferAddress, kStorageBufferAddress + kStorageBufferSize,
+                          RangeState::GPU_WRITTEN, kToken);
+    }
+    expect_result("destroy storage instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_submission_refuses_malformed_command_list() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    expect_result("seed malformed guard range",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 5), ASAGIRI_RESULT_OK);
+    const std::vector<EntryView> before = read_entries(instance);
+    TestSubmission truncated;
+    init_test_submission(truncated, 63, kFenceA, std::vector<uint8_t>{1, 2, 3, 4});
+    const char* reason = nullptr;
+    expect_result("malformed truncated submit",
+                  asagiri_submission_submit(instance, &truncated.submission, &reason), ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_true("malformed truncated sets reason", reason != nullptr);
+    std::vector<uint8_t> unknown;
+    append_u32(unknown, 99);
+    append_u32(unknown, 0);
+    append_u32(unknown, 0);
+    append_u32(unknown, 0);
+    TestSubmission unsupported;
+    init_test_submission(unsupported, 64, kFenceA, unknown);
+    reason = nullptr;
+    expect_result("malformed unsupported submit",
+                  asagiri_submission_submit(instance, &unsupported.submission, &reason), ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("malformed unsupported sets reason", reason != nullptr);
+    expect_no_submission_events(state, "malformed submits enqueue nothing");
+    const std::vector<EntryView> after = read_entries(instance);
+    expect_true("malformed leaves range table unchanged",
+                after.size() == before.size() && after.size() == 1 && after[0].start == kBaseAddress &&
+                    after[0].end == kBaseAddress + kRangeSize &&
+                    after[0].state == static_cast<uint32_t>(RangeState::GPU_WRITTEN) &&
+                    after[0].writer_sync_token == 5);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("malformed calls range_gpu_written zero times", state.written.empty());
+        expect_true("malformed logs each refusal once", state.error_count == 2);
+    }
+    expect_result("destroy malformed instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_submission_refuses_object_find_miss() {
+    TestState state;
+    asagiri* instance = create_instance(state, 1u);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_set_render_targets(list, kTargetTextureObject, kTargetTextureGeneration);
+    append_draw(list);
+    TestSubmission submission;
+    init_test_submission(submission, 65, kFenceA, list);
+    const char* reason = nullptr;
+    expect_result("texture miss submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("texture miss sets reason", reason != nullptr);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("texture miss logs one warning", state.warning_count == 1 && state.error_count == 0);
+    }
+    MockTexture texture;
+    texture.address = kTargetTextureObject;
+    texture.generation = kTargetTextureGeneration;
+    texture.desc = make_texture_desc(kTargetPoolObject, kTargetPoolGeneration, kTargetPoolOffset, kTargetStorageSize);
+    state.textures.push_back(texture);
+    init_test_submission(submission, 66, kFenceA, list);
+    reason = nullptr;
+    expect_result("pool miss submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("pool miss sets reason", reason != nullptr);
+    MockPool pool;
+    pool.address = kTargetPoolObject;
+    pool.generation = kTargetPoolGeneration;
+    pool.desc = make_pool_desc(0);
+    state.pools.push_back(pool);
+    init_test_submission(submission, 67, kFenceA, list);
+    reason = nullptr;
+    expect_result("zero pool submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("zero pool sets reason", reason != nullptr);
+    state.pools[0].desc = make_pool_desc(UINT64_MAX - 0x10);
+    state.textures[0].desc = make_texture_desc(kTargetPoolObject, kTargetPoolGeneration, 0x100, kTargetStorageSize);
+    init_test_submission(submission, 68, kFenceA, list);
+    reason = nullptr;
+    expect_result("overflow submit", asagiri_submission_submit(instance, &submission.submission, &reason),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("overflow sets reason", reason != nullptr);
+    expect_no_submission_events(state, "object misses enqueue nothing");
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("object misses log four warnings", state.warning_count == 4 && state.error_count == 0);
+        expect_true("object misses call range_gpu_written zero times", state.written.empty());
+    }
+    expect_true("object misses leave range table empty", asagiri_test_range_count(instance) == 0);
+    expect_result("destroy object miss instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
 } // namespace
@@ -1583,6 +2371,10 @@ int main() {
     test_range_need_read_flush_all_sentinel();
     test_range_need_write_flush_all_sentinel();
     test_range_need_read_wait_failure_keeps_range();
+    test_range_need_read_after_submission_completion();
+    test_range_need_read_waits_for_in_flight_token();
+    test_range_need_read_unaligned_start_hole();
+    test_range_need_read_multi_run_readback();
     test_concurrent_range_calls();
     test_range_table_device_buffer_metadata();
     test_range_need_read_device_buffer_coherent();
@@ -1595,5 +2387,9 @@ int main() {
     test_range_need_read_begin_command_buffer_failure();
     test_range_need_read_null_device_buffer_skips_copy();
     test_range_need_read_flush_all_copies_device_buffer();
+    test_submission_marks_render_target();
+    test_submission_marks_storage_buffer_and_deduplicates();
+    test_submission_refuses_malformed_command_list();
+    test_submission_refuses_object_find_miss();
     return failures == 0 ? 0 : 1;
 }

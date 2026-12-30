@@ -306,6 +306,11 @@ void waitForEventCount(EngineState& state, size_t count, const char* what) {
 
 void* onMemoryFind(void*, uint64_t, uint64_t) { return nullptr; }
 
+void* onMemoryFindRun(void*, uint64_t, uint64_t, uint64_t* outLength) {
+    if (outLength != nullptr) { *outLength = 0; }
+    return nullptr;
+}
+
 bool onObjectFind(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
 
 asagiri_result onShaderGet(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) { return ASAGIRI_RESULT_UNSUPPORTED; }
@@ -412,6 +417,7 @@ asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
     info.callbacks.memory_find = onMemoryFind;
+    info.callbacks.memory_find_run = onMemoryFindRun;
     info.callbacks.object_find = onObjectFind;
     info.callbacks.shader_get = onShaderGet;
     info.callbacks.submission_done = onSubmitDone;
@@ -711,7 +717,7 @@ void testSubmissionLoop(TestContext& ctx) {
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
     list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.length = 0;
     for (int i = 0; i < 3; ++i) {
         const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphores[i]);
         asagiri_vulkan_handle waitHandle = 0;
@@ -847,7 +853,7 @@ void testDestroyDrains(TestContext& ctx) {
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
     list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.length = 0;
     const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphore);
     asagiri_submission submission{};
     submission.size = sizeof(submission);
