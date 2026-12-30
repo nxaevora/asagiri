@@ -14,7 +14,6 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <array>
 #include <bit>
@@ -1129,7 +1128,7 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     }
 
     try {
-        if (Profile::enabled(std::getenv("ASAGIRI_PROFILE"))) { instance->profile = std::make_unique<Profile>(); }
+        if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
         instance->backend.init(instance->device, instance->loader, *info, instance->objects);
     } catch (const std::bad_alloc&) {
         delete instance;

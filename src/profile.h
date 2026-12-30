@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <string_view>
 
 namespace asagiri_res {
@@ -21,6 +22,10 @@ struct Profile {
     uint64_t frames = 0;
 
     static bool enabled(const char* value) { return value && std::string_view(value) == "1"; }
+
+    static bool enabled_from_env() {
+        return enabled(std::getenv("ASAGIRI_PROFILE")) || enabled(std::getenv("SNX_ARCEUS_ASAGIRI_PROFILE"));
+    }
 
     void complete(bool last, Clock::time_point now, asagiri_log_fn log, void* user) {
         frames += last;
