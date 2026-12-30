@@ -96,9 +96,21 @@ struct Work {
     bool storage = false, buffer_writer = false;
 };
 
+// The recorder resets this cursor only after reclaiming the submission slot.
+// A growing slot keeps its earlier buffers alive through the batch pins.
+class DeviceScratchRing {
+    Buffer storage_;
+    VkDeviceSize used_ = 0;
+public:
+    void reset() { used_ = 0; }
+    Buffer allocate(BufferCache& cache, BufferPlan& plan, VkDeviceSize bytes, VkDeviceSize alignment,
+                    VkDeviceSize& offset, std::string& error);
+};
+
 class DescriptorPoolArena;
 
 struct Batch {
+    DeviceScratchRing* scratch = nullptr;
     DescriptorPoolArena* arena = nullptr;
     std::vector<Span> invalidations;
     State initial;
@@ -181,6 +193,7 @@ struct RecordContext {
     bool storage_written = false, counters_written = false;
 
     void barrier(const VulkanLoader&, VkCommandBuffer);
+    void before_transfer(const VulkanLoader&, VkCommandBuffer, Span span, bool write);
     void transfer(Span dst, Span src);
     void access(Batch&, Work&, const State&, const asagiri_op::Draw*, const VulkanLoader&, VkCommandBuffer);
 };
@@ -211,6 +224,8 @@ public:
     bool upload_image(Batch& batch, VkCommandBuffer cb, const Image& image, std::span<const UploadLevel> upload,
                       std::string& error);
     bool display(Batch& batch, VkCommandBuffer cb, std::string& error);
+    bool init_feedback(Batch&, VkCommandBuffer, std::string&);
+    bool preserve_feedback(Batch&, VkCommandBuffer, std::string&);
     void finish(Batch& batch, bool submitted);
     void publish(Batch& batch);
     bool acquire(asagiri_target& target);
@@ -236,7 +251,7 @@ private:
                          uint32_t mask, std::string& error);
     asagiri_vk::ShaderCache shaders_;
     asagiri_vk::ShaderRef scale_shader_;
-    Buffer feedback_counters_;
+    Buffer feedback_counters_, carry_counters_;
     VkDeviceSize counter_offset_ = 0;
     RecordContext record_;
     std::vector<VkWriteDescriptorSet> writes_;

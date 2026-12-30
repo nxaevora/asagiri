@@ -62,11 +62,17 @@ void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
     storage_written = counters_written = false;
 }
 
+void RecordContext::before_transfer(const VulkanLoader& vk, VkCommandBuffer cb, Span span, bool write) {
+    pass.end(vk, cb);
+    if (overlaps(written, span) || (write && overlaps(read, span))) { barrier(vk, cb); }
+}
+
 void RecordContext::transfer(Span dst, Span src) {
-    if (!dst.valid()) { return; }
     sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-    writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
-    include(written, dst);
+    if (dst.valid()) {
+        writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
+        include(written, dst);
+    }
     if (src.valid()) { include(read, src); }
 }
 

@@ -15,6 +15,27 @@ bool fail(std::string& error, const char* reason) {
     error = reason;
     return false;
 }
+// Vulkan fetches the initial byte counts at DRAW_INDIRECT, then writes them at transform feedback.
+void counters_ready(const VulkanLoader& vk, VkCommandBuffer cb) {
+    VkMemoryBarrier ready{};
+    ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT |
+                          VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+                          VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vk.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                          VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &ready, 0, nullptr, 0, nullptr);
+}
+
+void counters_to_transfer(const VulkanLoader& vk, VkCommandBuffer cb) {
+    VkMemoryBarrier ready{};
+    ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    ready.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
+    ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vk.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          0, 1, &ready, 0, nullptr, 0, nullptr);
+}
 } // namespace
 
 uint32_t Backend::feedback_stride(const BindProgram& program) {
@@ -96,6 +117,15 @@ bool Backend::prepare_capture(Batch& batch, Work& work, const State& state, std:
     return true;
 }
 
+bool Backend::init_feedback(Batch& batch, VkCommandBuffer cb, std::string& error) {
+    const VkDeviceSize bytes = VkDeviceSize(batch.counter_slices) * 2 * kCounts;
+    batch.counters = batch.scratch->allocate(buffers, batch.plan, bytes, 16, batch.counter_cursor, error);
+    if (!batch.counters) { return false; }
+    vk_->cmdFillBuffer(cb, batch.counters->buffer, batch.counter_cursor, bytes, 0);
+    counters_ready(*vk_, cb);
+    return true;
+}
+
 bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work, const TransformFeedback& op,
                               std::string& error) {
     // Independent captures use disjoint counter words. A resume continues the previous slice,
@@ -109,23 +139,44 @@ bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work
     if (!op.address) { return true; }
     if (!feedback_counters_) { return fail(error, "missing transform feedback counters"); }
     batch.plan.pin(feedback_counters_);
-    record_.barrier(*vk_, cb);
+    record_.before_transfer(*vk_, cb, work.buffer.dst, op.kind != kResume);
     const auto counters = feedback_counters_->buffer;
     const auto span = work.buffer.dst;
     const auto control = buffers.resolve(span);
     if (!control) { return fail(error, "missing transform feedback control buffer"); }
     const auto offset = span.address - control->start;
-    memory_barrier(*vk_, cb);
     if (op.kind == kBegin) {
         vk_->cmdUpdateBuffer(cb, control->buffer, offset, kWord, work.buffer.words);
     } else if (op.kind == kResume) {
         const VkBufferCopy region{offset, counter_offset_, kCounts};
         vk_->cmdCopyBuffer(cb, control->buffer, counters, 1, &region);
+        counters_ready(*vk_, cb);
+        record_.transfer({}, span);
+        return true;
     } else {
+        if (record_.counters_written) { counters_to_transfer(*vk_, cb); }
         const VkBufferCopy region{counter_offset_, offset, kCounts};
         vk_->cmdCopyBuffer(cb, counters, control->buffer, 1, &region);
+        // An addressless resume must not overwrite counters still being copied out.
+        record_.counters_written = true;
     }
-    memory_barrier(*vk_, cb);
+    record_.transfer(span, {});
+    return true;
+}
+
+bool Backend::preserve_feedback(Batch& batch, VkCommandBuffer cb, std::string& error) {
+    // A later addressless resume may arrive after this slot has been reused.
+    if (!batch.counters || feedback_counters_ != batch.counters) { return true; }
+    if (!carry_counters_) {
+        carry_counters_ = buffers.scratch(batch.plan, 64, error);
+        if (!carry_counters_) { return false; }
+    }
+    counters_to_transfer(*vk_, cb);
+    const VkBufferCopy region{counter_offset_, 0, 2 * kCounts};
+    vk_->cmdCopyBuffer(cb, feedback_counters_->buffer, carry_counters_->buffer, 1, &region);
+    counters_ready(*vk_, cb);
+    feedback_counters_ = carry_counters_;
+    counter_offset_ = 0;
     return true;
 }
 

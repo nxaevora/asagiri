@@ -123,7 +123,7 @@ void setup(Fixture& f) {
 
 uint32_t bits(float f) { return std::bit_cast<uint32_t>(f); }
 
-Words draw(uint32_t mode, VertexInput input) {
+Words draw(uint32_t mode, VertexInput input, uint32_t uniform = 0, uint32_t size = 16) {
     Words list;
     auto append = [&](uint32_t op, const Words& raw, const Words& native = {}) {
         const auto r = uint32_t(raw.size() * 4), n = uint32_t(native.size() * 4);
@@ -148,7 +148,7 @@ Words draw(uint32_t mode, VertexInput input) {
     append(kNvnOpSetTexturePool, {kTexPool, 0, 1, 0});
     append(kNvnOpSetSamplerPool, {kSamplerPool, 0, 1, 0});
     append(kNvnOpBindTexture, {1, 0, (1 << 20) | 1, 0, 0, 0});
-    append(kNvnOpBindBuffer, {0, 0, 0, 0, kUniform + mode * 256, 0, 16, 0});
+    append(kNvnOpBindBuffer, {0, 0, 0, 0, uniform ? uniform : kUniform + mode * 256, 0, size, 0});
     append(kNvnOpBindBuffer, {1, 1, 0, 0, kStorage, 0, 16, 0});
     append(kNvnOpBindBuffer, {2, 0, 0, 0, input.address, 0, 5 * input.stride, 0});
 

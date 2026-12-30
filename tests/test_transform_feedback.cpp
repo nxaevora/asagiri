@@ -171,7 +171,7 @@ bool verify(Fixture& f) {
     return true;
 }
 
-int run(bool split, bool hazards = false) {
+int run(bool split, bool hazards = false, bool pause = false) {
     Fixture f;
     if (!f.init()) { return 1; }
     if (!f.ctx.transformFeedback) { return 77; }
@@ -208,10 +208,37 @@ int run(bool split, bool hazards = false) {
         }
         return verify(f) ? 0 : 1;
     }
+    static VkBuffer initial, resumed;
+    if (pause) {
+        auto& vk = asagiri_test_loader(f.instance);
+        static PFN_vkCmdBeginTransformFeedbackEXT begin;
+        begin = vk.cmdBeginTransformFeedbackEXT;
+        initial = resumed = {};
+        vk.cmdBeginTransformFeedbackEXT = [](VkCommandBuffer cb, uint32_t first, uint32_t count,
+                                              const VkBuffer* buffers, const VkDeviceSize* offsets) {
+            (initial ? resumed : initial) = buffers[0];
+            begin(cb, first, count, buffers, offsets);
+        };
+    }
     capture.buffer(3, kOutput);
     capture.feedback(0, kControl); // Begin
     capture.draw(0, 3);
-    if (split) {
+    if (pause && !split) {
+        capture.feedback(2, kControl);
+        capture.feedback(3, kControl);
+    } else if (pause) {
+        capture.feedback(2, 0);
+        if (!f.submit(capture.list)) { return 1; }
+        asagiri_test_wait_retired(f.instance);
+        Commands other;
+        other.append(kNvnOpClearBuffer, {kControl + 64, 0, 4, 0, 0, 0});
+        for (unsigned i = 0; i < 26; ++i) {
+            if (!f.submit(other.list)) { return 1; }
+            asagiri_test_wait_retired(f.instance);
+        }
+        capture.list.clear();
+        capture.feedback(3, 0);
+    } else if (split) {
         capture.feedback(2, kControl); // Pause with byte reports
         if (!f.submit(capture.list) || !written(f, kControl, 4) || !written(f, kOutput, 24) ||
             !counters(f, {kStride, 24, 0, 0, 0})) { return 1; }
@@ -230,6 +257,10 @@ int run(bool split, bool hazards = false) {
     if (!f.submit(capture.list, split ? 0 : kTarget) || (!split && !written(f, kControl, 4)) ||
         !written(f, kOutput + (split ? 24 : 0), split ? 24 : kBytes) ||
         !counters(f, {kStride, kBytes, 0, 0, 0})) { return 1; }
+    if (pause && split && (!initial || !resumed || initial == resumed)) {
+        std::fprintf(stderr, "resume retained a recyclable counter buffer\n");
+        return 1;
+    }
     const auto& guest = f.memory.at(kOutput);
     if (!std::all_of(guest.begin(), guest.end(), [](uint8_t b) { return b == 0xcd; })) {
         std::fprintf(stderr, "reading transform feedback counts also changed the guest vertices\n");
@@ -238,6 +269,42 @@ int run(bool split, bool hazards = false) {
 
     if (split && !f.submit(display.list, kTarget)) { return 1; }
     return verify(f) ? 0 : 1;
+}
+
+int controls() {
+    Fixture f;
+    if (!f.init()) { return 1; }
+    if (!f.ctx.transformFeedback) { return 77; }
+    setup(f);
+    observe(f.instance);
+    count<&RecordCounts::device_buffers>(asagiri_test_loader(f.instance).createBuffer);
+    Commands control;
+    control.pass(kCapture);
+    control.feedback(0, kControl);
+    control.feedback(1, kControl);
+    // Resuming from the just-written control must order the two transfers even without a draw.
+    control.feedback(3, kControl);
+    control.feedback(2, 0);
+    for (int i = 0; i < 2; ++i) {
+        counts = {};
+        if (!f.submit(control.list) || counts.global_barriers || !counts.transfer_dependencies ||
+            (i && counts.device_buffers)) {
+            std::fprintf(stderr, "control barriers %u dependencies %u buffers %u\n",
+                         counts.global_barriers, counts.transfer_dependencies, counts.device_buffers);
+            return 1;
+        }
+        asagiri_test_wait_retired(f.instance);
+    }
+    Commands end_resume;
+    end_resume.feedback(0, 0);
+    end_resume.feedback(1, kControl);
+    end_resume.feedback(3, kControl);
+    counts = {};
+    if (!f.submit(end_resume.list) || counts.transfer_dependencies != 1) {
+        std::fprintf(stderr, "missing End to Resume dependency\n");
+        return 1;
+    }
+    return 0;
 }
 
 int points() {
@@ -284,5 +351,8 @@ int main() {
     if (const int result = run(false, true)) { return result; }
     if (const int result = run(false)) { return result; }
     if (const int result = run(true)) { return result; }
+    if (const int result = run(true, false, true)) { return result; }
+    if (const int result = run(false, false, true)) { return result; }
+    if (const int result = controls()) { return result; }
     return points();
 }

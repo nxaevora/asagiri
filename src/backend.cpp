@@ -283,19 +283,29 @@ bool Backend::init_constants(std::string& error) {
     return true;
 }
 
+Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDeviceSize bytes, VkDeviceSize alignment,
+                                    VkDeviceSize& offset, std::string& error) {
+    offset = (used_ + alignment - 1) & ~(alignment - 1);
+    if (!storage_ || offset > storage_->end || bytes > storage_->end - offset) {
+        const VkDeviceSize capacity = storage_ ? 2 * storage_->end : 256 * 1024;
+        auto next = cache.scratch(plan, std::max(capacity, bytes), error);
+        if (!next) { return {}; }
+        storage_ = std::move(next);
+        offset = 0;
+    } else if (!used_) {
+        plan.pin(storage_);
+    }
+    used_ = offset + bytes;
+    return storage_;
+}
+
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     batch.previous_counters = feedback_counters_;
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
     shaders_.collect();
     if (!init_constants(error) || !buffers.upload(batch.plan, cb, error)) { return false; }
-    if (batch.counter_slices) {
-        const VkDeviceSize bytes = VkDeviceSize(batch.counter_slices) * 2 * kMaxXfbStreams * sizeof(uint32_t);
-        batch.counters = buffers.scratch(batch.plan, bytes, error);
-        if (!batch.counters) { return false; }
-        vk_->cmdFillBuffer(cb, batch.counters->buffer, 0, bytes, 0);
-        memory_barrier(*vk_, cb);
-    }
+    if (batch.counter_slices && !init_feedback(batch, cb, error)) { return false; }
     return hoist_uploads(batch, cb, error);
 }
 

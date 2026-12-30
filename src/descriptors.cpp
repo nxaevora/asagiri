@@ -244,7 +244,21 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
             auto span = bank_span(bank);
             if (span.valid()) {
-                dst.device = {span.address, std::min<uint64_t>(bytes, span.size)};
+                span.size = std::min<uint64_t>(bytes, span.size);
+                if (((span.address & 255) || span.size < off) && !batch.plan.overlaps_pending_write(span) &&
+                    !batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
+                    StagingSlice slice;
+                    if (!allocate(bytes, slice)) { return false; }
+                    bool mapped;
+                    if (!asagiri_mem::copy_from_guest(callbacks_, user_, span.address, slice.mapped, span.size, &mapped)) {
+                        error = "invalid guest uniform buffer";
+                        return false;
+                    }
+                    if (!mapped) { buffers.warn_unmapped(span, "UBO", callbacks_, user_); }
+                    dst.host = host_info(slice, bytes);
+                } else {
+                    dst.device = span;
+                }
             } else {
                 StagingSlice slice;
                 if (!allocate(bytes, slice)) { return false; }
@@ -424,18 +438,34 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     if (e.kind == ASAGIRI_BINDING_CB && ((span.address & 255) || span.size < e.source_offset)) {
                         // The source can contain a prior GPU update. Copy on-device and pad a short binding with zeros.
                         const uint32_t bytes = std::clamp((e.source_offset + 15u) & ~15u, 16u, 65536u);
-                        auto aligned = buffers.scratch(batch.plan, bytes, error);
+                        VkDeviceSize offset;
+                        auto aligned = batch.scratch->allocate(buffers, batch.plan, bytes, 256, offset, error);
                         if (!aligned) { return false; }
                         record_.pass.end(*vk_, cb);
-                        memory_barrier(*vk_, cb);
+                        // RecordContext::access has already ordered prior writers of the source.
+                        VkMemoryBarrier ready{};
+                        ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
                         if (span.size < bytes) {
-                            vk_->cmdFillBuffer(cb, aligned->buffer, 0, bytes, 0);
-                            memory_barrier(*vk_, cb);
+                            const auto tail = span.size & ~VkDeviceSize{3};
+                            vk_->cmdFillBuffer(cb, aligned->buffer, offset + tail, bytes - tail, 0);
+                            if (tail != span.size) {
+                                ready.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                                vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                                        0, 1, &ready, 0, nullptr, 0, nullptr);
+                            }
                         }
-                        const VkBufferCopy copy{binding.host.offset, 0, span.size};
+                        const VkBufferCopy copy{binding.host.offset, offset, span.size};
                         vk_->cmdCopyBuffer(cb, buffer->buffer, aligned->buffer, 1, &copy);
-                        memory_barrier(*vk_, cb);
-                        binding.host = {aligned->buffer, 0, bytes};
+                        record_.sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                        ready.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+                        const auto stages = compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT :
+                            stage.shader->key.stage == 0 ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT :
+                            stage.shader->key.stage == 1 ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT :
+                                                          VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+                        vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, stages,
+                                                0, 1, &ready, 0, nullptr, 0, nullptr);
+                        binding.host = {aligned->buffer, offset, bytes};
                     }
                 }
                 write.pBufferInfo = &binding.host;

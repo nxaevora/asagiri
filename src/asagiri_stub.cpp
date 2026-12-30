@@ -76,6 +76,7 @@ struct SubmissionPoolSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer primary = VK_NULL_HANDLE;
     asagiri_res::DescriptorPoolArena descriptors;
+    asagiri_res::DeviceScratchRing scratch;
     std::shared_ptr<asagiri_res::Batch> abandoned;
 };
 
@@ -848,6 +849,8 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     }
     snapshot.slot_id = id;
     batch.arena = &slot.descriptors;
+    slot.scratch.reset();
+    batch.scratch = &slot.scratch;
     const auto cb = slot.primary;
     VkCommandBufferBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -856,6 +859,7 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     if (batch.resources() && !backend.begin(batch, cb, batch.error)) { return false; }
     const asagiri_op::DecodedListRange all{0, uint32_t(snapshot.stream.ops.size())};
     if (!backend.record(batch, cb, batch.initial, snapshot.stream, all, batch.error) ||
+        !backend.preserve_feedback(batch, cb, batch.error) ||
         (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
     if (!check(vk.endCommandBuffer(cb), "asagiri thread: vkEndCommandBuffer failed")) { return false; }
     if (!snapshot.writes.empty()) {
@@ -997,6 +1001,12 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
 
 #ifdef ASAGIRI_TEST_PUBLICATION
+// submission_done precedes slot retirement. Tests that count warm allocations need the latter.
+void asagiri_test_wait_retired(asagiri* instance) {
+    std::unique_lock lock(instance->submit_mutex);
+    instance->submit_cv.wait(lock, [instance] { return instance->in_flight == 0; });
+}
+
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
 
 bool asagiri_test_has_reader(asagiri* instance) {
