@@ -117,7 +117,8 @@ struct PrepareTest {
         };
         auto stage = [&](Work& work, unsigned index = 1) -> Stage& { return work.stages.view(b.stages)[index]; };
         auto& first = b.work.back();
-        check(!stage(first).memo_id && b.desc_samples.size() == 1 && b.desc_samples.front().upload,
+        check(!stage(first).memo_id && b.desc_samples.size() == 1 && b.desc_samples.front().upload &&
+              !b.desc_samples.front().cache_id,
               "upload must not enter memo");
         auto second = prepare();
         auto third = prepare();
@@ -135,7 +136,15 @@ struct PrepareTest {
         auto written = prepare();
         b.mark_rendered(kTexture);
         auto rewritten = prepare();
-        check(stage(written).memo_id && stage(rewritten).memo_id != stage(written).memo_id, "repeated RT write");
+        check(stage(written).memo_id && stage(rewritten).memo_id == stage(written).memo_id, "repeated RT write");
+        const auto sample_id = b.desc_samples.back().cache_id;
+        auto replacement = f.textures[kTarget];
+        replacement.address = kTexture;
+        check(bool(backend.submit_tex_init_.resolve(replacement, error, 2)), "replace sampled target");
+        const auto sample_count = b.desc_samples.size();
+        auto replaced = prepare();
+        check(sample_id && b.desc_samples.size() > sample_count && b.samples.max_id() > sample_id &&
+              stage(replaced).memo_id != stage(written).memo_id, "replacement invalidates both caches");
 
         DescriptorPoolArena arena;
         b.arena = &arena;

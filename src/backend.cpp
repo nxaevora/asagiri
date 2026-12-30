@@ -135,6 +135,18 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (b.kind == 2) { ++batch.pipe_rev; }
         return true;
     }
+    InlineStateOp small;
+    if (small.decode(compact)) {
+        const auto check = validate_inline(vk_->commands, small);
+        if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
+        if (const auto* t = std::get_if<BindTexture>(&small.value); t && t->has_native && t->resolved &&
+            !pin_payload(batch, {ASAGIRI_OBJECT_TEXTURE, t->texture, t->generation}, error)) { return false; }
+        apply_inline(candidate.state, small);
+        if (const auto* raster = std::get_if<SetRaster>(&small.value); raster && raster->which <= 3) {
+            ++batch.pipe_rev;
+        }
+        return true;
+    }
     Op op;
     compact.expand(stream, op);
     auto add_work = [&]() -> Work& {
@@ -186,8 +198,11 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         const auto check = validate_submission_op(vk_->commands, op);
         if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
         update_queue_state(state, op);
-        if (op.code != kNvnOpBindTexture && op.code != kNvnOpBindProgram && op.code != kNvnOpSetTexturePool &&
-            op.code != kNvnOpSetSamplerPool) {
+        const auto* bind = std::get_if<BindState>(&op.value);
+        const auto* raster = std::get_if<SetRaster>(&op.value);
+        if (op.code == kNvnOpSetRenderTargets || op.code == kNvnOpBindVertexAttrib ||
+            op.code == kNvnOpBindVertexStream || (bind && (bind->kind <= 6 || bind->kind == 9)) ||
+            (raster && raster->which <= 3)) {
             ++batch.pipe_rev;
         }
         return true;
@@ -212,11 +227,16 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         return true;
     };
     const bool discard = op.code == kNvnOpDraw && state.pipeline.raster.discard;
-    if (!discard) {
+    auto& cache = batch.prep_cache;
+    if (!discard && cache.fb_valid && !cache.fb_discard && cache.tex_gen == submit_tex_init_.generation() &&
+        same_framebuffer(cache.fb_key, fb)) {
+        if (!cache.fb_has_any && !candidate.capturing) { return fail(error, "missing render targets"); }
+    } else if (!discard) {
         for (uint32_t i = 0; i < fb.count; ++i) {
             if (!target(fb.color[i])) { return false; }
         }
         if (!target(fb.depth)) { return false; }
+        cache.fb_has_any = any;
         if (!any && !candidate.capturing) { return fail(error, "missing render targets"); }
     }
     if (op.code != kNvnOpDraw) { return validate_render(batch, work, state, op, 0, error); }
@@ -365,6 +385,7 @@ void Batch::reset() noexcept {
     present.clear();
     display_upload = {};
     rendered.clear();
+    prof_memo_hit = prof_memo_miss = 0;
     ++render_rev;
     error.clear();
 }
@@ -396,6 +417,11 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
         if (compact.code == kNvnOpBindBuffer && compact.work_index == kNoWorkIndex) {
             apply_buffer(state, compact_binding(compact));
+            continue;
+        }
+        InlineStateOp small;
+        if (small.decode(compact)) {
+            apply_inline(state, small);
             continue;
         }
         compact.expand(stream, op);

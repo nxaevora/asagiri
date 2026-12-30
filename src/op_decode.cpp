@@ -1284,6 +1284,16 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     return false;
 }
 
+SetRaster CompactOp::raster() const noexcept {
+    SetRaster value{};
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    value.values.which = value.which = read_u32(p);
+    for (unsigned i = 0; i < kRasterWordCount; ++i) { value.w[i] = read_u32(p + 4 + i * 4); }
+    EntryError err;
+    decode_set_raster_values(p + kLegacySetRasterBytes, value.which, value.values, err);
+    return value;
+}
+
 void CompactOp::expand(const DecodedStream& stream, DecodedOp& out) const noexcept {
     out.code = code;
     out.offset = offset;
@@ -1293,11 +1303,7 @@ void CompactOp::expand(const DecodedStream& stream, DecodedOp& out) const noexce
             std::memcpy(static_cast<void*>(&value), data, sizeof(data));
             value.has_native = flags != 0;
         } else if constexpr (std::is_same_v<T, SetRaster>) {
-            const auto* p = reinterpret_cast<const uint8_t*>(data);
-            value.values.which = value.which = read_u32(p);
-            for (unsigned i = 0; i < kRasterWordCount; ++i) { value.w[i] = read_u32(p + 4 + i * 4); }
-            EntryError err;
-            decode_set_raster_values(p + kLegacySetRasterBytes, value.which, value.values, err);
+            value = raster();
         } else if constexpr (sizeof(T) <= sizeof(data)) {
             std::memcpy(static_cast<void*>(&value), data, sizeof(T));
         } else {

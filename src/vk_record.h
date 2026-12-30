@@ -247,6 +247,14 @@ struct VkRecordResult {
 };
 
 // Checks the submission path without emitting commands or changing recording state.
+struct InlineStateOp {
+    uint32_t code;
+    std::variant<asagiri_op::BindTexture, asagiri_op::Viewport, asagiri_op::Scissor, asagiri_op::Stencil,
+                 asagiri_op::BlendColor, asagiri_op::AlphaRef, asagiri_op::DepthRange, asagiri_op::SetRaster> value;
+    bool decode(const asagiri_op::CompactOp& compact);
+};
+VkRecordResult validate_inline(const VkCommandFns&, const InlineStateOp&);
+void apply_inline(VkRecordState&, const InlineStateOp&);
 VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagiri_op::DecodedOp& op);
 
 // Records decoded ops into context.command_buffer. On error, logs one line and leaves state and the command buffer

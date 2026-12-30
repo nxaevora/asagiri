@@ -253,7 +253,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     auto changed = [&](Span span) {
         return span.size && batch.plan.owned.overlaps_gpu_written(span.address, span.size);
     };
-    if (cached.valid && !batch.was_rendered(cached.sample.tic.gva) && !batch.was_rendered(cached.image.address) &&
+    if (cached.valid && cached.tex_gen == submit_tex_init_.generation() &&
         (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {
         cached.writes = writes;
         sample = cached.sample;
@@ -262,7 +262,11 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     cached.tic = cached.tsc = cached.image = {};
     auto remember = [&] {
         sample.classify(memory_.d24s8_supported());
+        cached.tex_gen = submit_tex_init_.generation();
+        cached.cache_id = batch.samples.issue_id();
+        sample.cache_id = sample.upload ? 0 : cached.cache_id;
         cached.sample = sample;
+        cached.sample.cache_id = cached.cache_id;
         // The first use owns the transfer. Later lookups only need the view.
         cached.sample.upload.reset();
         cached.writes = writes;

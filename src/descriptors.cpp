@@ -240,10 +240,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         out = batch.zero_cb;
         return true;
     };
+    const auto base_v = draw && draw->kind >= asagiri_vk::kDrawKindBaseVertex ? draw->base_vertex : 0u;
+    const auto base_i = draw && asagiri_vk::instanced(*draw) ? draw->base_instance : 0u;
     auto zero_driver = [&] {
         const auto& b = state.bindings;
         if (!draw) { return !b.ssbo_mask[5] && !b.ubo_mask[5]; }
-        if (draw->base_vertex || draw->base_instance) { return false; }
+        if (base_v || base_i) { return false; }
         for (unsigned i = 0; i < 5; ++i) { if (b.ssbo_mask[i]) { return false; } }
         return true;
     };
@@ -259,6 +261,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (meta.uses_bank2) { key[words++] = b.cb2_rev[stage]; }
         if (meta.uses_tex) {
             key[words++] = batch.render_rev;
+            key[words++] = submit_tex_init_.generation();
             key[words++] = b.texture_pool.pool;
             key[words++] = b.sampler_pool.pool;
             key[words++] = (uint64_t(b.texture_pool.generation) << 32) | b.sampler_pool.generation;
@@ -274,14 +277,31 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         pack(meta.ssbo_mask, b.ssbo[stage]);
         uint64_t hash = 0;
         for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
-        cached = &batch.prep_cache.stage_memo[stage][hash >> 60];
+        cached = &batch.prep_cache.stage_memo[stage][hash >> 58];
         if (cached->id && std::equal(key.begin(), key.begin() + words, cached->key.begin())) {
+            if (batch.plan.profile) { ++batch.prof_memo_hit; }
             pass.descriptors = cached->descriptors;
             pass.interface_key = cached->interface_key;
             pass.memo_id = cached->id;
             return true;
         }
     }
+    if (batch.plan.profile) { ++batch.prof_memo_miss; }
+    auto& driver = batch.prep_cache.driver_cb;
+    auto driver_matches = [&](uint32_t bytes) {
+        if (!driver.slice.valid() || driver.slice.size < bytes || driver.base_v != base_v ||
+            driver.base_i != base_i) { return false; }
+        const auto& b = state.bindings;
+        for (unsigned i = 0; i < 5; ++i) {
+            if (driver.mask[i] != b.ssbo_mask[i]) { return false; }
+            for (unsigned mask = driver.mask[i]; mask; mask &= mask - 1) {
+                const auto j = std::countr_zero(mask);
+                const auto& a = driver.slots[i][j];
+                if (a.addr != b.ssbo[i][j].addr || a.size != b.ssbo[i][j].size) { return false; }
+            }
+        }
+        return true;
+    };
     auto bank_span = [&](uint32_t bank) -> Span {
         if (bank == 1 && program.stage_cb_offset[stage] &&
             program.shader_base <= UINT64_MAX - program.stage_cb_offset[stage]) {
@@ -343,6 +363,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                     dst.host = host_info(slice, bytes);
                     continue;
                 }
+                if (!bank && draw && driver_matches(bytes)) {
+                    dst.host = host_info(driver.slice, bytes);
+                    continue;
+                }
                 if (bank == 2 && memo.cb2.valid() && memo.cb2_rev == state.bindings.cb2_rev[stage] &&
                     memo.cb2.size >= bytes) {
                     dst.host = host_info(memo.cb2, bytes);
@@ -358,7 +382,16 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                     if (bytes > copy) { std::memset(slice.mapped + copy, 0, bytes - copy); }
                 } else {
                     if (!allocate(bytes, slice)) { return false; }
-                    if (bank == 0) { driver_constants(state, draw, slice.mapped, bytes); }
+                    if (bank == 0) {
+                        driver_constants(state, draw, slice.mapped, bytes);
+                        if (draw) {
+                            driver.slice = slice;
+                            driver.base_v = base_v;
+                            driver.base_i = base_i;
+                            std::memcpy(driver.mask, state.bindings.ssbo_mask, sizeof(driver.mask));
+                            std::memcpy(driver.slots, state.bindings.ssbo, sizeof(driver.slots));
+                        }
+                    }
                 }
                 dst.host = host_info(slice, bytes);
             }

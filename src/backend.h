@@ -44,6 +44,7 @@ struct UploadLevel {
 };
 
 struct Sample {
+    uint32_t cache_id = 0;
     asagiri_tex::DecodedTic tic;
     asagiri_tex::SamplerKey sampler;
     VkImageViewType type{};
@@ -63,17 +64,22 @@ public:
     };
     struct Entry {
         Key key{};
+        uint64_t tex_gen = 0;
+        uint32_t cache_id = 0;
         Sample sample;
         Span tic, tsc, image;
         size_t writes = 0;
         bool valid = false;
     };
     Entry& lookup(Key key);
+    uint32_t max_id() const noexcept { return next_id_; }
+    uint32_t issue_id() noexcept { return next_id_ == UINT32_MAX ? 0 : ++next_id_; }
     void clear() noexcept {
         std::fill(slots_.begin(), slots_.end(), Entry{});
-        used_ = 0;
+        used_ = next_id_ = 0;
     }
 private:
+    uint32_t next_id_ = 0;
     std::vector<Entry> slots_;
     size_t used_ = 0;
     Entry& locate(Key key);
@@ -143,15 +149,23 @@ class DescriptorPoolArena;
 
 struct StageMemo {
     // Shader, write count, CB2 revision, render revision, pools and 31 address/size pairs.
-    using Key = std::array<uint64_t, 7 + 2 * (15 + 16)>;
+    using Key = std::array<uint64_t, 8 + 2 * (15 + 16)>;
     Key key{};
     Slice<Descriptor> descriptors;
     asagiri_vk::InterfaceKey interface_key;
     uint32_t id = 0;
 };
 
+bool same_framebuffer(const asagiri_vk::FramebufferKey&, const asagiri_vk::FramebufferKey&);
+
 struct PrepareCache {
-    StageMemo stage_memo[2][16];
+    StageMemo stage_memo[2][64];
+    struct DriverCbCache {
+        uint32_t base_v = 0, base_i = 0;
+        uint16_t mask[5]{};
+        asagiri_vk::HotBufferSlot slots[5][16]{};
+        StagingSlice slice;
+    } driver_cb;
     uint32_t next_memo_id = 0;
     struct Program {
         asagiri_vk::ProgramBinding binding{};
@@ -160,7 +174,7 @@ struct PrepareCache {
         uint32_t cb2_rev = 0;
         StagingSlice cb2;
     } programs[asagiri_op::kMaxProgramStages];
-    bool fb_valid = false, fb_discard = false;
+    bool fb_has_any = false, fb_valid = false, fb_discard = false;
     uint64_t tex_gen = 0, fb_serial = 0;
     asagiri_vk::FramebufferKey fb_key{};
     asagiri_vk::RenderTargets targets{};
@@ -217,11 +231,11 @@ struct Batch {
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
+    uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;
     void mark_rendered(uint64_t address) {
-        ++render_rev;
         auto it = std::lower_bound(rendered.begin(), rendered.end(), address);
-        if (it == rendered.end() || *it != address) { rendered.insert(it, address); }
+        if (it == rendered.end() || *it != address) { rendered.insert(it, address); ++render_rev; }
     }
     bool was_rendered(uint64_t address) const {
         return std::binary_search(rendered.begin(), rendered.end(), address);

@@ -265,7 +265,7 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
     return true;
 }
 
-static bool same_framebuffer(const asagiri_vk::FramebufferKey& a, const asagiri_vk::FramebufferKey& b) {
+bool same_framebuffer(const asagiri_vk::FramebufferKey& a, const asagiri_vk::FramebufferKey& b) {
     auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
         return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
                (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));

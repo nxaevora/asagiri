@@ -520,6 +520,7 @@ struct alignas(8) CompactOp {
         std::byte data[48];
     };
     CompactOp() noexcept : data{} {}
+    SetRaster raster() const noexcept;
     void expand(const DecodedStream& stream, DecodedOp& out) const noexcept;
 };
 static_assert(sizeof(CompactOp) == 64 && alignof(CompactOp) == 8);

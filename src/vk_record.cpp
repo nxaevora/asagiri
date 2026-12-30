@@ -103,14 +103,14 @@ bool require_function(Function function, const char* name, VkRecordResultCode& c
 }
 
 template <typename Value>
-bool require_value(const DecodedOp& op, VkRecordResultCode& code, std::string& reason) {
+bool require_value(const auto& op, VkRecordResultCode& code, std::string& reason) {
     if (std::holds_alternative<Value>(op.value)) { return true; }
     code = VkRecordResultCode::InvalidArgument;
     reason = "op " + op_label(op.code) + ": decoded value type mismatch";
     return false;
 }
 
-bool invalid_op(const DecodedOp& op, std::string detail, VkRecordResultCode& code, std::string& reason) {
+bool invalid_op(const auto& op, std::string detail, VkRecordResultCode& code, std::string& reason) {
     code = VkRecordResultCode::InvalidArgument;
     reason = "op " + op_label(op.code) + ": " + std::move(detail);
     return false;
@@ -123,7 +123,7 @@ bool valid_stencil_face(uint32_t face) {
 // ABI v3 does not expose support for VK_EXT_depth_range_unrestricted.
 bool valid_depth(float depth) { return depth >= 0.0f && depth <= 1.0f; }
 
-bool validate_viewport(const VkCommandFns& functions, const DecodedOp& op, uint32_t index, VkRecordResultCode& code,
+bool validate_viewport(const VkCommandFns& functions, const auto& op, uint32_t index, VkRecordResultCode& code,
                        std::string& reason) {
     if (index >= kMaxViewports) {
         return invalid_op(op, "viewport index " + std::to_string(index) + " is out of range", code, reason);
@@ -131,29 +131,9 @@ bool validate_viewport(const VkCommandFns& functions, const DecodedOp& op, uint3
     return require_function(functions.set_viewport, "vkCmdSetViewport", code, reason);
 }
 
-bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordResultCode& code,
-                 std::string& reason) {
+bool validate_state(const VkCommandFns& functions, const auto& op, VkRecordResultCode& code,
+                    std::string& reason) {
     switch (op.code) {
-        case kNvnOpSetTexturePool:
-        case kNvnOpSetSamplerPool:
-            return require_value<Pool>(op, code, reason);
-        case kNvnOpBindImage: {
-            if (!require_value<BindImage>(op, code, reason)) { return false; }
-            if (!valid_image_binding(std::get<BindImage>(op.value))) {
-                return invalid_op(op, "image stage or slot range is invalid", code, reason);
-            }
-            return true;
-        }
-        case kNvnOpSetRenderTargets: {
-            if (!require_value<RenderTargets>(op, code, reason)) { return false; }
-            const RenderTargets& value = std::get<RenderTargets>(op.value);
-            if (value.count > kMaxRenderTargets) {
-                return invalid_op(op, "render target count " + std::to_string(value.count) + " is greater than " +
-                                                std::to_string(kMaxRenderTargets),
-                                        code, reason);
-            }
-            return true;
-        }
         case kNvnOpSetViewport:
             if (!require_value<Viewport>(op, code, reason)) { return false; }
             return validate_viewport(functions, op, std::get<Viewport>(op.value).index, code, reason);
@@ -169,19 +149,6 @@ bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordRes
             }
             return require_function(functions.set_scissor, "vkCmdSetScissor", code, reason);
         }
-        case kNvnOpClearColor: {
-            if (!require_value<ClearColor>(op, code, reason)) { return false; }
-            const ClearColor& value = std::get<ClearColor>(op.value);
-            if (value.index >= kMaxRenderTargets) {
-                return invalid_op(op, "clear color index " + std::to_string(value.index) + " is not less than " +
-                                                std::to_string(kMaxRenderTargets),
-                                        code, reason);
-            }
-            return true;
-        }
-        case kNvnOpBarrier:
-            if (!require_value<Barrier>(op, code, reason)) { return false; }
-            return require_function(functions.pipeline_barrier, "vkCmdPipelineBarrier", code, reason);
         case kNvnOpSetStencil: {
             if (!require_value<Stencil>(op, code, reason)) { return false; }
             const Stencil& value = std::get<Stencil>(op.value);
@@ -225,6 +192,59 @@ bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordRes
             }
             return true;
         }
+        case kNvnOpBindTexture:
+            return require_value<BindTexture>(op, code, reason);
+        default: break;
+    }
+    return false;
+}
+
+bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordResultCode& code,
+                 std::string& reason) {
+    switch (op.code) {
+        case kNvnOpBindTexture:
+        case kNvnOpSetViewport:
+        case kNvnOpSetScissor:
+        case kNvnOpSetStencil:
+        case kNvnOpSetBlendColor:
+        case kNvnOpSetAlphaRef:
+        case kNvnOpSetDepthRange:
+        case kNvnOpSetRaster:
+            return validate_state(functions, op, code, reason);
+
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool:
+            return require_value<Pool>(op, code, reason);
+        case kNvnOpBindImage: {
+            if (!require_value<BindImage>(op, code, reason)) { return false; }
+            if (!valid_image_binding(std::get<BindImage>(op.value))) {
+                return invalid_op(op, "image stage or slot range is invalid", code, reason);
+            }
+            return true;
+        }
+        case kNvnOpSetRenderTargets: {
+            if (!require_value<RenderTargets>(op, code, reason)) { return false; }
+            const RenderTargets& value = std::get<RenderTargets>(op.value);
+            if (value.count > kMaxRenderTargets) {
+                return invalid_op(op, "render target count " + std::to_string(value.count) + " is greater than " +
+                                                std::to_string(kMaxRenderTargets),
+                                        code, reason);
+            }
+            return true;
+        }
+        case kNvnOpClearColor: {
+            if (!require_value<ClearColor>(op, code, reason)) { return false; }
+            const ClearColor& value = std::get<ClearColor>(op.value);
+            if (value.index >= kMaxRenderTargets) {
+                return invalid_op(op, "clear color index " + std::to_string(value.index) + " is not less than " +
+                                                std::to_string(kMaxRenderTargets),
+                                        code, reason);
+            }
+            return true;
+        }
+        case kNvnOpBarrier:
+            if (!require_value<Barrier>(op, code, reason)) { return false; }
+            return require_function(functions.pipeline_barrier, "vkCmdPipelineBarrier", code, reason);
         case kNvnOpBindVertexAttrib: {
             if (!require_value<BindVertexAttrib>(op, code, reason)) { return false; }
             const BindVertexAttrib& value = std::get<BindVertexAttrib>(op.value);
@@ -247,8 +267,6 @@ bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordRes
         }
         case kNvnOpBindBuffer:
             return require_value<BindBuffer>(op, code, reason);
-        case kNvnOpBindTexture:
-            return require_value<BindTexture>(op, code, reason);
         case kNvnOpBindProgram:
             return require_value<BindProgram>(op, code, reason);
         case kNvnOpBindState: {
@@ -367,38 +385,8 @@ void merge_raster(RasterValues& dest, const SetRaster& op) {
     }
 }
 
-void apply_op(const VkRecordContext& context, VkRecordState& state, const DecodedOp& op, bool legacy) {
+void apply_state(const VkRecordContext& context, VkRecordState& state, const auto& op, bool legacy) {
     switch (op.code) {
-        case kNvnOpSetTexturePool:
-            state.dirty_mask |= kDirtyDescriptors;
-            state.bindings.texture_pool = std::get<Pool>(op.value);
-            break;
-        case kNvnOpSetSamplerPool:
-            state.dirty_mask |= kDirtyDescriptors;
-            state.bindings.sampler_pool = std::get<Pool>(op.value);
-            break;
-        case kNvnOpBindImage: {
-            state.dirty_mask |= kDirtyDescriptors;
-            const auto& value = std::get<BindImage>(op.value);
-            for (uint32_t i = 0; i < value.count; ++i) {
-                const ImageBinding entry{value.stage, value.first + i, value.plural, value.handle[i]};
-                if (legacy) { store_slot(state.bindings.images, entry); }
-                auto& mask = entry.slot < 32 ? state.bindings.image_bound_mask[value.stage]
-                                              : state.bindings.image_bound_high[value.stage][entry.slot / 32 - 1];
-                mask |= 1u << (entry.slot % 32);
-                ++state.bindings.cb2_rev[value.stage];
-                state.bindings.cb2_words[value.stage][72 + 2 * entry.slot] = static_cast<uint32_t>(entry.handle);
-            }
-            break;
-        }
-        case kNvnOpSetRenderTargets: {
-            state.dirty_mask |= kDirtyTargets;
-            const RenderTargets& value = std::get<RenderTargets>(op.value);
-            state.framebuffer.count = value.count;
-            for (uint32_t i = 0; i < kMaxRenderTargets; ++i) { state.framebuffer.color[i] = value.color[i]; }
-            state.framebuffer.depth = value.depth;
-            break;
-        }
         case kNvnOpSetViewport: {
             state.dirty_mask |= kDirtyDynamicState;
             const Viewport& value = std::get<Viewport>(op.value);
@@ -424,30 +412,6 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             if (context.command_buffer) {
                 context.functions.set_scissor(context.command_buffer, value.index, 1, &scissor);
             }
-            break;
-        }
-        case kNvnOpClearColor: {
-            if (!context.command_buffer) { break; }
-            const ClearColor& value = std::get<ClearColor>(op.value);
-            ClearColorIntent intent;
-            intent.index = value.index;
-            intent.mask = value.mask;
-            for (uint32_t i = 0; i < kColorComponentCount; ++i) {
-                intent.color[i] = bits_to_float(value.color[i]);
-            }
-            state.clear_colors.push_back(intent);
-            break;
-        }
-        case kNvnOpBarrier: {
-            if (!context.command_buffer) { break; }
-            const Barrier& value = std::get<Barrier>(op.value);
-            const BarrierMasks masks = map_barrier_bits(value.bits);
-            VkMemoryBarrier memory_barrier{};
-            memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            memory_barrier.srcAccessMask = masks.src_access;
-            memory_barrier.dstAccessMask = masks.dst_access;
-            context.functions.pipeline_barrier(context.command_buffer, masks.src_stage, masks.dst_stage, 0, 1,
-                                               &memory_barrier, 0, nullptr, 0, nullptr);
             break;
         }
         case kNvnOpSetStencil: {
@@ -503,6 +467,87 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             }
             break;
         }
+        case kNvnOpBindTexture: {
+            state.dirty_mask |= kDirtyDescriptors;
+            const auto& tex = std::get<BindTexture>(op.value);
+            if (legacy) { store_texture_binding(state.bindings, tex); }
+            if (tex.stage < kMaxProgramStages && tex.slot < kMaxBindSlots) {
+                ++state.bindings.cb2_rev[tex.stage];
+                state.bindings.cb2_words[tex.stage][8 + 2 * tex.slot] = static_cast<uint32_t>(tex.handle);
+            }
+            break;
+        }
+        default: break;
+    }
+}
+
+void apply_op(const VkRecordContext& context, VkRecordState& state, const DecodedOp& op, bool legacy) {
+    switch (op.code) {
+        case kNvnOpBindTexture:
+        case kNvnOpSetViewport:
+        case kNvnOpSetScissor:
+        case kNvnOpSetStencil:
+        case kNvnOpSetBlendColor:
+        case kNvnOpSetAlphaRef:
+        case kNvnOpSetDepthRange:
+        case kNvnOpSetRaster:
+            apply_state(context, state, op, legacy);
+            break;
+
+        case kNvnOpSetTexturePool:
+            state.dirty_mask |= kDirtyDescriptors;
+            state.bindings.texture_pool = std::get<Pool>(op.value);
+            break;
+        case kNvnOpSetSamplerPool:
+            state.dirty_mask |= kDirtyDescriptors;
+            state.bindings.sampler_pool = std::get<Pool>(op.value);
+            break;
+        case kNvnOpBindImage: {
+            state.dirty_mask |= kDirtyDescriptors;
+            const auto& value = std::get<BindImage>(op.value);
+            for (uint32_t i = 0; i < value.count; ++i) {
+                const ImageBinding entry{value.stage, value.first + i, value.plural, value.handle[i]};
+                if (legacy) { store_slot(state.bindings.images, entry); }
+                auto& mask = entry.slot < 32 ? state.bindings.image_bound_mask[value.stage]
+                                              : state.bindings.image_bound_high[value.stage][entry.slot / 32 - 1];
+                mask |= 1u << (entry.slot % 32);
+                ++state.bindings.cb2_rev[value.stage];
+                state.bindings.cb2_words[value.stage][72 + 2 * entry.slot] = static_cast<uint32_t>(entry.handle);
+            }
+            break;
+        }
+        case kNvnOpSetRenderTargets: {
+            state.dirty_mask |= kDirtyTargets;
+            const RenderTargets& value = std::get<RenderTargets>(op.value);
+            state.framebuffer.count = value.count;
+            for (uint32_t i = 0; i < kMaxRenderTargets; ++i) { state.framebuffer.color[i] = value.color[i]; }
+            state.framebuffer.depth = value.depth;
+            break;
+        }
+        case kNvnOpClearColor: {
+            if (!context.command_buffer) { break; }
+            const ClearColor& value = std::get<ClearColor>(op.value);
+            ClearColorIntent intent;
+            intent.index = value.index;
+            intent.mask = value.mask;
+            for (uint32_t i = 0; i < kColorComponentCount; ++i) {
+                intent.color[i] = bits_to_float(value.color[i]);
+            }
+            state.clear_colors.push_back(intent);
+            break;
+        }
+        case kNvnOpBarrier: {
+            if (!context.command_buffer) { break; }
+            const Barrier& value = std::get<Barrier>(op.value);
+            const BarrierMasks masks = map_barrier_bits(value.bits);
+            VkMemoryBarrier memory_barrier{};
+            memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            memory_barrier.srcAccessMask = masks.src_access;
+            memory_barrier.dstAccessMask = masks.dst_access;
+            context.functions.pipeline_barrier(context.command_buffer, masks.src_stage, masks.dst_stage, 0, 1,
+                                               &memory_barrier, 0, nullptr, 0, nullptr);
+            break;
+        }
         case kNvnOpBindVertexAttrib: {
             state.dirty_mask |= kDirtyVertexLayout;
             const BindVertexAttrib& value = std::get<BindVertexAttrib>(op.value);
@@ -526,16 +571,6 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             const auto& b = std::get<BindBuffer>(op.value);
             apply_buffer(state, b);
             if (legacy) { store_buffer_binding(state.bindings, b); }
-            break;
-        }
-        case kNvnOpBindTexture: {
-            state.dirty_mask |= kDirtyDescriptors;
-            const auto& tex = std::get<BindTexture>(op.value);
-            if (legacy) { store_texture_binding(state.bindings, tex); }
-            if (tex.stage < kMaxProgramStages && tex.slot < kMaxBindSlots) {
-                ++state.bindings.cb2_rev[tex.stage];
-                state.bindings.cb2_words[tex.stage][8 + 2 * tex.slot] = static_cast<uint32_t>(tex.handle);
-            }
             break;
         }
         case kNvnOpBindProgram:
@@ -633,18 +668,7 @@ void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op) {
     apply_op({}, state, op, false);
 }
 
-VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagiri_op::DecodedOp& op) {
-    // Tests exercise draws and collect clear intents. Submission requires actual attachments and pipelines.
-    if (op.code == kNvnOpDraw || op.code == kNvnOpClearColor || op.code == kNvnOpClearDepthStencil) {
-        return {VkRecordResultCode::UnsupportedOp, "unsupported op " + op_label(op.code)};
-    }
-    VkRecordResult result;
-    if (!validate_op(functions, op, result.code, result.error)) {
-        if (result.code == VkRecordResultCode::MissingFunction) {
-            result.error = op_label(op.code) + ": " + result.error;
-        }
-        return result;
-    }
+static VkRecordResult validate_extents(const auto& op) {
     auto invalid = [&](const char* reason) {
         return VkRecordResult{VkRecordResultCode::InvalidArgument, op_label(op.code) + ": " + reason};
     };
@@ -684,7 +708,58 @@ VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagi
         }
         default: break;
     }
-    return result;
+    return {};
+}
+
+bool InlineStateOp::decode(const CompactOp& compact) {
+    if (compact.flags) { return false; }
+    code = compact.code;
+    auto unpack = [&](auto& v) {
+        static_assert(sizeof(v) <= sizeof(compact.data));
+        std::memcpy(&v, compact.data, sizeof(v));
+        return true;
+    };
+    switch (code) {
+        case kNvnOpBindTexture: return unpack(value.emplace<BindTexture>());
+        case kNvnOpSetViewport: return unpack(value.emplace<Viewport>());
+        case kNvnOpSetScissor: return unpack(value.emplace<Scissor>());
+        case kNvnOpSetStencil: return unpack(value.emplace<Stencil>());
+        case kNvnOpSetBlendColor: return unpack(value.emplace<BlendColor>());
+        case kNvnOpSetAlphaRef: return unpack(value.emplace<AlphaRef>());
+        case kNvnOpSetDepthRange: return unpack(value.emplace<DepthRange>());
+        case kNvnOpSetRaster: value = compact.raster(); return true;
+        default: return false;
+    }
+}
+
+VkRecordResult validate_inline(const VkCommandFns& functions, const InlineStateOp& op) {
+    VkRecordResult result;
+    if (!validate_state(functions, op, result.code, result.error)) {
+        if (result.code == VkRecordResultCode::MissingFunction) {
+            result.error = op_label(op.code) + ": " + result.error;
+        }
+        return result;
+    }
+    return validate_extents(op);
+}
+
+void apply_inline(VkRecordState& state, const InlineStateOp& op) {
+    apply_state({}, state, op, false);
+}
+
+VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagiri_op::DecodedOp& op) {
+    // Tests exercise draws and collect clear intents. Submission requires actual attachments and pipelines.
+    if (op.code == kNvnOpDraw || op.code == kNvnOpClearColor || op.code == kNvnOpClearDepthStencil) {
+        return {VkRecordResultCode::UnsupportedOp, "unsupported op " + op_label(op.code)};
+    }
+    VkRecordResult result;
+    if (!validate_op(functions, op, result.code, result.error)) {
+        if (result.code == VkRecordResultCode::MissingFunction) {
+            result.error = op_label(op.code) + ": " + result.error;
+        }
+        return result;
+    }
+    return validate_extents(op);
 }
 
 VkRecordResult record_command_list(const VkRecordContext& context, VkRecordState& state,

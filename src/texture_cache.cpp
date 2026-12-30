@@ -376,8 +376,8 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& 
         for (auto it = by_gva_.lower_bound(desc.address); it != by_gva_.end() && it->first == desc.address;) {
             if (it->second.image == image) { break; }
             it = by_gva_.erase(it);
-            ++generation_;
         }
+        ++generation_;
     }
     return image;
 }
