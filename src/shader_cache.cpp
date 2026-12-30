@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+
+#include "shader_cache.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace asagiri_vk {
+namespace {
+
+constexpr uint32_t kCompute = 5;
+constexpr uint32_t kSets[] = {0, 1, 4, 2, 3, 0};
+constexpr VkShaderStageFlagBits kStages[] = {
+    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+    VK_SHADER_STAGE_COMPUTE_BIT,
+};
+
+// The translator's SNX_VKB_* slots. Only indexed texture tables share a binding.
+constexpr uint32_t kSsbo = 18, kTex = 34, kImg = 98, kRs = 106, kFmt = 107, kSmap = 108;
+constexpr uint32_t kImgBuf = 109, kTexArray = 117, kTexFuncs = 118, kTexDepth = 119, kTexMap = 120;
+constexpr uint32_t kSharedBinding = 1u << 22;
+constexpr uint32_t kIndexedTables = 10;
+constexpr uint32_t kEntryLimit = 128;
+
+bool valid_binding(const asagiri_binding_entry& entry, uint32_t stage) {
+    const auto id = entry.binding;
+    const auto type = entry.descriptor_type;
+    if (entry.descriptor_count != ((id == kTexArray || id == kTexDepth) ? 256u : 1u)) { return false; }
+    switch (entry.kind) {
+    case ASAGIRI_BINDING_CB:
+        return id < kSsbo && type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && entry.source_bank == id &&
+               entry.source_offset <= 65536;
+    case ASAGIRI_BINDING_SSBO:
+        return id >= kSsbo && id < kTex && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+               entry.source_bank < kSsbo && entry.aux_bank <= 1 && entry.aux_flags <= 1;
+    case ASAGIRI_BINDING_TEX:
+        return ((id >= kTex && id < kImg) || id == kTexArray) && type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    case ASAGIRI_BINDING_IMG:
+        return (id >= kImg && id < kRs && type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ||
+               (id >= kImgBuf && id < kTexArray && type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+    case ASAGIRI_BINDING_AUX:
+        if (id == kSmap) { return stage != kCompute && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; }
+        if (id == kTexDepth) { return type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; }
+        return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+               ((id == kRs && stage == 1) || (id == kFmt && stage == kCompute) || id == kTexFuncs || id == kTexMap);
+    default:
+        return false;
+    }
+}
+
+bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
+    if (raw.size != sizeof(raw) || raw.version != ASAGIRI_INTERFACE_VERSION ||
+        !raw.spirv_words || raw.spirv_word_count < 5 || raw.spirv_word_count > shader.spirv.max_size() ||
+        raw.spirv_words[0] != 0x07230203u || !raw.binding_layout ||
+        raw.binding_layout_size < sizeof(asagiri_binding_layout)) {
+        return false;
+    }
+    auto& meta = shader.bindings;
+    auto& h = meta.header;
+    std::memcpy(&h, raw.binding_layout, sizeof(h));
+    if (h.size != sizeof(h) || h.version != ASAGIRI_INTERFACE_VERSION || h.stage != shader.key.stage ||
+        h.descriptor_set != kSets[h.stage] || h.entry_size != sizeof(asagiri_binding_entry) ||
+        h.entry_count > kEntryLimit || raw.binding_layout_size != sizeof(h) + h.entry_count * h.entry_size) {
+        return false;
+    }
+    if (h.entry_count) {
+        meta.entries.resize(h.entry_count);
+        std::memcpy(meta.entries.data(), static_cast<const uint8_t*>(raw.binding_layout) + sizeof(h),
+                    h.entry_count * h.entry_size);
+    }
+    bool seen[kTexMap + 1]{};
+    for (const auto& e : meta.entries) {
+        if (!valid_binding(e, h.stage)) { return false; }
+        const bool shared = (e.aux_flags & kSharedBinding) != 0;
+        if (shared != seen[e.binding] || (shared && e.binding != kTexArray)) { return false; }
+        seen[e.binding] = true;
+        if (e.binding == kTexArray) {
+            if (meta.indexed_tables.size() == kIndexedTables) { return false; }
+            meta.indexed_tables.push_back(e);
+        }
+    }
+    shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
+    shader.stage = kStages[h.stage];
+    return true;
+}
+
+bool fail(std::string& error, const char* reason) {
+    error = reason;
+    return false;
+}
+
+} // namespace
+
+void ShaderCache::init(VkDevice device, const VulkanLoader* loader) {
+    device_ = device;
+    loader_ = loader;
+}
+
+bool ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out,
+                          std::string& error) {
+    auto reject = [&](const char* reason) {
+        error = std::string(reason) + " program=" + std::to_string(key.program) +
+                " generation=" + std::to_string(key.generation) + " stage=" + std::to_string(key.stage);
+        return false;
+    };
+    if (out.contains(key)) { return true; }
+    if (!key.program || !key.generation || key.generation > UINT32_MAX || key.stage > kCompute ||
+        !callbacks.shader_get) {
+        return reject("Invalid shader key or missing shader_get");
+    }
+    std::unique_lock lock(mutex_);
+    if (auto it = live_.find(key); it != live_.end()) {
+        if (it->second->spirv.empty()) { return reject("Concurrent shader_get"); }
+        out.emplace(key, it->second);
+        return true;
+    }
+
+    // Reserve a slot before calling into the engine without the mutex. An object removal
+    // erases it before freeing the borrowed words, so check its identity before reading.
+    auto shader = std::make_shared<CachedShader>();
+    shader->key = key;
+    live_.emplace(key, shader);
+    lock.unlock();
+    asagiri_shader raw{};
+    raw.size = sizeof(raw);
+    raw.version = ASAGIRI_INTERFACE_VERSION;
+    const auto result = callbacks.shader_get(user, key.program, key.generation, key.stage, &raw);
+    lock.lock();
+    const auto it = live_.find(key);
+    if (it == live_.end() || it->second != shader) { return reject("Program changed during shader_get"); }
+    auto node = live_.extract(it);
+    if (result != ASAGIRI_RESULT_OK) { return reject("shader_get failed"); }
+    if (!copy_shader(raw, *shader)) { return reject("Invalid SPIR-V or binding layout"); }
+    live_.insert(std::move(node));
+    out.emplace(key, shader);
+    return true;
+}
+
+void ShaderCache::notify(const asagiri_object_event& event) {
+    if (event.kind != ASAGIRI_OBJECT_PROGRAM) { return; }
+    std::lock_guard lock(mutex_);
+    auto it = live_.lower_bound({event.address});
+    while (it != live_.end() && it->first.program == event.address) { it = live_.erase(it); }
+}
+
+bool ShaderCache::get_set_layout(const CachedShader* shader, VkDescriptorSetLayout& out, std::string& error) {
+    SetKey key;
+    if (shader && !shader->bindings.entries.empty()) {
+        key.stages = shader->stage;
+        for (const auto& e : shader->bindings.entries) {
+            if (e.aux_flags & kSharedBinding) { continue; }
+            key.bindings.push_back({e.binding, static_cast<VkDescriptorType>(e.descriptor_type), e.descriptor_count});
+        }
+        std::sort(key.bindings.begin(), key.bindings.end());
+    }
+    if (auto it = set_layouts_.find(key); it != set_layouts_.end()) {
+        out = it->second;
+        return true;
+    }
+    std::vector<VkDescriptorSetLayoutBinding> bindings;
+    bindings.reserve(key.bindings.size());
+    for (auto b : key.bindings) { bindings.push_back({b.binding, b.type, b.count, key.stages, nullptr}); }
+    VkDescriptorSetLayoutCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    info.bindingCount = static_cast<uint32_t>(bindings.size());
+    info.pBindings = bindings.data();
+    auto it = set_layouts_.emplace(std::move(key), VK_NULL_HANDLE).first;
+    if (loader_->createDescriptorSetLayout(device_, &info, nullptr, &it->second) != VK_SUCCESS) {
+        set_layouts_.erase(it);
+        return fail(error, "vkCreateDescriptorSetLayout failed");
+    }
+    out = it->second;
+    return true;
+}
+
+bool ShaderCache::materialize(const ShaderRef& shader, std::string& error) {
+    if (!shader || shader->spirv.empty() || !loader_ || !device_) { return fail(error, "Shader unavailable"); }
+    if (shader->module) { return true; }
+    if (!get_set_layout(shader.get(), shader->set_layout, error)) { return false; }
+    VkShaderModuleCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    info.codeSize = shader->spirv.size() * sizeof(uint32_t);
+    info.pCode = shader->spirv.data();
+    modules_.push_back(shader);
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (loader_->createShaderModule(device_, &info, nullptr, &module) != VK_SUCCESS) {
+        modules_.pop_back();
+        return fail(error, "vkCreateShaderModule failed");
+    }
+    shader->module = module;
+    return true;
+}
+
+bool ShaderCache::get_pipeline_layout(const LayoutKey& key, VkPipelineLayout& out, std::string& error) {
+    auto [it, inserted] = pipeline_layouts_.try_emplace(key, VK_NULL_HANDLE);
+    if (inserted) {
+        VkPushConstantRange push{kGraphicsPushStages, 0, sizeof(ScarletPushConstants)};
+        VkPipelineLayoutCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        info.setLayoutCount = key.count;
+        info.pSetLayouts = key.sets.data();
+        if (key.count != 1) { // Only graphics pipelines consume the translator's push constants.
+            info.pushConstantRangeCount = 1;
+            info.pPushConstantRanges = &push;
+        }
+        if (loader_->createPipelineLayout(device_, &info, nullptr, &it->second) != VK_SUCCESS) {
+            pipeline_layouts_.erase(it);
+            return fail(error, "vkCreatePipelineLayout failed");
+        }
+    }
+    out = it->second;
+    return true;
+}
+
+bool ShaderCache::graphics_layout(const GraphicsShaders& shaders, VkPipelineLayout& out, std::string& error) {
+    out = VK_NULL_HANDLE;
+    if (!shaders[0]) { return fail(error, "Missing vertex shader"); }
+    LayoutKey key;
+    key.count = shaders[2] || shaders[3] || shaders[4] ? 5 : 2;
+    for (uint32_t i = 0; i < key.count; ++i) {
+        const auto& shader = shaders[i];
+        auto& set = key.sets[kSets[i]];
+        if (!shader) {
+            if (!get_set_layout(nullptr, set, error)) { return false; }
+        } else {
+            if (shader->key.stage != i) { return fail(error, "Mismatched graphics shader stage"); }
+            if (!materialize(shader, error)) { return false; }
+            set = shader->set_layout;
+        }
+    }
+    return get_pipeline_layout(key, out, error);
+}
+
+bool ShaderCache::compute_pipeline(const ShaderRef& shader, VkPipelineLayout& layout, VkPipeline& pipeline,
+                                   std::string& error) {
+    layout = VK_NULL_HANDLE;
+    pipeline = VK_NULL_HANDLE;
+    if (!shader || shader->key.stage != kCompute) { return fail(error, "Missing compute shader"); }
+    if (!materialize(shader, error)) { return false; }
+    LayoutKey key{1, {shader->set_layout}};
+    if (!get_pipeline_layout(key, layout, error)) { return false; }
+    if (!shader->compute) {
+        VkComputePipelineCreateInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.stage.pName = "main";
+        info.stage.module = shader->module;
+        info.layout = layout;
+        VkPipeline result = VK_NULL_HANDLE;
+        if (loader_->createComputePipelines(device_, VK_NULL_HANDLE, 1, &info, nullptr, &result) != VK_SUCCESS) {
+            if (result) { loader_->destroyPipeline(device_, result, nullptr); }
+            return fail(error, "vkCreateComputePipelines failed");
+        }
+        shader->compute = result;
+    }
+    pipeline = shader->compute;
+    return true;
+}
+
+void ShaderCache::destroy_module(CachedShader& shader) {
+    if (shader.compute) { loader_->destroyPipeline(device_, shader.compute, nullptr); }
+    loader_->destroyShaderModule(device_, shader.module, nullptr);
+    shader.compute = VK_NULL_HANDLE;
+    shader.module = VK_NULL_HANDLE;
+    shader.set_layout = VK_NULL_HANDLE;
+}
+
+void ShaderCache::collect() {
+    // Only this worker owns modules_. An evicted shader with no snapshot pins can now retire.
+    std::erase_if(modules_, [this](const auto& shader) {
+        if (shader.use_count() != 1) { return false; }
+        destroy_module(*shader);
+        return true;
+    });
+}
+
+void ShaderCache::shutdown() {
+    for (auto& module : modules_) { destroy_module(*module); }
+    modules_.clear();
+    live_.clear();
+    for (auto& [key, layout] : pipeline_layouts_) { loader_->destroyPipelineLayout(device_, layout, nullptr); }
+    pipeline_layouts_.clear();
+    for (auto& [key, layout] : set_layouts_) { loader_->destroyDescriptorSetLayout(device_, layout, nullptr); }
+    set_layouts_.clear();
+    device_ = VK_NULL_HANDLE;
+    loader_ = nullptr;
+}
+
+ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw) {
+    ScarletPushConstants pc{};
+    if (draw.kind == 1 || draw.kind == 4) { pc.base_instance = draw.base_instance; }
+    pc.depth_mode_fix = pipeline.depth_range_mode == 1 ? 0.0f : 1.0f;
+    const uint32_t fn = pipeline.has_bind_state[0] ? pipeline.bind_state[0].alpha_test : 8u;
+    pc.alpha_test_enable = fn == 8 || fn == 0x207 ? 0.0f : 1.0f;
+    if (fn >= 0x200 && fn <= 0x207) {
+        pc.alpha_test_func = static_cast<float>(fn - 0x200);
+    } else {
+        pc.alpha_test_func = static_cast<float>(fn >= 1 && fn <= 8 ? fn - 1 : 7);
+    }
+    pc.alpha_ref = pipeline.alpha_ref;
+    return pc;
+}
+
+void push_constants(const VulkanLoader& loader, VkCommandBuffer cb, VkPipelineLayout layout, const PipelineKey& pipeline,
+                    const asagiri_op::Draw& draw, PushState& state) {
+    const auto pc = make_push_constants(pipeline, draw);
+    if (state.valid && state.layout == layout && std::memcmp(&pc, &state.constants, sizeof(pc)) == 0) { return; }
+    loader.cmdPushConstants(cb, layout, kGraphicsPushStages, 0, sizeof(pc), &pc);
+    state = {layout, pc, true};
+}
+
+} // namespace asagiri_vk

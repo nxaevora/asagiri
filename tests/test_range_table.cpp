@@ -136,6 +136,7 @@ struct LoaderRecorder {
     VkResult end_result = VK_SUCCESS;
     VkResult reset_fences_result = VK_SUCCESS;
     VkResult invalidate_result = VK_SUCCESS;
+    uint32_t memory_type_bits = UINT32_MAX;
     uint64_t next_pool = 1;
     uint64_t next_command_buffer = 1;
     uint64_t next_fence = 1;
@@ -292,7 +293,7 @@ void VKAPI_CALL fake_get_buffer_memory_requirements(VkDevice, VkBuffer buffer,
     if (it != g_loader_state.buffer_sizes.end()) { size = it->second; }
     out_requirements->size = size;
     out_requirements->alignment = 1;
-    out_requirements->memoryTypeBits = 0xFFFFFFFFu;
+    out_requirements->memoryTypeBits = g_loader_state.memory_type_bits;
 }
 
 VkResult VKAPI_CALL fake_allocate_memory(VkDevice, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks*,
@@ -427,6 +428,7 @@ void reset_loader(VkResult wait_result = VK_SUCCESS) {
     g_loader_state.end_result = VK_SUCCESS;
     g_loader_state.reset_fences_result = VK_SUCCESS;
     g_loader_state.invalidate_result = VK_SUCCESS;
+    g_loader_state.memory_type_bits = UINT32_MAX;
     g_loader_state.viewports.clear();
     g_loader_state.copies.clear();
     g_loader_state.barriers.clear();
@@ -913,7 +915,7 @@ void test_submission_snapshots() {
         std::lock_guard<std::mutex> lock(g_loader_state.mutex);
         const auto& calls = g_loader_state.viewports;
         expect_true("recorder combines NVN state across lists", calls.size() == 1 && calls[0].width == 1280.0f &&
-                    calls[0].height == 720.0f && calls[0].minDepth == 0.25f && calls[0].maxDepth == 0.75f);
+                    calls[0].height == -720.0f && calls[0].minDepth == 0.25f && calls[0].maxDepth == 0.75f);
         g_loader_state.waited_fences.clear();
         g_loader_state.pause_first_wait = true;
     }
@@ -936,11 +938,17 @@ void test_submission_snapshots() {
     expect_result("reject noncanonical present name", asagiri_submission_submit(instance, &present, &reason),
                   ASAGIRI_RESULT_UNSUPPORTED);
     name[8] = '0';
-    expect_result("target-only present after flush", asagiri_submission_submit(instance, &present, &reason),
+    // This mock has no Vulkan image commands. Exercise lease and target-only copies on the real device fixture.
+    const uint32_t rebind[4 + 128] = {asagiri_op::kNvnOpSetRenderTargets, 512, 512, 0, 1, 0, 0x1234, 0, 7};
+    const asagiri_command_list keep{sizeof(keep), ASAGIRI_INTERFACE_VERSION, rebind, sizeof(rebind)};
+    present.target_count = 0;
+    present.command_lists = &keep;
+    present.command_list_count = 1;
+    expect_result("rebind after flush", asagiri_submission_submit(instance, &present, &reason),
                   ASAGIRI_RESULT_OK);
     {
         std::unique_lock<std::mutex> lock(g_loader_state.mutex);
-        expect_true("target-only submission waiting for completion",
+        expect_true("rebind submission waiting for completion",
                     g_loader_state.wait_cv.wait_for(lock, kCallbackTimeout, [] {
                         return !g_loader_state.waited_fences.empty();
                     }));
@@ -954,7 +962,7 @@ void test_submission_snapshots() {
     if (probe.contains(id)) { retained = probe.at(id); }
     probe.clear();
     expect_true("object_find on submit thread only", state.find_thread == std::this_thread::get_id());
-    expect_true("present reuses flush descriptor", state.object_finds == 1);
+    expect_true("rebind reuses flush descriptor", state.object_finds == 1);
     state.texture.width = 640;
     const asagiri_object_event event{sizeof(event), ASAGIRI_INTERFACE_VERSION, id.kind, id.address, id.generation};
     expect_result("invalidate during presentation", asagiri_object_changed(instance, &event), ASAGIRI_RESULT_OK);
@@ -965,7 +973,7 @@ void test_submission_snapshots() {
     }
     present.sync_token = 3;
     present.completion_fence = kFenceOther;
-    expect_result("same name after change", asagiri_submission_submit(instance, &present, &reason), ASAGIRI_RESULT_OK);
+    expect_result("same address after change", asagiri_submission_submit(instance, &present, &reason), ASAGIRI_RESULT_OK);
     expect_true("changed texture fetched again", state.object_finds == 2);
     expect_result("remove while in flight", asagiri_object_removed(instance, &event), ASAGIRI_RESULT_OK);
     expect_true("removal releases only live cache",
@@ -977,7 +985,7 @@ void test_submission_snapshots() {
         g_loader_state.wait_cv.notify_all();
     }
     expect_result("destroy drains present", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
-    expect_true("only accepted submissions handed off", state.ready_counts == std::vector<uint32_t>{2, 0, 0});
+    expect_true("only accepted submissions handed off", state.ready_counts == std::vector<uint32_t>{2, 1, 1});
     expect_true("in-flight descriptor released", retained.expired());
 }
 
@@ -1617,6 +1625,44 @@ void test_range_need_read_chunked_copy() {
     expect_result("destroy chunked instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_staging_memory_compatibility() {
+    TestState state;
+    asagiri* instance = create_instance(state, 0);
+    if (!instance) { return; }
+    const auto source = make_pattern(kRangeSize, 6);
+    set_device_buffer(kDeviceBufferA, source);
+    state.host_buffer.assign(kRangeSize, 0xFF);
+    expect_result("seed noncoherent readback",
+                  asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize, 33, kFenceA,
+                                                     kDeviceBufferA, 0),
+                  ASAGIRI_RESULT_OK);
+    const auto range = make_range(kBaseAddress, kRangeSize);
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.memory_type_bits = ~(1u << kHostMemoryTypeIndex);
+    }
+    expect_result("incompatible staging memory", asagiri_range_need_read(instance, &range),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("no incompatible allocation", allocated_memories().empty() && destroyed_buffers().size() == 1 &&
+                                               state.submits.empty());
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.memory_type_bits = 1u << kHostMemoryTypeIndex;
+        g_loader_state.invalidate_result = VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    expect_result("invalidate failure", asagiri_range_need_read(instance, &range), ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("failed invalidate keeps guest bytes", all_bytes_equal(state.host_buffer, 0xFF));
+    expect_true("failed invalidate diagnosed",
+                state.last_message.find("vkInvalidateMappedMemoryRanges") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.invalidate_result = VK_SUCCESS;
+    }
+    expect_result("retry after invalidate", asagiri_range_need_read(instance, &range), ASAGIRI_RESULT_OK);
+    expect_true("retry returns device bytes", state.host_buffer == source);
+    expect_result("destroy staging test", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 void test_range_need_read_staging_allocation_failure() {
     TestState state;
     asagiri* instance = create_instance(state, 1u);
@@ -1886,6 +1932,7 @@ int main() {
     test_range_need_read_device_buffer_coherent();
     test_range_need_read_non_coherent_invalidates();
     test_range_need_read_chunked_copy();
+    test_staging_memory_compatibility();
     test_range_need_read_staging_allocation_failure();
     test_range_need_read_map_memory_failure();
     test_range_need_read_create_buffer_failure();

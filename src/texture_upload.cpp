@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+
+#include "backend.h"
+
+#include "blocklinear.h"
+#include "guest_memory.h"
+#include "texture_decode.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <span>
+
+namespace asagiri_res {
+namespace {
+
+using namespace asagiri_tex;
+using Words = std::array<uint32_t, 8>;
+
+bool fail(std::string& error, const char* reason) {
+    error = reason;
+    return false;
+}
+
+VkImageViewType shader_view_type(uint32_t flags) {
+    constexpr VkImageViewType types[] = {
+        VK_IMAGE_VIEW_TYPE_1D, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_VIEW_TYPE_CUBE,
+        VK_IMAGE_VIEW_TYPE_1D_ARRAY, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_IMAGE_VIEW_TYPE_3D, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY,
+    };
+    return types[(flags >> 16) & 7];
+}
+
+// Combined images have separate Vulkan copy planes. A first-use D24 upload precedes the worker's device
+// format probe, so include both possible depth encodings. All staging writes finish before the host flush.
+void split_depth(const FormatInfo& format, const uint8_t* src, uint8_t* dst, size_t pixels) {
+    const bool d24 = format.bytes_per_block == 4;
+    auto* stencil = dst + (d24 ? 8 : 4) * pixels;
+    for (size_t i = 0; i < pixels; ++i) {
+        if (d24) {
+            uint32_t packed;
+            std::memcpy(&packed, src, 4);
+            const uint32_t z = format.stencil_first ? packed >> 8 : packed & 0xffffff;
+            const float value = static_cast<float>(z) / 16777215.0f;
+            std::memcpy(dst + 4 * i, &z, 4);
+            std::memcpy(dst + 4 * (pixels + i), &value, 4);
+            stencil[i] = static_cast<uint8_t>(format.stencil_first ? packed : packed >> 24);
+        } else {
+            std::memcpy(dst + 4 * i, src, 4);
+            stencil[i] = src[4];
+        }
+        src += format.bytes_per_block;
+    }
+}
+
+struct GuestImage {
+    uint64_t address;
+    uint64_t size;
+    uint64_t stride;
+    uint32_t width, height, depth, levels, layers;
+    uint32_t pitch;
+    uint8_t tile_y, tile_z;
+    FormatInfo format;
+};
+
+bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user, StagingRing& ring,
+                 uint64_t serial, std::vector<UploadLevel>& out, std::string& error) {
+    using namespace asagiri_bl;
+    const auto& f = src.format;
+    const auto max_dim = std::max({src.width, src.height, src.depth});
+    if (!src.address || !src.width || !src.height || !src.depth || !src.layers || !f.bytes_per_block ||
+        max_dim > 16384 || src.depth > 2048 || src.layers > 2048 || !src.levels ||
+        src.levels > static_cast<uint32_t>(std::bit_width(max_dim)) || (src.pitch && src.levels != 1)) {
+        return fail(error, "invalid texture upload dimensions or format");
+    }
+    const uint64_t rows = ceil_div(src.height, f.block_h);
+    const uint64_t stride = src.stride ? src.stride : src.pitch ? uint64_t(src.pitch) * rows * src.depth :
+        compute_layer_stride(src.width, src.height, src.depth, src.levels, f.block_w, f.block_h, f.bytes_per_block,
+                             src.tile_y, src.tile_z, src.depth > 1);
+    if (!stride || stride > (UINT64_MAX - src.address) / src.layers || src.size > UINT64_MAX - src.address) {
+        return fail(error, "invalid texture upload range");
+    }
+
+    std::vector<uint8_t> tiled, tight;
+    const bool split = f.kind == FormatKind::DepthStencil;
+    const bool convert = f.is_astc || f.is_etc || f.expand_rgb32 || split;
+    for (uint32_t mip = 0; mip < src.levels; ++mip) {
+        const auto level = compute_level_layout(src.width, src.height, src.depth, f.block_w, f.block_h,
+                                                f.bytes_per_block, src.tile_y, src.tile_z, src.depth > 1, mip);
+        const uint64_t row_count = uint64_t(level.block_rows) * level.depth;
+        const uint64_t input_size = row_count * level.row_bytes;
+        const uint64_t pixels = uint64_t(level.width) * level.height * level.depth;
+        uint64_t bytes = input_size;
+        if (f.is_astc || f.is_etc) { bytes = pixels * 4; }
+        if (f.expand_rgb32) { bytes = pixels * 16; }
+        if (split) { bytes = pixels * (f.bytes_per_block == 4 ? 9 : 5); }
+        // Match the engine's single-texture upload bound. A malformed header must not allocate a giant scratch buffer.
+        constexpr uint64_t max_bytes = 512ull << 20;
+        if (!level.size || bytes > max_bytes / src.layers || (!src.pitch && level.size > max_bytes) ||
+            (src.pitch && src.pitch < level.row_bytes)) {
+            return fail(error, "invalid texture upload pitch or size");
+        }
+        const uint64_t footprint = src.pitch ? (row_count - 1) * src.pitch + level.row_bytes : level.size;
+        if (level.offset > stride || footprint > stride - level.offset) {
+            return fail(error, "texture mip exceeds layer stride");
+        }
+        if (convert) { tight.resize(input_size); }
+        for (uint32_t layer = 0; layer < src.layers; ++layer) {
+            const auto offset = stride * layer + level.offset;
+            if (src.size && (offset > src.size || footprint > src.size - offset)) {
+                return fail(error, "texture mip exceeds backing storage");
+            }
+            const uint64_t address = src.address + offset;
+            StagingSlice slice;
+            if (!ring.allocate(serial, bytes, 256, slice, error)) { return false; }
+            auto* linear = convert ? tight.data() : slice.mapped;
+            if (src.pitch) {
+                for (uint64_t row = 0; row < row_count; ++row) {
+                    if (!asagiri_mem::copy_from_guest_strict(cb, user, address + row * src.pitch,
+                                                             linear + row * level.row_bytes, level.row_bytes)) {
+                        return fail(error, "unmapped pitch-linear texture");
+                    }
+                }
+            } else {
+                tiled.resize(level.size);
+                if (!asagiri_mem::copy_from_guest_strict(cb, user, address, tiled.data(), level.size)) {
+                    return fail(error, "unmapped block-linear texture");
+                }
+                untile_level(tiled.data(), tiled.size(), linear, level);
+            }
+            if (split) {
+                split_depth(f, linear, slice.mapped, pixels);
+            } else if (f.expand_rgb32) {
+                const uint32_t alpha = f.kind == FormatKind::Float ? 0x3f800000 : 1;
+                for (uint64_t i = 0; i < pixels; ++i) {
+                    std::memcpy(slice.mapped + i * 16, linear + i * 12, 12);
+                    std::memcpy(slice.mapped + i * 16 + 12, &alpha, 4);
+                }
+            } else if (f.is_astc || f.is_etc) {
+                const size_t slice_bytes = input_size / level.depth;
+                const size_t out_bytes = bytes / level.depth;
+                for (uint32_t z = 0; z < level.depth; ++z) {
+                    if (!decode_rgba8(f, level.width, level.height, {linear + z * slice_bytes, slice_bytes},
+                                      {slice.mapped + z * out_bytes, out_bytes})) {
+                        return fail(error, "invalid compressed texture data");
+                    }
+                }
+            }
+            out.push_back({slice, {level.width, level.height, level.depth}, mip, layer});
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, std::vector<UploadLevel>& out,
+                             std::string& error) {
+    if (!pin(batch, id, error)) { return false; }
+    const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
+    if (batch.rendered.contains(desc.address) || textures_.initialized(desc, id.generation)) { return true; }
+    const bool volume = desc.target == 2;
+    const bool cube = desc.target == 8 || desc.target == 9;
+    const uint32_t layers = volume ? 1 : std::max(cube ? 6u : 1u, desc.depth);
+    const GuestImage src{desc.address, desc.storage_size, desc.layer_stride, desc.width,
+                         desc.target == 0 || desc.target == 3 ? 1 : desc.height, volume ? desc.depth : 1,
+                         std::max(1u, desc.levels), layers, desc.linear_stride, desc.tile_y, desc.tile_z,
+                         map_nvn_format(desc.format, true)};
+    return stage_image(src, callbacks_, user_, staging, batch.plan.serial, out, error);
+}
+
+bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
+                              std::string& error) {
+    sample = {};
+    sample.type = shader_view_type(flags);
+    sample.shadow = flags & (1u << 19);
+    sample.raw = flags & (1u << 24);
+    auto entry = [&](const asagiri_op::Pool& pool, uint32_t kind, uint32_t index, Words& words) {
+        if (!pool.pool) { return true; }
+        const asagiri_objects::Identity id{ASAGIRI_OBJECT_POOL, pool.pool, pool.generation};
+        if (!pin(batch, id, error)) { return false; }
+        const auto& desc = std::get<asagiri_pool_desc>(*batch.objects.at(id));
+        if (desc.pool_kind != kind) { return fail(error, "unexpected texture or sampler pool type"); }
+        const uint64_t offset = uint64_t(index) * sizeof(words);
+        if (index >= desc.entry_count || offset + sizeof(words) > desc.byte_size) { return true; }
+        if (!desc.gpu_address || offset > UINT64_MAX - desc.gpu_address ||
+            !asagiri_mem::copy_from_guest_strict(callbacks_, user_, desc.gpu_address + offset, words.data(),
+                                                  sizeof(words))) {
+            return fail(error, "unmapped texture or sampler descriptor");
+        }
+        return true;
+    };
+    Words tic{}, tsc{};
+    if (!entry(state.bindings.texture_pool, ASAGIRI_POOL_TEXTURE, handle & 0xfffff, tic)) { return false; }
+    sample.tic = decode_tic(tic.data());
+    const auto& t = sample.tic;
+    if (!t.tic0 || !t.gva) { return true; }
+    if (!entry(state.bindings.sampler_pool, ASAGIRI_POOL_SAMPLER, handle >> 20, tsc)) { return false; }
+    sample.type = tic_view_type(t.tex_type);
+    const auto format = map_tic_format(t.tic0, t.srgb, true);
+    if (sample.type == VK_IMAGE_VIEW_TYPE_MAX_ENUM || t.header_version < 2 || t.header_version > 4 ||
+        (t.header_version == 2 && !t.pitch) || !format.bytes_per_block) {
+        return fail(error, "unsupported texture header or format");
+    }
+    if (sample.shadow && !(tsc[0] & (1u << 9))) { tsc[0] = (tsc[0] & ~(7u << 10)) | (3u << 10) | (1u << 9); }
+    if (!sample.shadow) { tsc[0] &= ~(1u << 9); }
+    sample.srgb = t.srgb && srgb_convert(tsc.data());
+    sample.sampler = decode_tsc(tsc.data(), sample.raw || t.reads_stencil ? FormatKind::Uint : format.kind,
+                                sample.shadow);
+    if (batch.rendered.contains(t.gva) || textures_.initialized(t)) { return true; }
+    if (auto it = batch.uploads.find(tic); it != batch.uploads.end()) {
+        sample.upload = it->second;
+        return true;
+    }
+    const bool volume = t.tex_type == 2;
+    const GuestImage src{t.gva, 0, 0, t.width, t.height, volume ? t.depth : 1, t.levels, volume ? 1 : t.depth,
+                         t.pitch, t.tile_y, t.tile_z, format};
+    auto upload = std::make_shared<std::vector<UploadLevel>>();
+    if (!stage_image(src, callbacks_, user_, staging, batch.plan.serial, *upload, error)) { return false; }
+    sample.upload = upload;
+    batch.uploads.emplace(tic, std::move(upload));
+    return true;
+}
+
+namespace {
+
+template <typename Transition>
+bool record_upload(const VulkanLoader& vk, VkCommandBuffer cb, const Image& image,
+                   const std::vector<UploadLevel>& upload, uint32_t base_layer, Transition transition,
+                   std::string& error) {
+    constexpr auto layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    for (const auto& level : upload) {
+        if (base_layer >= image->array_layers || level.layer >= image->array_layers - base_layer ||
+            level.mip >= image->levels || !level.bytes.valid()) {
+            return fail(error, "texture upload subresource out of range");
+        }
+        const uint32_t layer = base_layer + level.layer;
+        if (image->layout.state(level.mip, layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED) { continue; }
+        ImageViewKey key;
+        key.aspect = image->format.aspect;
+        key.base_mip = level.mip;
+        key.base_layer = layer;
+        if (!transition(key)) { return false; }
+        VkBufferImageCopy regions[2]{};
+        auto& first = regions[0];
+        first.bufferOffset = level.bytes.offset;
+        first.imageExtent = level.extent;
+        first.imageSubresource = {key.aspect, level.mip, layer, 1};
+        uint32_t count = 1;
+        if (image->format.kind == FormatKind::DepthStencil) {
+            const auto plane = uint64_t(level.extent.width) * level.extent.height * level.extent.depth * 4;
+            const bool d24 = image->format.bytes_per_block == 4;
+            first.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            regions[1] = first;
+            regions[1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+            regions[1].bufferOffset += d24 ? 2 * plane : plane;
+            if (d24 && image->format.vk_format == VK_FORMAT_D32_SFLOAT_S8_UINT) { first.bufferOffset += plane; }
+            count = 2;
+        }
+        vk.cmdCopyBufferToImage(cb, level.bytes.buffer, image->image, layout, count, regions);
+    }
+    return true;
+}
+
+} // namespace
+
+bool Backend::upload_image(Batch& batch, VkCommandBuffer cb, const Image& image,
+                           const std::vector<UploadLevel>& upload, std::string& error) {
+    if (!image) { return fail(error, "missing upload destination"); }
+    if (upload.empty()) { return true; }
+    batch.images.push_back(image);
+    return record_upload(*vk_, cb, image, upload, 0, [&](const ImageViewKey& key) {
+        return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
+    }, error);
+}
+
+bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
+                      VkDescriptorImageInfo& out, std::string& error) {
+    const auto& tic = sample.tic;
+    if (!tic.gva || !tic.tic0) { return textures_.null_sampled(cb, sample.type, sample.shadow, out, error); }
+    uint32_t base_layer = 0;
+    auto image = textures_.resolve(tic, base_layer, error);
+    if (!image) { return false; }
+    batch.images.push_back(image);
+    if (sample.upload) {
+        auto transfer = [&](const ImageViewKey& key) {
+            return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
+        };
+        if (!record_upload(*vk_, cb, image, *sample.upload, base_layer, transfer, error)) { return false; }
+    }
+
+    ImageViewKey key = sampled_range(tic, base_layer, image->levels);
+    key.aspect = image->format.aspect;
+    if (image->format.kind == FormatKind::DepthStencil) {
+        key.aspect = tic.reads_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+    }
+    const auto format = map_tic_format(tic.tic0, sample.srgb, memory_.d24s8_supported());
+    key.format = sampled_format(image->format.is_bgra ? image->format : format, sample.srgb);
+    auto swizzle = tic_swizzle(tic, image->format);
+    if (sample.raw && key.aspect == VK_IMAGE_ASPECT_COLOR_BIT && format.block_w == 1 && format.bytes_per_block == 4) {
+        key.format = VK_FORMAT_R32_UINT;
+        swizzle = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+                   VK_COMPONENT_SWIZZLE_ONE};
+    }
+    key.swizzle[0] = swizzle.r;
+    key.swizzle[1] = swizzle.g;
+    key.swizzle[2] = swizzle.b;
+    key.swizzle[3] = swizzle.a;
+    const auto view = textures_.view(*image, key, error);
+    if (!view) { return false; }
+    auto sampler = textures_.sampler(sample.sampler, error);
+    if (!sampler) { return false; }
+    batch.samplers.push_back(sampler);
+    const auto layout = image == depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                                       : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (image == depth) { read_only = true; }
+    if (!move(batch, cb, image, key, layout, error)) { return false; }
+    out = {sampler->sampler, view, layout};
+    return true;
+}
+
+} // namespace asagiri_res

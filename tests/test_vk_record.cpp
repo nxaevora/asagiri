@@ -170,9 +170,9 @@ void expect_viewport(const vkr::MockViewportCall& call, const op::Viewport& valu
     expect_value("viewport count", call.values.size(), size_t{1});
     if (call.values.empty()) { return; }
     expect_value("viewport x", call.values[0].x, value.x);
-    expect_value("viewport y", call.values[0].y, value.y);
+    expect_value("viewport y", call.values[0].y, value.y + value.height);
     expect_value("viewport width", call.values[0].width, value.width);
-    expect_value("viewport height", call.values[0].height, value.height);
+    expect_value("viewport height", call.values[0].height, -value.height);
     expect_value("viewport min depth", call.values[0].minDepth, min_depth);
     expect_value("viewport max depth", call.values[0].maxDepth, max_depth);
 }
@@ -211,9 +211,9 @@ void test_scissor() {
     expect_value("scissor first", call.first, value.index);
     expect_value("scissor count", call.values.size(), size_t{1});
     if (call.values.empty()) { return; }
-    expect_value("scissor x", call.values[0].offset.x, value.x);
+    expect_value("scissor x", call.values[0].offset.x, 0);
     expect_value("scissor y", call.values[0].offset.y, value.y);
-    expect_value("scissor width", call.values[0].extent.width, static_cast<uint32_t>(value.width));
+    expect_value("scissor width", call.values[0].extent.width, static_cast<uint32_t>(value.width + value.x));
     expect_value("scissor height", call.values[0].extent.height, static_cast<uint32_t>(value.height));
 }
 
@@ -732,9 +732,8 @@ void test_bind_program() {
     const op::BindProgram& value = std::get<op::BindProgram>(decoded.value);
     Fixture fixture;
     if (!record_decoded("bind_program record", fixture, decoded)) { return; }
-    expect_value("bind_program entries", fixture.state.bindings.programs.size(), size_t{1});
-    if (fixture.state.bindings.programs.empty()) { return; }
-    const vkr::ProgramBinding& entry = fixture.state.bindings.programs[0];
+    const vkr::ProgramBinding& entry = fixture.state.bindings.active_program[0];
+    expect_value("unused stage", fixture.state.bindings.active_program[2].program, uint64_t{0});
     expect_value("bind_program program", entry.program, value.program);
     expect_value("bind_program set_ns", entry.set_ns, value.set_ns);
     expect_value("bind_program stage_mask", entry.stage_mask, value.stage_mask);
@@ -860,7 +859,7 @@ void test_bind_state() {
 }
 
 void test_draw() {
-    for (uint32_t kind = 0; kind <= 1; ++kind) {
+    for (uint32_t kind = 0; kind <= 4; ++kind) {
         std::vector<uint8_t> legacy(40, 0);
         put_u32(legacy, 0, kind);
         put_u32(legacy, 4, 1);
@@ -877,16 +876,17 @@ void test_draw() {
         if (!record_decoded("draw record", fixture, decoded)) { continue; }
         expect_value("draw pipeline mode", fixture.state.pipeline.draw_mode, value.mode);
         expect_value("draw pipeline type", fixture.state.pipeline.index_type, value.type);
-        if (kind == 0) {
+        const bool instanced = kind == 1 || kind == 4;
+        if (kind < 2) {
             expect_value("draw calls", fixture.mock.draws.size(), size_t{1});
             expect_true("draw indexed empty", fixture.mock.draws_indexed.empty());
             if (!fixture.mock.draws.empty()) {
                 const vkr::MockDrawCall& call = fixture.mock.draws[0];
                 expect_value("draw command buffer", call.command_buffer, test_command_buffer());
                 expect_value("draw vertex_count", call.vertex_count, value.count);
-                expect_value("draw instance_count", call.instance_count, value.instances);
+                expect_value("draw instance_count", call.instance_count, instanced ? value.instances : 1u);
                 expect_value("draw first_vertex", call.first_vertex, value.first);
-                expect_value("draw first_instance", call.first_instance, value.base_instance);
+                expect_value("draw first_instance", call.first_instance, instanced ? value.base_instance : 0u);
             }
         } else {
             expect_value("draw indexed calls", fixture.mock.draws_indexed.size(), size_t{1});
@@ -895,11 +895,11 @@ void test_draw() {
                 const vkr::MockDrawIndexedCall& call = fixture.mock.draws_indexed[0];
                 expect_value("draw indexed command buffer", call.command_buffer, test_command_buffer());
                 expect_value("draw indexed index_count", call.index_count, value.count);
-                expect_value("draw indexed instance_count", call.instance_count, value.instances);
-                expect_value("draw indexed first_index", call.first_index, value.first);
+                expect_value("draw indexed instance_count", call.instance_count, instanced ? value.instances : 1u);
+                expect_value("draw indexed first_index", call.first_index, 0u);
                 expect_value("draw indexed vertex_offset", call.vertex_offset,
-                             static_cast<int32_t>(value.base_vertex));
-                expect_value("draw indexed first_instance", call.first_instance, value.base_instance);
+                             kind == 2 ? 0 : static_cast<int32_t>(value.base_vertex));
+                expect_value("draw indexed first_instance", call.first_instance, instanced ? value.base_instance : 0u);
             }
         }
     }
@@ -965,9 +965,9 @@ void test_submission_preflight() {
     bounds.values.min_depth = 1.0f;
     bounds.values.max_depth = 0.0f;
     const op::DecodedOp invalid[] = {
-        {op::kNvnOpSetViewport, op::Viewport{0, 0, 0, 0, 8}},
+        {op::kNvnOpSetViewport, op::Viewport{0, 0, 0, -1, 8}},
         {op::kNvnOpSetViewport, op::Viewport{0, 0, 0, 8, std::numeric_limits<float>::infinity()}},
-        {op::kNvnOpSetScissor, op::Scissor{0, -1, 0, 8, 8}},
+        {op::kNvnOpSetScissor, op::Scissor{0, -1, 0, -1, 8}},
         {op::kNvnOpSetScissor, op::Scissor{0, 0, INT32_MAX, 8, 8}},
         {op::kNvnOpSetScissor, op::Scissor{vkr::kMaxViewports, 0, 0, 8, 8}},
         {op::kNvnOpSetDepthRange, op::DepthRange{0, 0, 0, 0x40000000u}},

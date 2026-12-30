@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "asagiri/asagiri.h"
+#include "vulkan_loader.h"
+
+#include <array>
+#include <compare>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace asagiri_vk {
+
+struct ShaderKey {
+    uint64_t program = 0;
+    uint64_t generation = 0;
+    uint32_t stage = 0;
+    uint64_t set_ns = 0;
+
+    auto operator<=>(const ShaderKey&) const = default;
+};
+
+struct StageBindingMeta {
+    asagiri_binding_layout header{};
+    std::vector<asagiri_binding_entry> entries;
+    std::vector<asagiri_binding_entry> indexed_tables;
+};
+
+struct CachedShader {
+    ShaderKey key;
+    StageBindingMeta bindings;
+    std::vector<uint32_t> spirv;
+    VkShaderStageFlagBits stage{};
+    VkShaderModule module = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipeline compute = VK_NULL_HANDLE;
+};
+
+using ShaderRef = std::shared_ptr<CachedShader>;
+using ShaderSnapshot = std::map<ShaderKey, ShaderRef>;
+using GraphicsShaders = std::array<ShaderRef, 5>; // NVN stage order.
+
+inline constexpr VkShaderStageFlags kGraphicsPushStages =
+    VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
+    VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT | VK_SHADER_STAGE_GEOMETRY_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+struct ScarletPushConstants {
+    uint32_t base_instance = 0;
+    float depth_mode_fix = 0;
+    float vs_pad0 = 0;
+    float vs_pad1 = 0;
+    float alpha_test_enable = 0;
+    float alpha_test_func = 0;
+    float alpha_ref = 0;
+    float point_coord_flip = 0;
+    uint32_t scaled_mask_lo = 0;
+    uint32_t scaled_mask_hi = 0;
+    uint32_t aspect_mask_lo = 0;
+    uint32_t aspect_mask_hi = 0;
+};
+static_assert(sizeof(ScarletPushConstants) == 48);
+
+// Reset this cache at the start of every command buffer.
+struct PushState {
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    ScarletPushConstants constants;
+    bool valid = false;
+};
+
+ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw);
+void push_constants(const VulkanLoader& loader, VkCommandBuffer cb, VkPipelineLayout layout, const PipelineKey& pipeline,
+                    const asagiri_op::Draw& draw, PushState& state);
+
+class ShaderCache {
+public:
+    void init(VkDevice device, const VulkanLoader* loader);
+    void shutdown();
+
+    // capture runs on the submit thread. notify can concurrently invalidate the engine's borrowed data.
+    bool capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out, std::string& error);
+    void notify(const asagiri_object_event& event);
+
+    // Only the Vulkan worker creates layouts and modules or collects unpinned modules.
+    bool materialize(const ShaderRef& shader, std::string& error);
+    bool graphics_layout(const GraphicsShaders& shaders, VkPipelineLayout& out, std::string& error);
+    bool compute_pipeline(const ShaderRef& shader, VkPipelineLayout& layout, VkPipeline& pipeline,
+                          std::string& error);
+    void collect();
+
+private:
+    struct Binding {
+        uint32_t binding;
+        VkDescriptorType type;
+        uint32_t count;
+        auto operator<=>(const Binding&) const = default;
+    };
+    struct SetKey {
+        VkShaderStageFlags stages = 0;
+        std::vector<Binding> bindings;
+        auto operator<=>(const SetKey&) const = default;
+    };
+    struct LayoutKey {
+        uint32_t count = 0;
+        std::array<VkDescriptorSetLayout, 5> sets{};
+        auto operator<=>(const LayoutKey&) const = default;
+    };
+
+    bool get_set_layout(const CachedShader* shader, VkDescriptorSetLayout& out, std::string& error);
+
+    bool get_pipeline_layout(const LayoutKey& key, VkPipelineLayout& out, std::string& error);
+    void destroy_module(CachedShader& shader);
+
+    std::mutex mutex_;
+    ShaderSnapshot live_;
+    VkDevice device_ = VK_NULL_HANDLE;
+    const VulkanLoader* loader_ = nullptr;
+    std::vector<ShaderRef> modules_;
+    std::map<SetKey, VkDescriptorSetLayout> set_layouts_;
+    std::map<LayoutKey, VkPipelineLayout> pipeline_layouts_;
+};
+
+} // namespace asagiri_vk

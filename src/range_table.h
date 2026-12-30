@@ -6,6 +6,10 @@
 
 #include <cstdint>
 #include <vector>
+#include <memory>
+
+namespace asagiri_res { struct DeviceBuffer; }
+using RangeOwner = std::shared_ptr<asagiri_res::DeviceBuffer>;
 
 // State of one interval [start, end) in the range table.
 enum class RangeState : uint8_t {
@@ -23,6 +27,7 @@ struct RangeEntry {
     asagiri_vulkan_handle writer_fence = 0;
     asagiri_vulkan_handle device_buffer = 0;
     uint64_t device_offset = 0;
+    RangeOwner owner;
 };
 
 // Sorted, non-overlapping intervals [start, end) with sub-range split and adjacent merge.
@@ -31,7 +36,7 @@ public:
     // Sets [address, address + length) to GPU_WRITTEN with the writer metadata and device copy.
     void mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
                           asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                          uint64_t device_offset);
+                          uint64_t device_offset, RangeOwner owner = {});
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
     // Retires a completed writer's fence without discarding its pending device data.

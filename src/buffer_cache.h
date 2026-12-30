@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "guest_memory.h"
+#include "range_table.h"
+#include "staging_ring.h"
+
+#include <map>
+#include <memory>
+#include <vector>
+
+namespace asagiri_res {
+
+struct DeviceBuffer {
+    VkDevice device{};
+    const VulkanLoader* vk = nullptr;
+    DeviceMemoryAllocator* allocator = nullptr;
+    VkBuffer buffer{};
+    MemorySlice memory;
+    uint64_t start = 0, end = 0;
+
+    ~DeviceBuffer();
+};
+
+using Buffer = std::shared_ptr<DeviceBuffer>;
+
+struct Span {
+    uint64_t address = 0;
+    uint64_t size = 0;
+    bool valid() const { return address && size && size <= UINT64_MAX - address; }
+};
+
+struct BufferPlan {
+    struct Upload {
+        uint64_t address;
+        StagingSlice source;
+    };
+    uint64_t serial = 0;
+    uint64_t sync_token = 0;
+    RangeTable owned;
+    std::map<uint64_t, uint64_t> requests;
+    std::map<uint64_t, asagiri_mem::Digest128> digests;
+    std::vector<Upload> uploads;
+    std::vector<Span> writes;
+    std::vector<Buffer> pins;
+    std::map<uint64_t, Buffer> original;
+    bool migrated = false;
+
+    bool request(Span span, std::string& error);
+    bool write(Span span, std::string& error);
+};
+
+void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
+
+// Submission snapshots own upload pages, old regions used for migration and every active device binding.
+class BufferCache {
+public:
+    void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging);
+    bool stage(BufferPlan& plan, Span span, const asagiri_callbacks& callbacks, void* user, std::string& error);
+    void invalidate(uint64_t address, uint64_t size);
+    void commit(const BufferPlan& plan);
+
+    // Only the recorder changes the region map. Resolve all requests before emitting the first draw.
+    bool upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error);
+    void finish(BufferPlan& plan, bool submitted);
+    Buffer resolve(Span span) const;
+    Buffer scratch(BufferPlan& plan, VkDeviceSize bytes, std::string& error);
+
+private:
+    VkDevice device_{};
+    const VulkanLoader* vk_ = nullptr;
+    DeviceMemoryAllocator* allocator_ = nullptr;
+    StagingRing* staging_ = nullptr;
+    std::map<uint64_t, Buffer> regions_;
+    std::mutex digest_mutex_;
+    std::map<uint64_t, asagiri_mem::Digest128> digests_;
+
+    Buffer create(uint64_t start, uint64_t end, std::string& error);
+};
+
+} // namespace asagiri_res

@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "asagiri/asagiri.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace asagiri_mem {
+
+inline constexpr uint64_t kGuestPageBytes = 4096;
+inline constexpr uint64_t kGuestPageMask = kGuestPageBytes - 1;
+
+namespace detail {
+
+// A virtual pool can cross discontiguous host pages. Only use memory_find on the submission thread.
+inline bool copy_guest_range(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length,
+                             bool allow_holes) {
+    if (!cb.memory_find || !dst || !gva || !length || length > UINT64_MAX - gva || length > SIZE_MAX) { return false; }
+    if (void* direct = cb.memory_find(user, gva, length)) {
+        std::memcpy(dst, direct, static_cast<size_t>(length));
+        return true;
+    }
+    auto* out = static_cast<uint8_t*>(dst);
+    bool any_mapped = false;
+    while (length != 0) {
+        const auto step = static_cast<size_t>(std::min(length, kGuestPageBytes - (gva & kGuestPageMask)));
+        if (void* page = cb.memory_find(user, gva, step)) {
+            std::memcpy(out, page, step);
+            any_mapped = true;
+        } else if (allow_holes) {
+            std::memset(out, 0, step);
+        } else {
+            return false;
+        }
+        out += step;
+        gva += step;
+        length -= step;
+    }
+    return any_mapped;
+}
+
+} // namespace detail
+
+// Zero-fill holes in sparse resources. Return true if at least one byte was mapped.
+inline bool copy_from_guest(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length) {
+    return detail::copy_guest_range(cb, user, gva, dst, length, true);
+}
+
+// Require the entire span to be readable. Discard the destination on failure.
+inline bool copy_from_guest_strict(const asagiri_callbacks& cb, void* user, uint64_t gva, void* dst, uint64_t length) {
+    return detail::copy_guest_range(cb, user, gva, dst, length, false);
+}
+
+// Non-cryptographic fingerprint for guest dirty-page checks.
+struct Digest128 {
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    bool operator==(const Digest128&) const = default;
+};
+
+inline Digest128 hash_bytes_128(const uint8_t* p, size_t n) {
+    uint64_t h0 = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(n);
+    uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (static_cast<uint64_t>(n) << 32);
+    size_t i = 0;
+    for (; n - i >= 16; i += 16) {
+        uint64_t w0 = 0;
+        uint64_t w1 = 0;
+        std::memcpy(&w0, p + i, 8);
+        std::memcpy(&w1, p + i + 8, 8);
+        h0 = (h0 ^ w0) * 0x9e3779b185ebca87ull;
+        h0 ^= h0 >> 31;
+        h1 = (h1 ^ w1) * 0xc2b2ae3d27d4eb4full;
+        h1 ^= h1 >> 29;
+        h0 += h1;
+    }
+    for (; i < n; ++i) {
+        h0 = (h0 ^ p[i]) * 0x100000001b3ull;
+        h1 = (h1 ^ (static_cast<uint64_t>(p[i]) << ((i & 7u) * 8u))) * 0x94d049bb133111ebull;
+    }
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    h1 ^= h1 >> 30;
+    h1 *= 0xc4ceb9fe1a85ec53ull;
+    h1 ^= h1 >> 31;
+    return {h0, h1};
+}
+
+} // namespace asagiri_mem

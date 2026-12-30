@@ -202,6 +202,10 @@ void test_create_rejects_bad_host_memory_coherent() {
     info = make_valid_info(&state);
     info.host_memory_coherent = UINT32_MAX;
     expect_create_rejected("create(host_memory_coherent UINT32_MAX)", info);
+
+    info.host_memory_coherent = 1;
+    info.host_memory_type_index = 32;
+    expect_create_rejected("create(host_memory_type_index 32)", info);
 }
 
 void test_create_rejects_zero_handles() {

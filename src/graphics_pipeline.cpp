@@ -1,0 +1,761 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#include "graphics_pipeline.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+
+namespace asagiri_vk {
+namespace {
+
+constexpr unsigned kColor = 0;
+constexpr unsigned kDepthStencil = 1;
+constexpr unsigned kPolygon = 3;
+constexpr unsigned kMultisample = 4;
+constexpr unsigned kChannelMask = 5;
+constexpr unsigned kPatchSize = 6;
+constexpr unsigned kPrimitiveRestart = 9;
+constexpr unsigned kVertexBuffer = 2;
+constexpr unsigned kConstantBinding = 16;
+constexpr VkShaderStageFlagBits kStages[] = {
+    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
+    VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+
+bool fail(std::string& error, const char* reason) {
+    error = reason;
+    return false;
+}
+
+VkImageAspectFlags aspects(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT: return VK_IMAGE_ASPECT_DEPTH_BIT;
+        case VK_FORMAT_S8_UINT: return VK_IMAGE_ASPECT_STENCIL_BIT;
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT: return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        case VK_FORMAT_UNDEFINED: return 0;
+        default: return VK_IMAGE_ASPECT_COLOR_BIT;
+    }
+}
+
+struct Formats {
+    uint32_t count = 0;
+    VkFormat color[8]{};
+    VkFormat depth = VK_FORMAT_UNDEFINED;
+    VkFormat stencil = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    auto operator<=>(const Formats&) const = default;
+};
+
+struct Area {
+    VkExtent2D extent{1, 1};
+    uint32_t layers = 1;
+};
+
+bool describe(const RenderTargets& targets, Formats& formats, Area& area, std::string& error) {
+    if (targets.color_count > 8) { return fail(error, "too many rendering attachments"); }
+    bool first = true;
+    auto include = [&](const RenderAttachment& a) {
+        if (!a.extent.width || !a.extent.height || !a.layers || !std::has_single_bit(uint32_t(a.samples)) ||
+            a.samples > VK_SAMPLE_COUNT_64_BIT) {
+            return fail(error, "invalid attachment dimensions or sample count");
+        }
+        if (first) {
+            first = false;
+            formats.samples = a.samples;
+            area = {a.extent, a.layers};
+        } else {
+            if (formats.samples != a.samples) { return fail(error, "incompatible attachment sample counts"); }
+            area.extent.width = std::min(area.extent.width, a.extent.width);
+            area.extent.height = std::min(area.extent.height, a.extent.height);
+            area.layers = std::min(area.layers, a.layers);
+        }
+        return true;
+    };
+    formats.count = targets.color_count;
+    for (uint32_t i = 0; i < formats.count; ++i) {
+        const auto& a = targets.color[i];
+        if (!a.view) { continue; } // Preserve holes in the shader output locations.
+        if (aspects(a.format) != VK_IMAGE_ASPECT_COLOR_BIT) { return fail(error, "invalid color format"); }
+        if (!include(a)) { return false; }
+        formats.color[i] = a.format;
+    }
+    if (targets.depth.view) {
+        const auto mask = aspects(targets.depth.format);
+        if (mask == 0 || mask == VK_IMAGE_ASPECT_COLOR_BIT) { return fail(error, "invalid depth/stencil format"); }
+        if (!include(targets.depth)) { return false; }
+        if (mask & VK_IMAGE_ASPECT_DEPTH_BIT) { formats.depth = targets.depth.format; }
+        if (mask & VK_IMAGE_ASPECT_STENCIL_BIT) { formats.stencil = targets.depth.format; }
+    }
+    return true;
+}
+
+VkRect2D scissor(const VkRecordState& state, VkExtent2D extent) {
+    if (!state.has_scissor[0]) { return {{0, 0}, extent}; }
+    const auto& s = state.scissors[0];
+    auto clip = [](int64_t x, uint32_t limit) { return std::clamp<int64_t>(x, 0, limit); };
+    const auto x = clip(s.offset.x, extent.width);
+    const auto y = clip(s.offset.y, extent.height);
+    return {{int32_t(x), int32_t(y)},
+            {uint32_t(clip(int64_t(s.offset.x) + s.extent.width, extent.width) - x),
+             uint32_t(clip(int64_t(s.offset.y) + s.extent.height, extent.height) - y)}};
+}
+
+VkCompareOp compare_op(uint32_t v) {
+    if (v >= 1 && v <= 8) { return VkCompareOp(v - 1); }
+    if (v >= 0x200 && v <= 0x207) { return VkCompareOp(v - 0x200); }
+    return VK_COMPARE_OP_ALWAYS;
+}
+
+VkStencilOp stencil_op(uint32_t v) {
+    return v >= 1 && v <= 8 ? VkStencilOp(v - 1) : VK_STENCIL_OP_KEEP;
+}
+
+VkBlendOp blend_op(uint32_t v) {
+    return v >= 1 && v <= 5 ? VkBlendOp(v - 1) : VK_BLEND_OP_ADD;
+}
+
+VkBlendFactor blend_factor(uint32_t v, VkBlendFactor fallback) {
+    switch (v) {
+        case 1: return VK_BLEND_FACTOR_ZERO;
+        case 2: return VK_BLEND_FACTOR_ONE;
+        case 3: return VK_BLEND_FACTOR_SRC_COLOR;
+        case 4: return VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR;
+        case 5: return VK_BLEND_FACTOR_SRC_ALPHA;
+        case 6: return VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        case 7: return VK_BLEND_FACTOR_DST_ALPHA;
+        case 8: return VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        case 9: return VK_BLEND_FACTOR_DST_COLOR;
+        case 10: return VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+        case 11: return VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
+        case 14: case 0x41: case 0x61: return VK_BLEND_FACTOR_CONSTANT_COLOR;
+        case 15: case 0x42: case 0x62: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+        case 0x43: case 0x63: return VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        case 0x44: case 0x64: return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        case 16: case 0x21: return VK_BLEND_FACTOR_SRC1_COLOR;
+        case 17: case 0x22: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+        case 18: case 0x23: return VK_BLEND_FACTOR_SRC1_ALPHA;
+        case 19: case 0x24: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+        default: return fallback;
+    }
+}
+
+enum class Numeric { Float, Uint, Sint };
+
+Numeric numeric(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8_UINT: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_R16_UINT: case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16B16_UINT:
+        case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            return Numeric::Uint;
+        case VK_FORMAT_R8_SINT: case VK_FORMAT_R8G8_SINT: case VK_FORMAT_R8G8B8_SINT: case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_R16_SINT: case VK_FORMAT_R16G16_SINT: case VK_FORMAT_R16G16B16_SINT:
+        case VK_FORMAT_R16G16B16A16_SINT: case VK_FORMAT_R32_SINT: case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32B32_SINT: case VK_FORMAT_R32G32B32A32_SINT: case VK_FORMAT_A2B10G10R10_SINT_PACK32:
+            return Numeric::Sint;
+        default: return Numeric::Float;
+    }
+}
+
+// Vertex streams preserve RGB strides, unlike textures. Scaled 32-bit inputs require CPU conversion.
+VkFormat vertex_format(uint32_t index) {
+    static constexpr VkFormat regular[] = {
+        VK_FORMAT_UNDEFINED,
+        VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
+        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM, VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
+        VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT,
+        VK_FORMAT_R8G8_UNORM, VK_FORMAT_R8G8_SNORM, VK_FORMAT_R8G8_UINT, VK_FORMAT_R8G8_SINT,
+        VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R16G16_UNORM, VK_FORMAT_R16G16_SNORM, VK_FORMAT_R16G16_UINT, VK_FORMAT_R16G16_SINT,
+        VK_FORMAT_R32G32_SFLOAT, VK_FORMAT_R32G32_UINT, VK_FORMAT_R32G32_SINT,
+        VK_FORMAT_R8G8B8_UNORM, VK_FORMAT_R8G8B8_SNORM, VK_FORMAT_R8G8B8_UINT, VK_FORMAT_R8G8B8_SINT,
+        VK_FORMAT_R16G16B16_SFLOAT, VK_FORMAT_R16G16B16_UNORM, VK_FORMAT_R16G16B16_SNORM, VK_FORMAT_R16G16B16_UINT,
+        VK_FORMAT_R16G16B16_SINT, VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32_SINT,
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SNORM, VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UNORM, VK_FORMAT_R16G16B16A16_SNORM,
+        VK_FORMAT_R16G16B16A16_UINT, VK_FORMAT_R16G16B16A16_SINT,
+        VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_R32G32B32A32_SINT};
+    static constexpr VkFormat packed[] = {
+        VK_FORMAT_R4G4B4A4_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16, VK_FORMAT_R5G5B5A1_UNORM_PACK16,
+        VK_FORMAT_R5G6B5_UNORM_PACK16, VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_FORMAT_A2B10G10R10_UINT_PACK32,
+        VK_FORMAT_B10G11R11_UFLOAT_PACK32, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32};
+    static constexpr VkFormat scaled[] = {
+        VK_FORMAT_R8_USCALED, VK_FORMAT_R8_SSCALED, VK_FORMAT_R16_USCALED, VK_FORMAT_R16_SSCALED,
+        VK_FORMAT_R8G8_USCALED, VK_FORMAT_R8G8_SSCALED, VK_FORMAT_R16G16_USCALED, VK_FORMAT_R16G16_SSCALED,
+        VK_FORMAT_R8G8B8_USCALED, VK_FORMAT_R8G8B8_SSCALED, VK_FORMAT_R16G16B16_USCALED, VK_FORMAT_R16G16B16_SSCALED,
+        VK_FORMAT_R8G8B8A8_USCALED, VK_FORMAT_R8G8B8A8_SSCALED, VK_FORMAT_R16G16B16A16_USCALED,
+        VK_FORMAT_R16G16B16A16_SSCALED, VK_FORMAT_A2B10G10R10_SNORM_PACK32, VK_FORMAT_A2B10G10R10_SINT_PACK32,
+        VK_FORMAT_A2B10G10R10_USCALED_PACK32, VK_FORMAT_A2B10G10R10_SSCALED_PACK32};
+    if (index < std::size(regular)) { return regular[index]; }
+    if (index >= 0x39 && index <= 0x40) { return packed[index - 0x39]; }
+    if (index >= 0x51 && index <= 0x64) { return scaled[index - 0x51]; }
+    if (index >= 0x6d && index <= 0x78) { return regular[index - 0x6d + 0x25]; }
+    if (index == 0x99 || index == 0x9a) { return VK_FORMAT_B8G8R8A8_UNORM; }
+    return VK_FORMAT_UNDEFINED;
+}
+
+struct Module {
+    VkShaderModule module{};
+    // ShaderCache may retire an entry and Vulkan may immediately recycle its module handle. Compare ownership
+    // identities too, without keeping an obsolete module or its SPIR-V alive.
+    std::weak_ptr<CachedShader> owner;
+    std::strong_ordering operator<=>(const Module& other) const {
+        if (module != other.module) { return std::compare_three_way{}(module, other.module); }
+        if (owner.owner_before(other.owner)) { return std::strong_ordering::less; }
+        if (other.owner.owner_before(owner)) { return std::strong_ordering::greater; }
+        return std::strong_ordering::equal;
+    }
+};
+
+struct Stencil {
+    VkStencilOp fail{}, pass{}, depth_fail{};
+    VkCompareOp compare{};
+    auto operator<=>(const Stencil&) const = default;
+
+    VkStencilOpState vk() const { return {fail, pass, depth_fail, compare, 0, 0, 0}; }
+};
+
+struct Raster {
+    VkPrimitiveTopology topology{};
+    VkCullModeFlags cull{};
+    VkFrontFace front{};
+    VkCompareOp depth_compare{};
+    Stencil stencil[2]{};
+    bool restart{}, discard{}, depth_bias{}, depth_test{}, depth_write{}, depth_bounds{}, stencil_test{};
+    auto operator<=>(const Raster&) const = default;
+};
+
+struct Blend {
+    VkBlendFactor src{}, dst{}, src_alpha{}, dst_alpha{};
+    VkBlendOp color_op{}, alpha_op{};
+    VkColorComponentFlags mask{};
+    bool enabled{};
+    auto operator<=>(const Blend&) const = default;
+};
+
+struct Stream {
+    uint32_t slot{}, stride{}, divisor{};
+    auto operator<=>(const Stream&) const = default;
+};
+
+struct Attrib {
+    uint32_t location{}, slot{}, offset{};
+    VkFormat format{};
+    auto operator<=>(const Attrib&) const = default;
+};
+
+struct GraphicsPipelineKey {
+    Module shaders[5];
+    VkPipelineLayout layout{};
+    Formats formats;
+    VkPrimitiveTopology topology{};
+    VkPolygonMode polygon = VK_POLYGON_MODE_FILL;
+    VkLogicOp logic = VK_LOGIC_OP_COPY;
+    bool dynamic{}, depth_clamp{}, alpha_coverage{};
+    uint32_t patches{};
+    Blend blend[8]{};
+    uint32_t stream_count{}, attrib_count{};
+    Stream streams[17]{};
+    Attrib attribs[32]{};
+    Raster fallback;
+    auto operator<=>(const GraphicsPipelineKey&) const = default;
+};
+
+bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t mask, VertexBindings& output,
+                  std::string& error) {
+    const auto& layout = state.pipeline.vertex_layout;
+    bool bound[16]{};
+    for (const auto& buffer : state.bindings.buffers) {
+        if (buffer.kind == kVertexBuffer && buffer.slot < 16) { bound[buffer.slot] = buffer.size != 0; }
+    }
+    for (uint32_t i = 0; i < 32; ++i) {
+        if (!(mask & (1u << i))) { continue; }
+        auto& attrib = key.attribs[key.attrib_count++];
+        attrib = {i, kConstantBinding, 0, VK_FORMAT_R32G32B32A32_SFLOAT};
+        if (i < 16 && i < layout.attrib_count && layout.attribs[i].enabled) {
+            const auto& input = layout.attribs[i];
+            const uint32_t slot = input.stream_index;
+            if (slot >= 16) { return fail(error, "invalid vertex stream"); }
+            const auto format = vertex_format(input.format_index);
+            if (format == VK_FORMAT_UNDEFINED) {
+                error = "unsupported NVN vertex format " + std::to_string(input.format_index);
+                return false;
+            }
+            if (bound[slot]) {
+                attrib = {i, slot, input.relative_offset, format};
+            } else if (numeric(format) != Numeric::Float) {
+                attrib.format = numeric(format) == Numeric::Uint ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32B32A32_SINT;
+                attrib.offset = 16;
+            }
+        }
+        output.used[attrib.slot] = true;
+    }
+    for (uint32_t i = 0; i <= kConstantBinding; ++i) {
+        if (!output.used[i]) { continue; }
+        auto& stream = key.streams[key.stream_count++];
+        stream.slot = i;
+        if (i < kConstantBinding && i < layout.stream_count) {
+            stream.stride = layout.stride[i];
+            stream.divisor = layout.divisor[i];
+        }
+    }
+    return true;
+}
+
+bool assemble(GraphicsPipelineKey& key, Raster& raster, const PipelineKey& state, const asagiri_op::Draw& draw,
+              bool read_only, std::string& error) {
+    // Quad indices are expanded by the draw path before submission.
+    static constexpr VkPrimitiveTopology modes[] = {
+        VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_MAX_ENUM,
+        VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
+    if (draw.mode >= std::size(modes) || draw.mode == 2) { return fail(error, "unsupported draw topology"); }
+    if (draw.mode >= 10 && draw.mode <= 13 && !key.shaders[2].module) {
+        return fail(error, "adjacency draw needs geometry shader");
+    }
+    raster.topology = modes[draw.mode];
+    if (key.shaders[3].module || key.shaders[4].module || draw.mode == 14) {
+        if (!key.shaders[3].module || !key.shaders[4].module) { return fail(error, "incomplete tessellation stages"); }
+        key.patches = state.has_bind_state[kPatchSize] ? state.bind_state[kPatchSize].patches : 1;
+        if (!key.patches || key.patches > 32) { return fail(error, "invalid patch size"); }
+        raster.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
+    }
+    key.topology = raster.topology;
+    if (key.dynamic) {
+        if (draw.mode == 3) { key.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST; }
+        if (draw.mode == 5 || draw.mode == 6 || draw.mode == 9) { key.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST; }
+        if (key.patches) { key.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST; }
+    }
+    const bool strip = draw.mode == 3 || draw.mode == 5 || draw.mode == 6 || draw.mode == 9 || draw.mode == 11 ||
+                       draw.mode == 13;
+    raster.restart = !key.patches && strip && draw.kind >= kDrawKindIndexed &&
+                     state.bind_state[kPrimitiveRestart].restart_enable;
+    const auto& poly = state.bind_state[kPolygon];
+    const uint32_t polygon = state.has_bind_state[kPolygon] ? poly.polygon_mode : 2;
+    if (polygon > 2 || poly.cull_face > 3) { return fail(error, "invalid polygon mode or cull face"); }
+    key.polygon = VkPolygonMode(2 - polygon);
+    key.depth_clamp = state.raster.depth_clamp_near;
+    key.alpha_coverage = state.bind_state[kMultisample].alpha_to_coverage_enable;
+    raster.front = poly.front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+    raster.cull = poly.cull_face;
+    raster.depth_bias = (poly.polygon_offset_enables & (1u << polygon)) != 0;
+    raster.discard = state.raster.discard;
+
+    const auto& depth = state.bind_state[kDepthStencil];
+    raster.depth_test = key.formats.depth && depth.depth_test_enable;
+    raster.depth_write = raster.depth_test && depth.depth_write_enable && !read_only;
+    raster.depth_compare = compare_op(depth.depth_func);
+    raster.depth_bounds = key.formats.depth && state.raster.depth_bounds_enabled;
+    raster.stencil_test = key.formats.stencil && depth.stencil_test_enable;
+    if (raster.stencil_test) {
+        raster.stencil[0] = {stencil_op(depth.front_fail), stencil_op(depth.front_zpass),
+                             stencil_op(depth.front_zfail), compare_op(depth.front_func)};
+        raster.stencil[1] = {stencil_op(depth.back_fail), stencil_op(depth.back_zpass),
+                             stencil_op(depth.back_zfail), compare_op(depth.back_func)};
+    }
+    if (!key.dynamic) { key.fallback = raster; }
+    const auto& color = state.bind_state[kColor];
+    if (state.has_bind_state[kColor]) {
+        if (color.logic_op > 15) { return fail(error, "invalid logic operation"); }
+        key.logic = VkLogicOp(color.logic_op);
+    }
+    for (uint32_t i = 0; i < key.formats.count; ++i) {
+        if (!key.formats.color[i]) { continue; }
+        auto& b = key.blend[i];
+        for (unsigned c = 0; c < 4; ++c) {
+            if (!state.has_bind_state[kChannelMask] || state.bind_state[kChannelMask].channel_mask[i][c]) {
+                b.mask |= 1u << c;
+            }
+        }
+        if (!color.blend_enable[i] || key.logic != VK_LOGIC_OP_COPY || numeric(key.formats.color[i]) != Numeric::Float) {
+            continue;
+        }
+        const auto& values = state.blend_targets[i];
+        if (values.advanced_mode) { return fail(error, "advanced blend not supported"); }
+        b.enabled = true;
+        b.src = blend_factor(values.blend_func[0], VK_BLEND_FACTOR_ONE);
+        b.dst = blend_factor(values.blend_func[1], VK_BLEND_FACTOR_ZERO);
+        b.src_alpha = blend_factor(values.blend_func[2], VK_BLEND_FACTOR_ONE);
+        b.dst_alpha = blend_factor(values.blend_func[3], VK_BLEND_FACTOR_ZERO);
+        b.color_op = blend_op(values.rgb_equation);
+        b.alpha_op = blend_op(values.alpha_equation);
+    }
+    return true;
+}
+
+constexpr VkDynamicState kDynamicStates[] = {
+    VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BIAS,
+    VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_DEPTH_BOUNDS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+    VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,
+    VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
+constexpr uint32_t kBaseDynamicCount = 9;
+
+VkResult create_pipeline(const VulkanLoader& vk, VkDevice device, VkPipelineCache cache,
+                         const GraphicsPipelineKey& key, VkPipeline* out) {
+    VkPipelineShaderStageCreateInfo stages[5]{};
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < 5; ++i) {
+        if (!key.shaders[i].module) { continue; }
+        auto& stage = stages[count++];
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = kStages[i];
+        stage.module = key.shaders[i].module;
+        stage.pName = "main";
+    }
+
+    VkVertexInputBindingDescription streams[17]{};
+    VkVertexInputAttributeDescription attrs[32]{};
+    VkVertexInputBindingDivisorDescriptionEXT divisors[16]{};
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisor{};
+    divisor.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+    divisor.pVertexBindingDivisors = divisors;
+    for (uint32_t i = 0; i < key.stream_count; ++i) {
+        const auto& s = key.streams[i];
+        streams[i] = {s.slot, s.stride, s.divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+        if (s.divisor > 1) { divisors[divisor.vertexBindingDivisorCount++] = {s.slot, s.divisor}; }
+    }
+    for (uint32_t i = 0; i < key.attrib_count; ++i) {
+        const auto& a = key.attribs[i];
+        attrs[i] = {a.location, a.slot, a.format, a.offset};
+    }
+    VkPipelineVertexInputStateCreateInfo vertex{};
+    vertex.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    if (divisor.vertexBindingDivisorCount) { vertex.pNext = &divisor; }
+    vertex.vertexBindingDescriptionCount = key.stream_count;
+    vertex.pVertexBindingDescriptions = streams;
+    vertex.vertexAttributeDescriptionCount = key.attrib_count;
+    vertex.pVertexAttributeDescriptions = attrs;
+
+    const auto& f = key.fallback;
+    VkPipelineInputAssemblyStateCreateInfo assembly{};
+    assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    assembly.topology = key.topology;
+    assembly.primitiveRestartEnable = f.restart;
+    VkPipelineTessellationStateCreateInfo tess{};
+    tess.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
+    tess.patchControlPoints = key.patches;
+    VkPipelineViewportStateCreateInfo viewport{};
+    viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{};
+    raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    raster.depthClampEnable = key.depth_clamp;
+    raster.rasterizerDiscardEnable = f.discard;
+    raster.polygonMode = key.polygon;
+    raster.cullMode = f.cull;
+    raster.frontFace = f.front;
+    raster.depthBiasEnable = f.depth_bias;
+    raster.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = key.formats.samples;
+    ms.alphaToCoverageEnable = key.alpha_coverage;
+    VkPipelineDepthStencilStateCreateInfo depth{};
+    depth.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    depth.depthTestEnable = f.depth_test;
+    depth.depthWriteEnable = f.depth_write;
+    depth.depthCompareOp = f.depth_compare;
+    depth.depthBoundsTestEnable = f.depth_bounds;
+    depth.stencilTestEnable = f.stencil_test;
+    depth.front = f.stencil[0].vk();
+    depth.back = f.stencil[1].vk();
+    depth.maxDepthBounds = 1.0f;
+    VkPipelineColorBlendAttachmentState blends[8]{};
+    for (uint32_t i = 0; i < key.formats.count; ++i) {
+        const auto& b = key.blend[i];
+        blends[i] = {b.enabled, b.src, b.dst, b.color_op, b.src_alpha, b.dst_alpha, b.alpha_op, b.mask};
+    }
+    VkPipelineColorBlendStateCreateInfo blend{};
+    blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    blend.logicOpEnable = key.logic != VK_LOGIC_OP_COPY;
+    blend.logicOp = key.logic;
+    blend.attachmentCount = key.formats.count;
+    blend.pAttachments = blends;
+    VkPipelineDynamicStateCreateInfo dynamic{};
+    dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dynamic.dynamicStateCount = key.dynamic ? std::size(kDynamicStates) : kBaseDynamicCount;
+    dynamic.pDynamicStates = kDynamicStates;
+    VkPipelineRenderingCreateInfo rendering{};
+    rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    rendering.colorAttachmentCount = key.formats.count;
+    rendering.pColorAttachmentFormats = key.formats.color;
+    rendering.depthAttachmentFormat = key.formats.depth;
+    rendering.stencilAttachmentFormat = key.formats.stencil;
+    VkGraphicsPipelineCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    info.pNext = &rendering;
+    info.stageCount = count;
+    info.pStages = stages;
+    info.pVertexInputState = &vertex;
+    info.pInputAssemblyState = &assembly;
+    if (key.patches) { info.pTessellationState = &tess; }
+    info.pViewportState = &viewport;
+    info.pRasterizationState = &raster;
+    info.pMultisampleState = &ms;
+    info.pDepthStencilState = &depth;
+    info.pColorBlendState = &blend;
+    info.pDynamicState = &dynamic;
+    info.layout = key.layout;
+    return vk.createGraphicsPipelines(device, cache, 1, &info, nullptr, out);
+}
+
+void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState& state, const Raster& raster,
+                 VkExtent2D extent, bool read_only) {
+    const auto& cmd = vk.commands;
+    const auto& vp = state.viewports[0];
+    auto rect = scissor(state, extent);
+    auto viewport = upper_left_viewport(vp);
+    if (!vp.has_viewport || !vp.width || !vp.height) {
+        if (vp.has_viewport) { rect.extent = {}; }
+        viewport = {0, float(extent.height), float(extent.width), -float(extent.height), viewport.minDepth,
+                    viewport.maxDepth};
+    }
+    cmd.set_viewport(cb, 0, 1, &viewport);
+    cmd.set_scissor(cb, 0, 1, &rect);
+    const auto& rs = state.pipeline.raster;
+    vk.cmdSetLineWidth(cb, rs.line_width > 0 ? rs.line_width : 1.0f);
+    vk.cmdSetDepthBias(cb, rs.polygon_offset_units, rs.polygon_offset_clamp, rs.polygon_offset_factor);
+    cmd.set_blend_constants(cb, state.blend_constants);
+    cmd.set_depth_bounds(cb, std::clamp(rs.min_depth, 0.0f, 1.0f),
+                         raster.depth_bounds ? std::clamp(rs.max_depth, 0.0f, 1.0f) : 1.0f);
+    for (uint32_t i = 0; i < 2; ++i) {
+        const auto face = i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+        cmd.set_stencil_reference(cb, face, state.stencil[kStencilWhichReference][i]);
+        cmd.set_stencil_compare_mask(cb, face, state.stencil[kStencilWhichCompareMask][i]);
+        cmd.set_stencil_write_mask(cb, face, read_only ? 0 : state.stencil[kStencilWhichWriteMask][i]);
+        if (vk.has_vk13_dynamic_state) {
+            const auto& s = raster.stencil[i];
+            vk.cmdSetStencilOp(cb, face, s.fail, s.pass, s.depth_fail, s.compare);
+        }
+    }
+    if (!vk.has_vk13_dynamic_state) { return; }
+    vk.cmdSetCullMode(cb, raster.cull);
+    vk.cmdSetFrontFace(cb, raster.front);
+    vk.cmdSetPrimitiveTopology(cb, raster.topology);
+    vk.cmdSetDepthTestEnable(cb, raster.depth_test);
+    vk.cmdSetDepthWriteEnable(cb, raster.depth_write);
+    vk.cmdSetDepthCompareOp(cb, raster.depth_compare);
+    vk.cmdSetDepthBoundsTestEnable(cb, raster.depth_bounds);
+    vk.cmdSetStencilTestEnable(cb, raster.stencil_test);
+    vk.cmdSetRasterizerDiscardEnable(cb, raster.discard);
+    vk.cmdSetDepthBiasEnable(cb, raster.depth_bias);
+    vk.cmdSetPrimitiveRestartEnable(cb, raster.restart);
+}
+
+} // namespace
+
+struct GraphicsPipelineCache::Impl {
+    const VulkanLoader& vk;
+    VkDevice device;
+    VkPipelineCache cache{};
+    std::map<GraphicsPipelineKey, VkPipeline> pipelines;
+
+    Impl(const VulkanLoader& loader, VkDevice device) : vk(loader), device(device) {}
+    ~Impl() {
+        for (const auto& pair : pipelines) { vk.destroyPipeline(device, pair.second, nullptr); }
+        if (cache) { vk.destroyPipelineCache(device, cache, nullptr); }
+    }
+
+    bool get(const GraphicsPipelineKey& key, VkPipeline& out, std::string& error) {
+        if (!cache) {
+            VkPipelineCacheCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+            if (vk.createPipelineCache(device, &info, nullptr, &cache) != VK_SUCCESS) {
+                cache = VK_NULL_HANDLE;
+                return fail(error, "vkCreatePipelineCache failed");
+            }
+        }
+        // Allocate the node before creating an owned handle. A failed creation must remain retryable.
+        auto [it, inserted] = pipelines.try_emplace(key);
+        if (inserted) {
+            const auto result = create_pipeline(vk, device, cache, key, &it->second);
+            if (result != VK_SUCCESS) {
+                if (it->second) { vk.destroyPipeline(device, it->second, nullptr); }
+                pipelines.erase(it);
+                error = "vkCreateGraphicsPipelines failed (" + std::to_string(result) + ")";
+                return false;
+            }
+        }
+        out = it->second;
+        return true;
+    }
+};
+
+GraphicsPipelineCache::GraphicsPipelineCache() = default;
+GraphicsPipelineCache::~GraphicsPipelineCache() = default;
+
+void GraphicsPipelineCache::init(const VulkanLoader& loader, VkDevice device) {
+    impl_ = std::make_unique<Impl>(loader, device);
+}
+
+void GraphicsPipelineCache::reset() { impl_.reset(); }
+
+bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state,
+                                 const asagiri_op::Draw& draw, const GraphicsShaders& shaders, VkPipelineLayout layout,
+                                 VertexBindings& bindings, std::string& error) {
+    if (!impl_ || !impl_->device || !layout || !cb || !shaders[0]) {
+        return fail(error, "graphics pipeline missing device, layout, command buffer or vertex shader");
+    }
+    const auto& vk = impl_->vk;
+    GraphicsPipelineKey key;
+    key.dynamic = vk.has_vk13_dynamic_state;
+    key.layout = layout;
+    for (uint32_t i = 0; i < shaders.size(); ++i) {
+        if (!shaders[i]) { continue; }
+        if (!shaders[i]->module || shaders[i]->stage != kStages[i]) { return fail(error, "invalid shader stage"); }
+        key.shaders[i] = {shaders[i]->module, shaders[i]};
+    }
+    Area area;
+    Raster raster;
+    VertexBindings used;
+    VkPipeline pipeline{};
+    if (!describe(targets, key.formats, area, error) ||
+        !assemble(key, raster, state.pipeline, draw, targets.depth_read_only, error) ||
+        !vertex_input(key, state, shaders[0]->bindings.header.in_mask, used, error) ||
+        !impl_->get(key, pipeline, error)) {
+        return false;
+    }
+    vk.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    set_dynamic(vk, cb, state, raster, area.extent, targets.depth_read_only);
+    bindings = used;
+    return true;
+}
+
+bool RenderPassController::matches(const RenderTargets& targets) const {
+    auto same = [](const RenderAttachment& a, const RenderAttachment& b) {
+        return a.view == b.view && a.format == b.format && a.extent.width == b.extent.width &&
+               a.extent.height == b.extent.height && a.layers == b.layers && a.samples == b.samples;
+    };
+    if (!open_ || active_.color_count != targets.color_count || active_.depth_read_only != targets.depth_read_only ||
+        !same(active_.depth, targets.depth)) {
+        return false;
+    }
+    for (uint32_t i = 0; i < targets.color_count; ++i) {
+        if (!same(active_.color[i], targets.color[i])) { return false; }
+    }
+    return true;
+}
+
+void RenderPassController::end(const VulkanLoader& loader, VkCommandBuffer cb) {
+    if (!open_) { return; }
+    loader.cmdEndRendering(cb);
+    open_ = false;
+}
+
+bool RenderPassController::start(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                                 const VkClearAttachment* clear, std::string& error) {
+    if (!cb || !loader.cmdBeginRendering || !loader.cmdEndRendering) {
+        return fail(error, "missing dynamic rendering commands");
+    }
+    Formats formats;
+    Area area;
+    if (!describe(targets, formats, area, error)) { return false; }
+    const auto attachment = [&](const RenderAttachment& a, VkImageAspectFlags aspect, uint32_t slot = 0) {
+        const bool color = aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+        const bool read_only = !color && targets.depth_read_only;
+        VkRenderingAttachmentInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        info.imageView = a.view;
+        info.imageLayout = color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
+                           read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
+                                       VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        info.storeOp = read_only ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
+        info.loadOp = a.defined ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        if (clear && (clear->aspectMask & aspect) && (!color || clear->colorAttachment == slot)) {
+            info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            info.clearValue = clear->clearValue;
+        } else if (!color && !a.defined && clear && !(clear->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT)) {
+            // Clearing one plane on a new combined image must initialize the other plane too.
+            info.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            info.clearValue.depthStencil = {1.0f, 0};
+        }
+        return info;
+    };
+    VkRenderingAttachmentInfo colors[8]{};
+    for (uint32_t i = 0; i < formats.count; ++i) {
+        colors[i] = attachment(targets.color[i], VK_IMAGE_ASPECT_COLOR_BIT, i);
+    }
+    const auto depth = attachment(targets.depth, VK_IMAGE_ASPECT_DEPTH_BIT);
+    const auto stencil = attachment(targets.depth, VK_IMAGE_ASPECT_STENCIL_BIT);
+    VkRenderingInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    info.renderArea.extent = area.extent;
+    info.layerCount = area.layers;
+    info.colorAttachmentCount = formats.count;
+    info.pColorAttachments = colors;
+    if (formats.depth) { info.pDepthAttachment = &depth; }
+    if (formats.stencil) { info.pStencilAttachment = &stencil; }
+    end(loader, cb);
+    loader.cmdBeginRendering(cb, &info);
+    open_ = true;
+    active_ = targets;
+    return true;
+}
+
+bool RenderPassController::begin(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                                 std::string& error) {
+    return matches(targets) || start(loader, cb, targets, nullptr, error);
+}
+
+bool RenderPassController::clear_color(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                                       const VkRecordState& state, const asagiri_op::ClearColor& clear,
+                                       GraphicsPipelineCache& pipelines, std::string& error) {
+    if (clear.index >= 8 || clear.mask > 15) { return fail(error, "invalid color clear slot or mask"); }
+    if (!clear.mask || clear.index >= targets.color_count || !targets.color[clear.index].view) { return true; }
+    VkClearAttachment attachment{};
+    attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    attachment.colorAttachment = clear.index;
+    std::memcpy(attachment.clearValue.color.uint32, clear.color, sizeof(clear.color));
+    return this->clear(loader, cb, targets, state, attachment, clear.mask, pipelines, error);
+}
+
+bool RenderPassController::clear_depth_stencil(const VulkanLoader& loader, VkCommandBuffer cb,
+                                               const RenderTargets& targets, const VkRecordState& state,
+                                               const asagiri_op::ClearDepthStencil& clear,
+                                               GraphicsPipelineCache& pipelines, std::string& error) {
+    if (!targets.depth.view) { return true; }
+    const auto mask = clear.stencil_mask & 0xffu;
+    VkClearAttachment attachment{};
+    if (clear.depth_enable) { attachment.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT; }
+    if (mask) { attachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT; }
+    attachment.aspectMask &= aspects(targets.depth.format);
+    if (!attachment.aspectMask) { return true; }
+    if (targets.depth_read_only) { return fail(error, "clear of read-only depth/stencil attachment"); }
+    const float depth = std::bit_cast<float>(clear.depth_bits);
+    attachment.clearValue.depthStencil = {std::isnan(depth) ? 0.0f : std::clamp(depth, 0.0f, 1.0f), clear.stencil & 0xffu};
+    return this->clear(loader, cb, targets, state, attachment, mask, pipelines, error);
+}
+
+bool RenderPassController::clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                                 const VkRecordState& state, VkClearAttachment attachment, uint32_t mask,
+                                 GraphicsPipelineCache&, std::string& error) {
+    Formats formats;
+    Area area;
+    if (!describe(targets, formats, area, error)) { return false; }
+    const VkClearRect rect{scissor(state, area.extent), 0, area.layers};
+    if (!rect.rect.extent.width || !rect.rect.extent.height) { return true; }
+    const bool color = attachment.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT;
+    if (color ? mask != 15 : (attachment.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) && mask != 255) {
+        return fail(error, "masked clear needs a graphics clear pipeline");
+    }
+    if (!matches(targets) && rect.rect.extent.width == area.extent.width && rect.rect.extent.height == area.extent.height) {
+        // Materialize the clear immediately, even if the next operation is a transfer or end of submission.
+        return start(loader, cb, targets, &attachment, error);
+    }
+    if (!loader.cmdClearAttachments) { return fail(error, "missing vkCmdClearAttachments"); }
+    if (!begin(loader, cb, targets, error)) { return false; }
+    loader.cmdClearAttachments(cb, 1, &attachment, 1, &rect);
+    return true;
+}
+
+} // namespace asagiri_vk

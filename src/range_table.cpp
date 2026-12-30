@@ -35,7 +35,7 @@ bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
 
 void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, RangeState state,
                 uint64_t writer_sync_token, asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                uint64_t device_offset) {
+                uint64_t device_offset, RangeOwner owner = {}) {
     if (start >= end) { return; }
     if (device_buffer == 0) { device_offset = 0; }
     RangeEntry entry;
@@ -46,6 +46,7 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
     entry.writer_fence = writer_fence;
     entry.device_buffer = device_buffer;
     entry.device_offset = device_offset;
+    entry.owner = std::move(owner);
     if (!out.empty() && merge_adjacent(out.back(), entry)) { return; }
     out.push_back(entry);
 }
@@ -53,14 +54,14 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
 void push_clipped(std::vector<RangeEntry>& out, const RangeEntry& entry, uint64_t start, uint64_t end) {
     if (start >= end) { return; }
     push_entry(out, start, end, entry.state, entry.writer_sync_token, entry.writer_fence, entry.device_buffer,
-               clipped_device_offset(entry, start));
+               clipped_device_offset(entry, start), entry.owner);
 }
 
 } // namespace
 
 void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
                                   asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                                  uint64_t device_offset) {
+                                  uint64_t device_offset, RangeOwner owner) {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
     std::vector<RangeEntry> out;
@@ -69,7 +70,7 @@ void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t wr
         if (entry.start < address) { push_clipped(out, entry, entry.start, std::min(entry.end, address)); }
     }
     push_entry(out, address, end, RangeState::GPU_WRITTEN, writer_sync_token, writer_fence, device_buffer,
-               device_offset);
+               device_offset, std::move(owner));
     for (const RangeEntry& entry : entries_) {
         if (entry.end > end) { push_clipped(out, entry, std::max(entry.start, end), entry.end); }
     }
@@ -108,7 +109,7 @@ void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writ
     for (const RangeEntry& entry : entries_) {
         if (entry.end <= address || entry.start >= end) {
             push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset);
+                       entry.device_buffer, entry.device_offset, entry.owner);
             continue;
         }
         if (entry.start < address) { push_clipped(out, entry, entry.start, address); }
@@ -133,7 +134,7 @@ void RangeTable::invalidate(uint64_t address, uint64_t length) {
     for (const RangeEntry& entry : entries_) {
         if (entry.end <= address || entry.start >= end) {
             push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset);
+                       entry.device_buffer, entry.device_offset, entry.owner);
             continue;
         }
         if (entry.start < address) { push_clipped(out, entry, entry.start, address); }

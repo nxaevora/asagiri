@@ -1,0 +1,79 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#pragma once
+
+#include "shader_cache.h"
+
+namespace asagiri_vk {
+
+struct RenderAttachment {
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkExtent2D extent{};
+    uint32_t layers = 1;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    bool defined = true;
+};
+
+struct RenderTargets {
+    uint32_t color_count = 0;
+    RenderAttachment color[8];
+    RenderAttachment depth;
+    bool depth_read_only = false;
+};
+
+// Binding 16 is the constant stream in the zero buffer at byte 65504.
+struct VertexBindings {
+    bool used[17] = {};
+};
+
+class GraphicsPipelineCache {
+public:
+    GraphicsPipelineCache();
+    ~GraphicsPipelineCache();
+    GraphicsPipelineCache(const GraphicsPipelineCache&) = delete;
+    GraphicsPipelineCache& operator=(const GraphicsPipelineCache&) = delete;
+
+    void init(const VulkanLoader& loader, VkDevice device);
+    void reset();
+
+    // Reapply all dynamic state, even after a masked clear or a command buffer boundary.
+    bool bind(VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state, const asagiri_op::Draw& draw,
+              const GraphicsShaders& shaders, VkPipelineLayout layout, VertexBindings& bindings, std::string& error);
+
+private:
+    friend class RenderPassController;
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// One controller per command buffer. If !matches(), end the old pass and transition the new attachments before
+// begin() or clear_*(). End before barriers, transfers, or vkEndCommandBuffer.
+class RenderPassController {
+public:
+    bool matches(const RenderTargets& targets) const;
+    void end(const VulkanLoader& loader, VkCommandBuffer cb);
+    bool begin(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, std::string& error);
+    bool clear_color(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                     const VkRecordState& state, const asagiri_op::ClearColor& clear, GraphicsPipelineCache& pipelines,
+                     std::string& error);
+    bool clear_depth_stencil(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+                             const VkRecordState& state, const asagiri_op::ClearDepthStencil& clear,
+                             GraphicsPipelineCache& pipelines, std::string& error);
+
+    bool open() const { return open_; }
+    // A masked clear uses push constants. Invalidate the command buffer's PushState if this changes.
+    uint64_t clear_serial() const { return clear_serial_; }
+
+private:
+    bool open_ = false;
+    RenderTargets active_;
+    uint64_t clear_serial_ = 0;
+
+    bool start(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
+               const VkClearAttachment* clear, std::string& error);
+    bool clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state,
+               VkClearAttachment attachment, uint32_t mask, GraphicsPipelineCache& pipelines, std::string& error);
+};
+
+} // namespace asagiri_vk

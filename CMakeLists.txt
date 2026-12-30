@@ -34,6 +34,24 @@ find_package(Threads REQUIRED)
 
 add_library(asagiri STATIC
     src/asagiri_stub.cpp
+    src/blocklinear.cpp
+    src/backend.cpp
+    src/buffer_ops.cpp
+    src/buffer_cache.cpp
+    src/descriptor_decode.cpp
+    src/graphics_pipeline.cpp
+    src/nvn_format.cpp
+    src/shader_cache.cpp
+    src/texture_cache.cpp
+    src/texture_upload.cpp
+    src/texture_decode.cpp
+    src/descriptors.cpp
+    src/present.cpp
+    src/render.cpp
+    src/transfer.cpp
+    src/image_layout.cpp
+    src/staging_ring.cpp
+    src/vk_memory.cpp
     src/object_cache.cpp
     src/op_decode.cpp
     src/range_table.cpp
@@ -96,6 +114,32 @@ if(ASAGIRI_BUILD_TESTS)
     target_include_directories(asagiri_test_op_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_compile_options(asagiri_test_op_decode PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_op_decode COMMAND asagiri_test_op_decode)
+
+    function(asagiri_vulkan_test name)
+        set(target asagiri_test_${name})
+        add_executable(${target} tests/test_${name}.cpp ${ARGN})
+        target_link_libraries(${target} PRIVATE asagiri Vulkan::Headers Threads::Threads)
+        target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        target_compile_definitions(${target} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
+        target_compile_options(${target} PRIVATE -Wall -Wextra)
+        add_test(NAME ${target} COMMAND ${target})
+        set_tests_properties(${target} PROPERTIES TIMEOUT 60)
+    endfunction()
+
+    asagiri_vulkan_test(vulkan_loader)
+    asagiri_vulkan_test(texture_core)
+    asagiri_vulkan_test(texture_decode)
+    asagiri_vulkan_test(buffer_cache tests/render_fixture.cpp)
+    asagiri_vulkan_test(compute_dispatch tests/render_fixture.cpp)
+    asagiri_vulkan_test(textured_draw tests/render_fixture.cpp)
+    asagiri_vulkan_test(sparse_draw tests/render_fixture.cpp)
+    asagiri_vulkan_test(texture_transfer tests/render_fixture.cpp)
+    asagiri_vulkan_test(present tests/render_fixture.cpp)
+    asagiri_vulkan_test(shader_cache)
+    asagiri_vulkan_test(graphics_pipeline src/vk_mock.cpp)
+    asagiri_vulkan_test(vk_memory)
+    asagiri_vulkan_test(staging_ring)
+    asagiri_vulkan_test(image_layout src/vk_mock.cpp)
 
     add_executable(asagiri_test_vk_record tests/test_vk_record.cpp src/vk_mock.cpp)
     target_link_libraries(asagiri_test_vk_record PRIVATE asagiri Vulkan::Headers)

@@ -131,6 +131,7 @@ const char* Cache::capture(const asagiri_op::DecodedOp& op, const asagiri_callba
         }
         case kNvnOpBindProgram: {
             const auto& bind = std::get<BindProgram>(op.value);
+            if (!bind.program && !bind.program_mask) { return nullptr; }
             const Identity id{ASAGIRI_OBJECT_PROGRAM, bind.program, bind.generation};
             if (const char* error = pin(id, callbacks, user, out)) { return error; }
             const auto& desc = std::get<asagiri_program_desc>(*out.at(id));

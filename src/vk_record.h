@@ -29,7 +29,16 @@ inline constexpr uint32_t kStencilFaceFront = 1;
 inline constexpr uint32_t kStencilFaceBack = 2;
 inline constexpr uint32_t kStencilFaceBoth = kStencilFaceFront | kStencilFaceBack;
 inline constexpr uint32_t kDrawKindArrays = 0;
-inline constexpr uint32_t kDrawKindIndexed = 1;
+inline constexpr uint32_t kDrawKindArraysInstanced = 1;
+inline constexpr uint32_t kDrawKindIndexed = 2;
+inline constexpr uint32_t kDrawKindBaseVertex = 3;
+inline constexpr uint32_t kDrawKindIndexedInstanced = 4;
+
+inline bool instanced(const asagiri_op::Draw& d) {
+    return d.kind == kDrawKindArraysInstanced || d.kind == kDrawKindIndexedInstanced;
+}
+
+inline bool empty_draw(const asagiri_op::Draw& d) { return !d.count || (instanced(d) && !d.instances); }
 
 // Vertex input state for pipeline creation (decode-once pipeline cache task).
 struct VertexLayoutKey {
@@ -51,6 +60,8 @@ struct PipelineKey {
     VertexLayoutKey vertex_layout;
     asagiri_op::BindStateValues bind_state[kBindStateKindCount] = {};
     bool has_bind_state[kBindStateKindCount] = {};
+    asagiri_op::BindStateValues blend_targets[8] = {};
+    bool has_blend_target[8] = {};
 };
 
 // Render target views for framebuffer creation (render pass task).
@@ -105,7 +116,8 @@ struct BindingTable {
     std::vector<ImageBinding> images;
     std::vector<BufferBinding> buffers;
     std::vector<TextureBinding> textures;
-    std::vector<ProgramBinding> programs;
+    ProgramBinding active_program[asagiri_op::kMaxProgramStages] = {};
+    uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
 };
 
 struct ClearColorIntent {
@@ -138,9 +150,17 @@ struct VkRecordState {
     FramebufferKey framebuffer;
     BindingTable bindings;
     ViewportState viewports[kMaxViewports];
+    VkRect2D scissors[kMaxViewports] = {};
+    bool has_scissor[kMaxViewports] = {};
+    float blend_constants[4] = {};
+    uint32_t stencil[3][2] = {{0, 0}, {0xff, 0xff}, {0xff, 0xff}};
     std::vector<ClearColorIntent> clear_colors;
     std::vector<ClearDepthStencilIntent> clear_depth_stencils;
 };
+
+// Preflight and recording share the same logical state transitions.
+void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op);
+VkViewport upper_left_viewport(const ViewportState& vp);
 
 struct VkCommandFns {
     PFN_vkCmdSetViewport set_viewport = nullptr;
@@ -153,6 +173,21 @@ struct VkCommandFns {
     PFN_vkCmdDraw draw = nullptr;
     PFN_vkCmdDrawIndexed draw_indexed = nullptr;
     PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
+    PFN_vkCmdCopyBuffer copy_buffer = nullptr;
+    PFN_vkCmdFillBuffer fill_buffer = nullptr;
+    PFN_vkCmdUpdateBuffer update_buffer = nullptr;
+    PFN_vkCmdBindVertexBuffers bind_vertex_buffers = nullptr;
+    PFN_vkCmdBindIndexBuffer bind_index_buffer = nullptr;
+    PFN_vkCmdCopyBufferToImage copy_buffer_to_image = nullptr;
+    PFN_vkCmdCopyImageToBuffer copy_image_to_buffer = nullptr;
+    PFN_vkCmdCopyImage copy_image = nullptr;
+    PFN_vkCmdBlitImage blit_image = nullptr;
+    PFN_vkCmdResolveImage resolve_image = nullptr;
+    PFN_vkCmdClearColorImage clear_color_image = nullptr;
+    PFN_vkCmdClearDepthStencilImage clear_depth_stencil_image = nullptr;
+    PFN_vkCmdClearAttachments clear_attachments = nullptr;
+    PFN_vkCmdBeginRendering begin_rendering = nullptr;
+    PFN_vkCmdEndRendering end_rendering = nullptr;
 };
 
 using VkRecordLogFn = void (*)(void* user_data, const char* message);
