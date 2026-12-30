@@ -48,6 +48,23 @@ void PageSet::insert(uint64_t page) {
     if (slot == kEmpty) { slot = page; ++count_; }
 }
 
+void PageSet::clear() noexcept {
+    if (count_) { std::fill(slots_.begin(), slots_.end(), kEmpty); }
+    count_ = 0;
+}
+
+bool PageSet::erase_and_check(uint64_t page) {
+    const auto old = count_;
+    erase(page);
+    return count_ != old;
+}
+
+bool PageSet::erase_range_and_check(uint64_t lo, uint64_t hi) {
+    const auto old = count_;
+    erase_range(lo, hi);
+    return count_ != old;
+}
+
 void PageSet::erase(uint64_t page) {
     if (slots_.empty()) { return; }
     auto hole = find(page);
@@ -153,15 +170,22 @@ bool BufferPlan::request(Span span, std::string& error) {
     }
     uint64_t start = span.address & ~kMask;
     uint64_t end = (span.address + span.size + kMask) & ~kMask;
-    auto it = requests.lower_bound(start);
-    if (it != requests.begin() && std::prev(it)->second > start) { --it; }
-    if (it != requests.end() && it->first <= start && it->second >= end) { return true; }
-    while (it != requests.end() && it->first < end) {
-        start = std::min(start, it->first);
-        end = std::max(end, it->second);
-        it = requests.erase(it);
+    if (start >= last_req_start && end <= last_req_end) { return true; }
+    auto first = std::lower_bound(requests.begin(), requests.end(), start,
+                                  [](auto e, uint64_t at) { return e.end < at; });
+    auto last = first;
+    while (last != requests.end() && last->start <= end) {
+        start = std::min(start, last->start);
+        end = std::max(end, last->end);
+        ++last;
     }
-    requests.emplace_hint(it, start, end);
+    if (first == last) { requests.insert(first, {start, end}); }
+    else {
+        *first = {start, end};
+        requests.erase(first + 1, last);
+    }
+    last_req_start = start;
+    last_req_end = end;
     return true;
 }
 
@@ -201,6 +225,27 @@ void OwnedSpans::mark_gpu_written(uint64_t address, uint64_t size) {
     entries_.erase(first + 1, last);
 }
 
+bool OwnedSpans::erase_range(uint64_t address, uint64_t size) {
+    const auto end = address + std::min(size, UINT64_MAX - address);
+    auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
+                                  [](Interval e, uint64_t at) { return e.end <= at; });
+    if (end == address || first == entries_.end() || first->start >= end) { return false; }
+    if (first->start < address) {
+        const auto tail = first->end;
+        first->end = address;
+        ++first;
+        if (tail > end) {
+            entries_.insert(first, {end, tail});
+            return true;
+        }
+    }
+    auto last = first;
+    while (last != entries_.end() && last->end <= end) { ++last; }
+    if (last != entries_.end() && last->start < end) { last->start = end; }
+    entries_.erase(first, last);
+    return true;
+}
+
 bool BufferPlan::write(Span span, std::string& error) {
     return write_inline(span, nullptr, error);
 }
@@ -212,14 +257,16 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error) 
         w.inline_len = uint8_t(span.size);
         std::memcpy(w.inline_data.data(), bytes, w.inline_len);
     }
+    bool invalidated = staged_subpages.erase_range(span.address, span.size);
     if (span.size > 64 * kPage) {
-        staged_pages.erase_range(span.address, span.address + span.size);
+        invalidated |= staged_pages.erase_range_and_check(span.address, span.address + span.size);
     } else {
         for (auto p = span.address & ~(kPage - 1); p < span.address + span.size; p += kPage) {
             written_pages.insert(p);
-            staged_pages.erase(p);
+            invalidated |= staged_pages.erase_and_check(p);
         }
     }
+    if (invalidated) { has_fallback = true; }
     // Interleaved captures need exact ownership immediately. Update only the affected intervals.
     owned.mark_gpu_written(span.address, span.size);
     return true;
@@ -299,10 +346,10 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 error = "invalid guest buffer read at " + std::to_string(cursor);
                 return false;
             }
-            if (n == kPage) {
+            if (n == kPage && !plan.written_pages.contains(page)) {
                 uint64_t length = kPage;
                 while (length < kUploadBatch && length + kPage <= end - cursor &&
-                       !plan.staged_pages.contains(cursor + length)) {
+                       !plan.written_pages.contains(cursor + length) && !plan.staged_pages.contains(cursor + length)) {
                     length += kPage;
                 }
                 const auto* direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, length));
@@ -320,7 +367,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                         continue;
                     }
                 }
-            } else if (page && !owned.overlaps_gpu_written(page, kPage)) {
+            } else if (page && !plan.written_pages.contains(page) && !owned.overlaps_gpu_written(page, kPage)) {
                 const auto* full = static_cast<const uint8_t*>(callbacks.memory_find(user, page, kPage));
                 if (full) {
                     if (!mapped_pages(page, full, kPage)) { return false; }
@@ -329,24 +376,36 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 }
             }
             // A sparse mapping or a GPU-owned neighbor forbids widening. Only update the requested bytes.
-            plan.has_fallback = true;
-            plan.written_pages.insert(page);
-            invalidate(cursor, n);
-            const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, n));
-            if (bytes) {
-                has_data = true;
-            } else {
-                stage_scratch_.resize(n);
-                bool mapped;
-                if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, stage_scratch_.data(), n, &mapped)) {
-                    error = "invalid guest buffer read at " + std::to_string(cursor);
-                    return false;
+            const auto limit = cursor + n;
+            while (cursor < limit) {
+                const auto& spans = plan.staged_subpages.entries();
+                auto it = std::lower_bound(spans.begin(), spans.end(), cursor,
+                                           [](auto e, uint64_t at) { return e.end <= at; });
+                if (it != spans.end() && it->start <= cursor) {
+                    has_data = true;
+                    cursor = std::min(limit, it->end);
+                    continue;
                 }
-                has_data |= mapped;
-                bytes = stage_scratch_.data();
+                const auto len = (it == spans.end() ? limit : std::min(limit, it->start)) - cursor;
+                plan.written_pages.insert(page);
+                invalidate(cursor, len);
+                const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, len));
+                if (bytes) { has_data = true; }
+                else {
+                    stage_scratch_.resize(len);
+                    bool mapped;
+                    if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, stage_scratch_.data(), len, &mapped)) {
+                        error = "invalid guest buffer read at " + std::to_string(cursor);
+                        return false;
+                    }
+                    has_data |= mapped;
+                    bytes = stage_scratch_.data();
+                }
+                if (!upload(cursor, bytes, len)) { return false; }
+                plan.staged_subpages.mark_gpu_written(cursor, len);
+                cursor += len;
             }
-            if (!upload(cursor, bytes, n)) { return false; }
-            cursor += n;
+
         }
         return true;
     };

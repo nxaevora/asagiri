@@ -39,6 +39,9 @@ public:
     bool contains(uint64_t page) const;
     void insert(uint64_t page);
     void erase(uint64_t page);
+    void clear() noexcept;
+    bool erase_and_check(uint64_t page);
+    bool erase_range_and_check(uint64_t lo, uint64_t hi);
     void erase_range(uint64_t lo, uint64_t hi);
 
 private:
@@ -75,6 +78,8 @@ struct PendingDigest {
 class OwnedSpans {
 public:
     struct Interval { uint64_t start, end; };
+    bool erase_range(uint64_t address, uint64_t size);
+    void clear() noexcept { entries_.clear(); }
     void copy_gpu_written(const RangeTable& table);
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     void mark_gpu_written(uint64_t address, uint64_t size);
@@ -93,7 +98,9 @@ struct BufferPlan {
     uint64_t serial = 0;
     uint64_t sync_token = 0;
     OwnedSpans owned;
-    std::map<uint64_t, uint64_t> requests;
+    OwnedSpans staged_subpages;
+    std::vector<OwnedSpans::Interval> requests;
+    uint64_t last_req_start = 0, last_req_end = 0;
     std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
     PageSet written_pages;
     PageSet staged_pages;

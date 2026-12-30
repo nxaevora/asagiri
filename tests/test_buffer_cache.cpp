@@ -76,7 +76,7 @@ void page_digests() {
 
     std::vector<uint8_t> data(4097, 0x3c);
     auto* bytes = data.data() + 1;
-    for (unsigned n : {0, 1, 7, 15, 16, 63, 64, 65, 4096}) {
+    for (unsigned n : {0, 1, 7, 15, 16, 63, 64, 65, 255, 256, 383, 4096}) {
         const auto digest = hash_bytes_128(bytes, n);
         check(digest != hash_bytes_128(bytes, n ? n - 1 : 1), "length changes hash");
         for (unsigned i = 0; i < n; ++i) {
@@ -352,7 +352,7 @@ void staging(Fixture& f) {
     check(f.ctx.vk.queueSubmit(f.ctx.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
           f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "submit uploads");
     vk.destroyCommandPool(f.ctx.device, pool, nullptr);
-    check(transfers == 4 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
+    check(transfers == 1 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
     cache.finish(first, true);
     cache.commit(first);
     BufferPlan second;
@@ -380,8 +380,27 @@ void staging(Fixture& f) {
     check(fourth.write({base, 64}, error), "overwrite staged page");
     stage(fourth, 768);
     check(fourth.uploads.size() == 2 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
+    check(fourth.has_fallback, "overwritten full upload must preserve order");
+    BufferPlan partial;
+    partial.serial = 5;
+    check(partial.write({base, 16}, error), "partial GPU ownership");
+    stage(partial, 256);
+    stage(partial, 256);
+    check(partial.uploads.size() == 1 && !partial.has_fallback, "reuse sub-page");
+    check(cache.stage(partial, {base + 384, 384}, "UBO", callbacks, &f, error), "overlap sub-page");
+    check(partial.uploads.size() == 2 && partial.uploads.back().address == base + 512 &&
+          partial.uploads.back().source.size == 256 && !partial.has_fallback, "upload only missing tail");
+    check(partial.write({base + 400, 16}, error) && partial.has_fallback &&
+          partial.staged_subpages.entries().size() == 2, "split overwritten sub-page");
+
+    BufferPlan flat;
+    for (unsigned i : {5, 3, 1, 4, 4, 3}) {
+        check(flat.request({i * 65536u, 12}, error), "flat request");
+    }
+    check(flat.requests.size() == 2 && flat.requests[0].start == 65536 && flat.requests[0].end == 131072 &&
+          flat.requests[1].start == 3 * 65536 && flat.requests[1].end == 6 * 65536, "sorted union");
     BufferPlan mixed;
-    mixed.serial = 5;
+    mixed.serial = 6;
     check(mixed.write({base + 32, 64}, error) && mixed.write({base + 128, 16}, error), "track two writes");
     stage(mixed, 0);
     check(mixed.uploads.size() == 3 &&

@@ -10,6 +10,13 @@
 #include <cstdint>
 #include <cstring>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+
 namespace asagiri_mem {
 
 inline constexpr uint64_t kGuestPageBytes = 4096;
@@ -67,11 +74,62 @@ struct Digest128 {
     bool operator==(const Digest128&) const = default;
 };
 
+// These fingerprints never leave the process. Choose the same implementation for
+// all callers for the lifetime of the cache.
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
+namespace detail {
+inline bool avx2_supported() {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx2");
+#else
+    int info[4];
+    __cpuidex(info, 1, 0);
+    if (!(info[2] & (1 << 27)) || (_xgetbv(0) & 6) != 6) { return false; }
+    __cpuidex(info, 7, 0);
+    return (info[1] & (1 << 5)) != 0;
+#endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2")))
+#endif
+inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
+    const auto primes = _mm256_set_epi64x(0x2545f4914f6cdd1d, 0x165667b19e3779f9,
+                                          0x27d4eb2fc2b2ae63, 0x517cc1b727220a95);
+    const auto high = _mm256_srli_epi64(primes, 32);
+    __m256i lanes[4]{};
+    size_t i = 0;
+    for (; n - i >= 128; i += 128) {
+        for (unsigned j = 0; j < 4; ++j) {
+            const auto data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + j * 32));
+            const auto x = _mm256_xor_si256(data, primes);
+            const auto product = _mm256_add_epi64(_mm256_mul_epu32(x, primes),
+                                                  _mm256_mul_epu32(_mm256_srli_epi64(x, 32), high));
+            const auto a = _mm256_add_epi64(lanes[j], product);
+            const auto rot = _mm256_or_si256(_mm256_slli_epi64(a, 29), _mm256_srli_epi64(a, 35));
+            lanes[j] = _mm256_xor_si256(rot, data);
+        }
+    }
+    uint64_t words[16];
+    std::memcpy(words, lanes, sizeof(words));
+    for (auto w : words) {
+        h0 = std::rotl(h0 ^ w, 27) * 0x9e3779b185ebca87ull;
+        h1 = std::rotl(h1 + w, 31) * 0xc2b2ae3d27d4eb4full;
+    }
+    return i;
+}
+} // namespace detail
+#endif
+
 inline Digest128 hash_bytes_128(const uint8_t* p, size_t n) {
     uint64_t h0 = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(n);
     uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (static_cast<uint64_t>(n) << 32);
     size_t i = 0;
-    if (n >= 64) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(__AVX2__))
+    static const bool has_avx2 = detail::avx2_supported();
+    if (n >= 256 && has_avx2) { i = detail::hash_blocks(p, n, h0, h1); }
+#endif
+    if (!i && n >= 64) {
         uint64_t h2 = 0x94d049bb133111ebull, h3 = 0x2545f4914f6cdd1dull;
         auto mix = [](uint64_t h, uint64_t a, uint64_t b) {
             h = (h ^ a) * 0x9e3779b185ebca87ull;
