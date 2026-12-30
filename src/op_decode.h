@@ -42,6 +42,8 @@ inline constexpr uint32_t kNvnOpBindVertexAttrib = 19;
 inline constexpr uint32_t kNvnOpBindVertexStream = 20;
 inline constexpr uint32_t kNvnOpSetDepthRange = 21;
 inline constexpr uint32_t kNvnOpClearDepthStencil = 22;
+inline constexpr uint32_t kNvnOpEffectPoint = 0x100u;
+inline constexpr uint32_t kNvnOpBindTargetName = 0x101u;
 
 enum class DecodeResultCode : uint32_t {
     Ok = 0,
@@ -317,10 +319,20 @@ struct SetRaster {
     RasterValues values;
 };
 
+struct EffectPoint {
+    std::string point_name;
+};
+
+struct BindTargetName {
+    uint64_t texture = 0;
+    uint32_t generation = 0;
+    std::string name;
+};
+
 using DecodedValue =
     std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
                  AlphaRef, DepthRange, ClearColor, ClearDepthStencil, Barrier, BindState, BindProgram, BindVertexAttrib,
-                 SetRaster>;
+                 SetRaster, EffectPoint, BindTargetName>;
 
 struct DecodedOp {
     uint32_t code = 0;

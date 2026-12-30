@@ -1097,6 +1097,123 @@ void test_multiple_ops() {
     expect_value("multiple ops clear index", std::get<op::ClearColor>(result.ops[2].value).index, 2u);
 }
 
+std::vector<uint8_t> make_effect_point_payload(const char* point_name, uint32_t declared_name_bytes) {
+    const size_t actual = std::strlen(point_name);
+    const size_t header = 8;
+    std::vector<uint8_t> payload(header + actual, 0);
+    put_u32(payload, 0, declared_name_bytes);
+    put_u32(payload, 4, 0x5A5A5A5Au);
+    std::memcpy(payload.data() + header, point_name, actual);
+    while (payload.size() % 8 != 0) { payload.push_back(0); }
+    return payload;
+}
+
+std::vector<uint8_t> make_bind_target_name_payload(const char* target_name, uint64_t texture,
+                                                   uint32_t generation, uint32_t declared_name_bytes) {
+    const size_t actual = std::strlen(target_name);
+    const size_t header = 16;
+    std::vector<uint8_t> payload(header + actual, 0);
+    put_u64(payload, 0, texture);
+    put_u32(payload, 8, generation);
+    put_u32(payload, 12, declared_name_bytes);
+    std::memcpy(payload.data() + header, target_name, actual);
+    while (payload.size() % 8 != 0) { payload.push_back(0); }
+    return payload;
+}
+
+void test_effect_point() {
+    expect_value("effect_point op code", op::kNvnOpEffectPoint, 0x100u);
+    const std::vector<uint8_t> payload = make_effect_point_payload("post_lit_ao", 11);
+    std::vector<uint8_t> list;
+    append_entry(list, op::kNvnOpEffectPoint, payload, {});
+    const op::DecodeResult result = decode(list);
+    expect_ok("effect_point", result);
+    expect_value("effect_point ops", result.ops.size(), size_t{1});
+    if (result.ops.size() != 1) { return; }
+    expect_value("effect_point code", result.ops[0].code, 0x100u);
+    const op::EffectPoint& value = std::get<op::EffectPoint>(result.ops[0].value);
+    expect_value("effect_point name", value.point_name, std::string("post_lit_ao"));
+}
+
+void test_effect_point_errors() {
+    {
+        const std::vector<uint8_t> payload = make_effect_point_payload("post_lit_ao", 11);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpEffectPoint, payload, make_native(8));
+        expect_error("effect_point with native block", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "native_bytes");
+    }
+    {
+        const std::vector<uint8_t> payload = make_effect_point_payload("", 0);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpEffectPoint, payload, {});
+        expect_error("effect_point name_bytes 0", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "name_bytes");
+    }
+    {
+        const std::vector<uint8_t> payload = make_effect_point_payload("post_lit_ao", 64);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpEffectPoint, payload, {});
+        expect_error("effect_point name out of bounds", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "exceeds raw_bytes");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpEffectPoint, {}, {});
+        expect_error("effect_point short payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "header size");
+    }
+}
+
+void test_bind_target_name() {
+    expect_value("bind_target_name op code", op::kNvnOpBindTargetName, 0x101u);
+    const std::vector<uint8_t> payload =
+        make_bind_target_name_payload("scene_color", 0x1122334455667788ULL, 7, 11);
+    std::vector<uint8_t> list;
+    append_entry(list, op::kNvnOpBindTargetName, payload, {});
+    const op::DecodeResult result = decode(list);
+    expect_ok("bind_target_name", result);
+    expect_value("bind_target_name ops", result.ops.size(), size_t{1});
+    if (result.ops.size() != 1) { return; }
+    expect_value("bind_target_name code", result.ops[0].code, 0x101u);
+    const op::BindTargetName& value = std::get<op::BindTargetName>(result.ops[0].value);
+    expect_value("bind_target_name texture", value.texture, 0x1122334455667788ULL);
+    expect_value("bind_target_name generation", value.generation, 7u);
+    expect_value("bind_target_name name", value.name, std::string("scene_color"));
+}
+
+void test_bind_target_name_errors() {
+    {
+        const std::vector<uint8_t> payload =
+            make_bind_target_name_payload("scene_color", 0x1000ULL, 7, 11);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindTargetName, payload, make_native(8));
+        expect_error("bind_target_name with native block", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "native_bytes");
+    }
+    {
+        const std::vector<uint8_t> payload = make_bind_target_name_payload("", 0x1000ULL, 7, 0);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindTargetName, payload, {});
+        expect_error("bind_target_name name_bytes 0", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "name_bytes");
+    }
+    {
+        const std::vector<uint8_t> payload = make_bind_target_name_payload("scene_color", 0x1000ULL, 7, 64);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindTargetName, payload, {});
+        expect_error("bind_target_name name out of bounds", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "exceeds raw_bytes");
+    }
+    {
+        const std::vector<uint8_t> payload = make_bind_target_name_payload("", 0x1000ULL, 7, 0);
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindTargetName, std::vector<uint8_t>(payload.begin(), payload.begin() + 8), {});
+        expect_error("bind_target_name short payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "header size");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1122,5 +1239,9 @@ int main() {
     test_error_cases();
     test_native_errors();
     test_multiple_ops();
+    test_effect_point();
+    test_effect_point_errors();
+    test_bind_target_name();
+    test_bind_target_name_errors();
     return failures == 0 ? 0 : 1;
 }

@@ -254,6 +254,10 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
         }
         case kNvnOpClearDepthStencil:
             return require_value<ClearDepthStencil>(op, code, reason);
+        case kNvnOpEffectPoint:
+            return require_value<EffectPoint>(op, code, reason);
+        case kNvnOpBindTargetName:
+            return require_value<BindTargetName>(op, code, reason);
         default:
             code = VkRecordResultCode::UnsupportedOp;
             reason = "unsupported op " + op_label(op.code);

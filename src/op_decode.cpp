@@ -29,6 +29,8 @@ constexpr uint32_t kLegacyBindStateBytes = 28;
 constexpr uint32_t kLegacyBindProgramBytes = 740;
 constexpr uint32_t kLegacyBindVertexAttribBytes = 68;
 constexpr uint32_t kLegacySetRasterBytes = 16;
+constexpr uint32_t kEffectPointHeaderBytes = 8;
+constexpr uint32_t kBindTargetNameHeaderBytes = 16;
 
 constexpr uint32_t kTargetBytes = 56;
 constexpr uint32_t kRenderTargetsColorOffset = 8;
@@ -85,6 +87,8 @@ constexpr OpNameEntry kOpNames[] = {
     {25, "REPORT_COUNTER"},
     {27, "RESET_COUNTER"},
     {31, "REPORT_VALUE"},
+    {kNvnOpEffectPoint, "EFFECT_POINT"},
+    {kNvnOpBindTargetName, "BIND_TARGET_NAME"},
 };
 
 struct EntryError {
@@ -150,6 +154,8 @@ bool is_supported_code(uint32_t code) {
         case kNvnOpBindVertexStream:
         case kNvnOpSetDepthRange:
         case kNvnOpClearDepthStencil:
+        case kNvnOpEffectPoint:
+        case kNvnOpBindTargetName:
             return true;
         default:
             return false;
@@ -704,6 +710,49 @@ bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
     return true;
 }
 
+bool check_synthetic_header(uint32_t raw_bytes, uint32_t native_bytes, uint32_t header_bytes, EntryError& err) {
+    if (native_bytes != 0) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "synthetic op has native_bytes " + std::to_string(native_bytes));
+    }
+    if (raw_bytes < header_bytes) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "raw_bytes " + std::to_string(raw_bytes) + " is less than header size " +
+                             std::to_string(header_bytes));
+    }
+    return true;
+}
+
+bool decode_synthetic_name(const uint8_t* p, uint32_t name_offset, uint32_t name_bytes, uint32_t raw_bytes,
+                           std::string& out, EntryError& err) {
+    if (name_bytes == 0) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload, "name_bytes is 0");
+    }
+    if (name_offset > raw_bytes || name_bytes > raw_bytes - name_offset) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "name_bytes " + std::to_string(name_bytes) + " exceeds raw_bytes " +
+                             std::to_string(raw_bytes));
+    }
+    out.assign(reinterpret_cast<const char*>(p + name_offset), name_bytes);
+    return true;
+}
+
+bool decode_effect_point(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, EffectPoint& out,
+                         EntryError& err) {
+    if (!check_synthetic_header(raw_bytes, native_bytes, kEffectPointHeaderBytes, err)) { return false; }
+    const uint32_t name_bytes = read_u32(p + 0);
+    return decode_synthetic_name(p, kEffectPointHeaderBytes, name_bytes, raw_bytes, out.point_name, err);
+}
+
+bool decode_bind_target_name(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindTargetName& out,
+                             EntryError& err) {
+    if (!check_synthetic_header(raw_bytes, native_bytes, kBindTargetNameHeaderBytes, err)) { return false; }
+    out.texture = read_u64(p + 0);
+    out.generation = read_u32(p + 8);
+    const uint32_t name_bytes = read_u32(p + 12);
+    return decode_synthetic_name(p, kBindTargetNameHeaderBytes, name_bytes, raw_bytes, out.name, err);
+}
+
 bool decode_entry(uint32_t code, const uint8_t* payload, uint32_t raw_bytes, uint32_t native_bytes, DecodedOp& out,
                   EntryError& err) {
     switch (code) {
@@ -812,6 +861,18 @@ bool decode_entry(uint32_t code, const uint8_t* payload, uint32_t raw_bytes, uin
         case kNvnOpClearDepthStencil: {
             ClearDepthStencil op;
             if (!decode_clear_depth_stencil(payload, raw_bytes, native_bytes, op, err)) { return false; }
+            out.value = std::move(op);
+            return true;
+        }
+        case kNvnOpEffectPoint: {
+            EffectPoint op;
+            if (!decode_effect_point(payload, raw_bytes, native_bytes, op, err)) { return false; }
+            out.value = std::move(op);
+            return true;
+        }
+        case kNvnOpBindTargetName: {
+            BindTargetName op;
+            if (!decode_bind_target_name(payload, raw_bytes, native_bytes, op, err)) { return false; }
             out.value = std::move(op);
             return true;
         }
