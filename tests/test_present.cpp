@@ -42,11 +42,26 @@ int main() {
     rt.linear_stride = kWidth * 4;
     rt.storage_size = rt.layer_stride = rt.linear_stride * kHeight;
     f.memory[kGva].resize(rt.storage_size, 255);
+    // Empty work needs neither a framebuffer nor a shader. Exercise every draw kind and dispatch axis.
+    Words empty = clear(1);
+    empty.insert(empty.end(), {asagiri_op::kNvnOpClearDepthStencil, 16, 16, 0, 0, 1, 0, 255});
+    for (uint32_t kind = 0; kind <= 4; ++kind) {
+        for (uint32_t count : {0u, 3u}) {
+            empty.insert(empty.end(), {asagiri_op::kNvnOpDraw, 40, 40, 0, kind, 4, 1, count,
+                                       0, 0, 0, 0, 0, count ? 0u : 1u});
+        }
+    }
+    for (uint32_t axis = 0; axis < 3; ++axis) {
+        empty.insert(empty.end(), {asagiri_op::kNvnOpDispatch, 16, 16, 0, axis != 0, axis != 1, axis != 2, 0});
+    }
+    if (!f.submit(empty) || !f.written.empty()) { return 12; }
     // No prior GPU producer. The first present must use the guest surface.
     if (!f.submit({}, kAddress) || !matches(f, 7)) { return 2; }
 
     Words bind{asagiri_op::kNvnOpSetRenderTargets, 512, 512, 0, 1, 0, kAddress, 0, 1};
     bind.resize(4 + 128);
+    bind.insert(bind.end(), {asagiri_op::kNvnOpClearDepthStencil, 16, 16, 0, 0, 1, 0, 255});
+    bind.insert(bind.end(), {asagiri_op::kNvnOpClearColor, 24, 24, 0, 1, 15, 0, 0, 0, 0});
     if (!f.submit(bind)) { return 3; }
     for (uint32_t color = 0; color < 7; ++color) {
         // Inherited framebuffer, an independent flush, then no lists at all. Alternate with direct presents.

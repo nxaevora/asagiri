@@ -10,6 +10,28 @@ using namespace asagiri_op;
 using namespace asagiri_vk;
 
 namespace {
+// Both passes must skip empty work before pinning attachments or changing their tracked contents.
+bool no_work(const State& state, const Op& op) {
+    const auto& fb = state.framebuffer;
+    switch (op.code) {
+        case kNvnOpClearDepthStencil: {
+            const auto& clear = std::get<ClearDepthStencil>(op.value);
+            return !fb.depth.texture || (!clear.depth_enable && !(clear.stencil_mask & 0xffu));
+        }
+        case kNvnOpClearColor: {
+            const auto& clear = std::get<ClearColor>(op.value);
+            return !clear.mask || (clear.index < kMaxRenderTargets &&
+                                   (clear.index >= fb.count || !fb.color[clear.index].texture));
+        }
+        case kNvnOpDraw: return empty_draw(std::get<Draw>(op.value));
+        case kNvnOpDispatch: {
+            const auto& d = std::get<Dispatch>(op.value);
+            return !d.x || !d.y || !d.z;
+        }
+        default: return false;
+    }
+}
+
 bool buffer_op(uint32_t code) {
     return code == kNvnOpReportCounter || code == kNvnOpResetCounter ||
            (code >= kNvnOpSignalEvent && code <= kNvnOpUpdateUniform);
@@ -78,6 +100,7 @@ bool Backend::pin(Batch& batch, asagiri_objects::Identity id, std::string& error
 
 bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::string& error) {
     auto& state = candidate.state;
+    if (no_work(state, op)) { return true; }
     if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
     if (buffer_op(op.code)) {
         return prepare_buffer_op(op, candidate.counters, batch.work[&op].buffer, buffers, batch.plan,
@@ -103,7 +126,6 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     if (op.code == kNvnOpDispatch) {
         auto& work = batch.work[&op];
         const auto& d = std::get<Dispatch>(op.value);
-        if (!d.x || !d.y || !d.z) { return true; }
         if (d.x > 65535 || d.y > 65535 || d.z > 65535) { return fail(error, "oversized dispatch"); }
         return prepare_stage(batch, work, state, 5, nullptr, error);
     }
@@ -120,7 +142,6 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
             return fail(error, "unsupported draw kind or index format");
         }
         update_queue_state(state, op);
-        if (empty_draw(draw)) { return true; }
     }
     const auto& fb = state.framebuffer;
     bool any = false;
@@ -137,12 +158,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, const Op& op, std::st
     }
     if (!target(fb.depth)) { return false; }
     if (!any) { return fail(error, "missing render targets"); }
-    if (op.code == kNvnOpClearColor) {
-        const auto& clear = std::get<ClearColor>(op.value);
-        if (clear.index >= fb.count || !fb.color[clear.index].texture) { return fail(error, "missing color target"); }
-        return true;
-    }
-    if (op.code == kNvnOpClearDepthStencil) { return fb.depth.texture || fail(error, "missing depth target"); }
+    if (op.code != kNvnOpDraw) { return true; }
     const auto& draw = std::get<Draw>(op.value);
     if (draw.mode == 7 || draw.mode == 8) { return fail(error, "quad expansion is unsupported"); }
     if (!batch.zero.valid()) {
@@ -198,6 +214,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const std::
     PushState push;
     const VkRecordContext context{cb, vk_->commands};
     for (const auto& op : ops) {
+        if (no_work(state, op)) { continue; }
         auto it = batch.work.find(&op);
         if (it == batch.work.end()) {
             // The pipeline re-emits all draw state for viewport zero. Avoid multiViewport state on single-view devices.

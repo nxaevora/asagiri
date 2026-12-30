@@ -38,7 +38,7 @@ inline bool instanced(const asagiri_op::Draw& d) {
     return d.kind == kDrawKindArraysInstanced || d.kind == kDrawKindIndexedInstanced;
 }
 
-inline bool empty_draw(const asagiri_op::Draw& d) { return !d.count || (instanced(d) && !d.instances); }
+inline bool empty_draw(const asagiri_op::Draw& d) { return !d.count || !d.instances; }
 
 // Vertex input state for pipeline creation (decode-once pipeline cache task).
 struct VertexLayoutKey {

@@ -104,7 +104,11 @@ Words commands(uint32_t start) {
     Words depth{kNativeVersion, 64, 1, 1, 0, 2}; // Test LESS, no depth writes.
     depth.resize(64 / 4);
     append(kNvnOpBindState, {1, 1, 0, 0, 0, 0, 0, 0}, depth);
-    append(kNvnOpDraw, {0, 4, 0, 3, 0, 0, 0, 0, 0, 0});
+    // Ignore the hole at color 0 and both masked-out clears without touching the active attachments.
+    append(kNvnOpClearColor, {0, 15, bits(1), 0, 0, bits(1)});
+    append(kNvnOpClearColor, {1, 0, bits(1), 0, 0, bits(1)});
+    append(kNvnOpClearDepthStencil, {bits(1), 0, 0, 0});
+    append(kNvnOpDraw, {0, 4, 0, 3, 0, 0, 0, 0, 0, 1});
     return list;
 }
 
