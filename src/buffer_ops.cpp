@@ -99,12 +99,15 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
                        BufferPlan& plan, const asagiri_objects::Snapshot& objects, const asagiri_callbacks& callbacks,
                        void* user, std::string& error) {
     data = {};
+    const void* bytes = nullptr;
+    uint8_t pattern[kRangeInlineMaxBytes];
     switch (op.code) {
         case kNvnOpReportCounter: {
             const auto& r = std::get<ReportCounter>(op.value);
             if (r.type >= counters.reset.size()) { return fail(error, "invalid report type"); }
             data.dst = {r.address, 16};
             report(counters, r.type, data);
+            bytes = data.words;
             break;
         }
         case kNvnOpResetCounter: {
@@ -120,6 +123,7 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
             const auto& r = std::get<ReportValue>(op.value);
             data.dst = {r.address, 4};
             data.words[0] = r.value;
+            bytes = data.words;
             break;
         }
         case kNvnOpSignalEvent: {
@@ -134,6 +138,7 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
             }
             data.dst = {d->gpu_address, 4};
             data.words[0] = old + s.value;
+            bytes = data.words;
             break;
         }
         case kNvnOpWaitEvent: {
@@ -169,6 +174,12 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
             const auto& c = std::get<ClearBuffer>(op.value);
             if (!c.size) { return true; }
             data.dst = {c.dst, c.size};
+            if (c.size <= kRangeInlineMaxBytes) {
+                uint8_t word[4];
+                std::memcpy(word, &c.value, sizeof(word));
+                for (size_t i = 0; i < c.size; ++i) { pattern[i] = word[i & 3]; }
+                bytes = pattern;
+            }
             break;
         }
         case kNvnOpUpdateUniform: {
@@ -178,11 +189,12 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
                 return fail(error, "invalid UPDATE_UNIFORM range");
             }
             data.dst = {u.address + u.offset, uint64_t(u.words) * 4};
+            if (data.dst.size <= kRangeInlineMaxBytes) { bytes = u.data; }
             break;
         }
         default: return fail(error, "unsupported buffer operation");
     }
-    if (!plan.write(data.dst, error)) { return false; }
+    if (!(bytes ? plan.write_inline(data.dst, bytes, error) : plan.write(data.dst, error))) { return false; }
     // Invalidate any overlapping event shadow, even when another operation has the same submission serial.
     auto& events = counters.events;
     const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);

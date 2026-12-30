@@ -166,8 +166,16 @@ bool BufferPlan::request(Span span, std::string& error) {
 }
 
 bool BufferPlan::write(Span span, std::string& error) {
+    return write_inline(span, nullptr, error);
+}
+
+bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error) {
     if (!request(span, error)) { return false; }
-    writes.push_back(span);
+    auto& w = writes.emplace_back(Write{span});
+    if (bytes && span.size && span.size <= kRangeInlineMaxBytes) {
+        w.inline_len = uint8_t(span.size);
+        std::memcpy(w.inline_data.data(), bytes, w.inline_len);
+    }
     if (span.size > 64 * kPage) {
         staged_pages.erase_range(span.address, span.address + span.size);
     } else {
@@ -341,14 +349,16 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
 
 void BufferCache::commit(const BufferPlan& plan) {
     std::lock_guard lock(digest_mutex_);
-    for (auto span : plan.writes) {
+    for (const auto& w : plan.writes) {
+        const auto span = w.span;
         if (span.size <= 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
     }
     for (const auto& [address, digest] : plan.digests) {
         if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest); }
     }
     // Large writes bypass the page index and must also remove any newly staged digests.
-    for (auto span : plan.writes) {
+    for (const auto& w : plan.writes) {
+        const auto span = w.span;
         if (span.size > 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
     }
 }

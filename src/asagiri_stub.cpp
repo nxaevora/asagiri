@@ -591,6 +591,33 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
     written.resize(hosts.size());
     if (written.empty()) { return {}; }
 
+    auto is_inline = [](const RangeEntry& entry) {
+        return entry.inline_len && entry.inline_len == entry.end - entry.start;
+    };
+    auto copy_inline = [&](size_t first, size_t last) {
+        uint64_t entries = 0, bytes = 0;
+        for (size_t i = first; i < last; ++i) {
+            const auto& entry = written[i];
+            if (!is_inline(entry)) { continue; }
+            std::memcpy(hosts[i], entry.inline_data.data(), entry.inline_len);
+            ++entries;
+            bytes += entry.inline_len;
+        }
+        if (entries && instance->profile) {
+            instance->profile->rb_entries.fetch_add(entries, std::memory_order_relaxed);
+            instance->profile->rb_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    };
+    const bool any_device = std::any_of(written.begin(), written.end(), [&](const auto& entry) {
+        return entry.device_buffer && !is_inline(entry);
+    });
+    if (!any_device) {
+        copy_inline(0, written.size());
+        if (instance->profile) { instance->profile->rb_inline.fetch_add(1, std::memory_order_relaxed); }
+        completed = written.size();
+        return {};
+    }
+
     // A chunk contains at most one slice per entry. Allocate all scratch before
     // recording so a later chunk cannot fail to allocate after an earlier copy.
     std::vector<ReadbackSlice> slices;
@@ -607,11 +634,12 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
     size_t next = 0;
     uint64_t offset = 0;
     while (next < written.size()) {
+        const size_t chunk_start = next;
         slices.clear();
         VkDeviceSize used = 0;
         while (next < written.size() && used < kReadbackChunkBytes) {
             const auto& entry = written[next];
-            if (!entry.device_buffer) { ++next; continue; }
+            if (!entry.device_buffer || (!offset && is_inline(entry))) { ++next; continue; }
             const auto length = entry.end - entry.start;
             const auto bytes = std::min<VkDeviceSize>(length - offset, kReadbackChunkBytes - used);
             slices.push_back({entry.start + offset, entry.writer_sync_token, entry.writer_serial, entry.device_buffer,
@@ -629,6 +657,8 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
                 profile->rb_bytes.fetch_add(used, std::memory_order_relaxed);
             }
         }
+        // Publish host-known bytes only after the device copies in this chunk succeeded.
+        copy_inline(chunk_start, next);
         // A range crossing a chunk boundary remains GPU-owned until its final slice lands.
         completed = next;
     }
@@ -1026,6 +1056,8 @@ void asagiri_test_wait_retired(asagiri* instance) {
     instance->submit_cv.wait(lock, [instance] { return instance->in_flight == 0; });
 }
 
+const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
+
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
 
 bool asagiri_test_has_reader(asagiri* instance) {
@@ -1245,9 +1277,10 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
         if (result != ASAGIRI_RESULT_OK) { return result; }
         snapshot.writes.reserve(batch->plan.writes.size());
-        for (auto span : batch->plan.writes) {
+        for (const auto& w : batch->plan.writes) {
+            const auto span = w.span;
             snapshot.writes.push_back({span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
-                                       0, 0, {}, serial});
+                                       0, 0, {}, serial, w.inline_len, w.inline_data});
         }
         if (!backend.staging.flush_submission(serial, batch->error)) {
             return reject_list(instance, 0, batch->error, out_reason);
@@ -1290,7 +1323,8 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         backend.commit_textures();
         rollback.serial = 0;
         backend.queue = std::move(candidate);
-        for (auto span : batch->plan.writes) {
+        for (const auto& w : batch->plan.writes) {
+            const auto span = w.span;
             instance->callbacks.range_gpu_written(instance->user_data, span.address, span.size);
         }
         return ASAGIRI_RESULT_OK;
@@ -1337,7 +1371,7 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
         const auto error = copy_entries_to_host(instance, written, completed, seeds);
         if (completed) {
             std::lock_guard lock(instance->range_mutex);
-            if (error.result == ASAGIRI_RESULT_OK) {
+            if (error.result == ASAGIRI_RESULT_OK && !seeds.empty()) {
                 instance->backend.buffers.seed_digests(seeds, instance->range_table);
             }
             instance->range_table.mark_read_back(std::span(written).first(completed));

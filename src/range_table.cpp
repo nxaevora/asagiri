@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <new>
 
 namespace {
@@ -28,6 +29,7 @@ uint64_t clipped_device_offset(const RangeEntry& entry, uint64_t piece_start) {
 }
 
 bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
+    if (left.inline_len || right.inline_len) { return false; }
     // Adjacent pending writes can resolve to distinct device buffers.
     if (left.writer_serial && !left.device_buffer) { return false; }
     if (left.end != right.start || !same_metadata(left, right) || !device_contiguous(left, right.device_offset)) {
@@ -37,9 +39,23 @@ bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
     return true;
 }
 
+using InlineData = std::array<uint8_t, kRangeInlineMaxBytes>;
+
+void slice_inline(const uint8_t* src, uint8_t length, uint64_t base, uint64_t start, uint64_t end,
+                  uint8_t& out_len, InlineData& out_data) {
+    out_len = 0;
+    out_data = {};
+    const auto offset = start - base;
+    const auto size = end - start;
+    if (!length || length > kRangeInlineMaxBytes || offset > length || size > length - offset) { return; }
+    out_len = uint8_t(size);
+    std::memcpy(out_data.data(), src + offset, out_len);
+}
+
 void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, RangeState state,
                 uint64_t writer_sync_token, asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
-                uint64_t device_offset, RangeOwner owner = {}, uint64_t serial = 0) {
+                uint64_t device_offset, RangeOwner owner = {}, uint64_t serial = 0,
+                uint8_t inline_len = 0, const InlineData& inline_data = {}) {
     if (start >= end) { return; }
     if (device_buffer == 0) { device_offset = 0; }
     RangeEntry entry;
@@ -52,14 +68,21 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
     entry.device_offset = device_offset;
     entry.owner = std::move(owner);
     entry.writer_serial = serial;
+    if (state == RangeState::GPU_WRITTEN && inline_len == end - start && inline_len <= kRangeInlineMaxBytes) {
+        entry.inline_len = inline_len;
+        entry.inline_data = inline_data;
+    }
     if (!out.empty() && merge_adjacent(out.back(), entry)) { return; }
     out.push_back(entry);
 }
 
 void push_clipped(std::vector<RangeEntry>& out, const RangeEntry& entry, uint64_t start, uint64_t end) {
     if (start >= end) { return; }
+    uint8_t length;
+    InlineData data;
+    slice_inline(entry.inline_data.data(), entry.inline_len, entry.start, start, end, length, data);
     push_entry(out, start, end, entry.state, entry.writer_sync_token, entry.writer_fence, entry.device_buffer,
-               clipped_device_offset(entry, start), entry.owner, entry.writer_serial);
+               clipped_device_offset(entry, start), entry.owner, entry.writer_serial, length, data);
 }
 
 auto first_after(auto& entries, uint64_t address) {
@@ -68,6 +91,10 @@ auto first_after(auto& entries, uint64_t address) {
 }
 
 RangeEntry clipped(RangeEntry entry, uint64_t start, uint64_t end) {
+    if (entry.inline_len) {
+        const auto original = entry.inline_data;
+        slice_inline(original.data(), entry.inline_len, entry.start, start, end, entry.inline_len, entry.inline_data);
+    }
     entry.device_offset = clipped_device_offset(entry, start);
     entry.start = start;
     entry.end = end;
@@ -178,8 +205,11 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
         const auto& w = writes[active_.front()];
         const auto stop = std::min(start, w.address + w.length);
         keep_until(cursor);
+        uint8_t length;
+        InlineData data;
+        slice_inline(w.inline_data.data(), w.inline_len, w.address, cursor, stop, length, data);
         push_entry(merged_, cursor, stop, RangeState::GPU_WRITTEN, w.writer_sync_token, w.writer_fence,
-                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner, w.writer_serial);
+                   w.device_buffer, w.device_offset + (cursor - w.address), w.owner, w.writer_serial, length, data);
         consumed = cursor = stop;
     }
     keep_until(UINT64_MAX);
@@ -285,8 +315,7 @@ void RangeTable::invalidate(uint64_t address, uint64_t length) {
     out.reserve(entries_.size() + 2);
     for (const RangeEntry& entry : entries_) {
         if (entry.end <= address || entry.start >= end) {
-            push_entry(out, entry.start, entry.end, entry.state, entry.writer_sync_token, entry.writer_fence,
-                       entry.device_buffer, entry.device_offset, entry.owner, entry.writer_serial);
+            push_clipped(out, entry, entry.start, entry.end);
             continue;
         }
         if (entry.start < address) { push_clipped(out, entry, entry.start, address); }

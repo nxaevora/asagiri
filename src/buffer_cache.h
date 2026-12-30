@@ -86,7 +86,12 @@ struct BufferPlan {
     PageSet staged_pages;
     std::vector<Upload> uploads;
     bool has_fallback = false;
-    std::vector<Span> writes;
+    struct Write {
+        Span span;
+        uint8_t inline_len = 0;
+        std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
+    };
+    std::vector<Write> writes;
     std::vector<Buffer> pins;
     std::vector<Buffer> original;
     bool migrated = false;
@@ -98,6 +103,7 @@ struct BufferPlan {
     }
     bool request(Span span, std::string& error);
     bool write(Span span, std::string& error);
+    bool write_inline(Span span, const void* bytes, std::string& error);
 };
 
 void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);

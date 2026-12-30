@@ -4,6 +4,7 @@
 
 #include "asagiri/asagiri.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -11,6 +12,8 @@
 
 namespace asagiri_res { struct DeviceBuffer; }
 using RangeOwner = std::shared_ptr<asagiri_res::DeviceBuffer>;
+
+inline constexpr uint8_t kRangeInlineMaxBytes = 16;
 
 // State of one interval [start, end) in the range table.
 enum class RangeState : uint8_t {
@@ -30,6 +33,8 @@ struct RangeEntry {
     uint64_t device_offset = 0;
     RangeOwner owner;
     uint64_t writer_serial = 0;
+    uint8_t inline_len = 0;
+    std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
 };
 
 struct RangeWrite {
@@ -38,6 +43,8 @@ struct RangeWrite {
     uint64_t device_offset;
     RangeOwner owner;
     uint64_t writer_serial = 0;
+    uint8_t inline_len = 0;
+    std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
 };
 
 // Sorted, non-overlapping intervals [start, end) with sub-range split and adjacent merge.

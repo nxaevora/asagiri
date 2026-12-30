@@ -188,7 +188,8 @@ struct Async : Fixture {
 };
 
 std::atomic<bool> queued;
-void overlap() {
+void overlap(bool report) {
+    queued = false;
     Async f;
     auto& vk = asagiri_test_loader(f.instance);
     wait_fences = vk.waitForFences;
@@ -196,7 +197,11 @@ void overlap() {
         check(queued.load(), "wait before ready callback");
         return wait_fences(dev, n, fences, all, timeout);
     };
-    f.enqueue(increment::commands(true));
+    if (report) {
+        f.enqueue({kNvnOpReportValue, 16, 16, 0, 17, 0, increment::kBuffer, 0});
+    } else {
+        f.enqueue(increment::commands(true));
+    }
     f.await();
     f.enqueue({});
     std::atomic<bool> finished = false;
@@ -211,7 +216,7 @@ void overlap() {
     f.release();
     reader.join();
     f.wait();
-    for (unsigned i = 0; i < increment::kCount; ++i) {
+    for (unsigned i = 0; i < (report ? 1u : increment::kCount); ++i) {
         uint32_t value;
         std::memcpy(&value, f.memory[increment::kBuffer].data() + i * 4, 4);
         check(value == i + 17, "asynchronous readback bytes");
@@ -330,7 +335,8 @@ void torture() {
 } // namespace
 
 int main() {
-    overlap();
+    overlap(false);
+    overlap(true);
     invalidate();
     publication();
     capacity();
