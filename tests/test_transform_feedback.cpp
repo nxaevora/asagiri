@@ -271,6 +271,102 @@ int run(bool split, bool hazards = false, bool pause = false) {
     return verify(f) ? 0 : 1;
 }
 
+int deferred_controls() {
+    Fixture f;
+    if (!f.init()) { return 1; }
+    if (!f.ctx.transformFeedback) { return 77; }
+    setup(f);
+    f.program_shaders[{kCapture, 0}] = {sizeof(asagiri_shader), kVersion, kCaptureVertex,
+                                        std::size(kCaptureVertex), &kXfb, sizeof(kXfb)};
+    observe(f.instance);
+    auto& vk = asagiri_test_loader(f.instance);
+    static PFN_vkCmdUpdateBuffer update;
+    static PFN_vkCmdCopyBuffer copy;
+    static PFN_vkCmdPipelineBarrier barrier;
+    static unsigned strides, reports, dependencies, misplaced;
+    update = vk.cmdUpdateBuffer;
+    copy = vk.cmdCopyBuffer;
+    barrier = vk.cmdPipelineBarrier;
+    vk.cmdUpdateBuffer = [](VkCommandBuffer cb, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, const void* data) {
+        if (size == 4) {
+            ++strides;
+            if (counts.open || !counts.end) { ++misplaced; }
+        }
+        update(cb, dst, offset, size, data);
+    };
+    vk.cmdCopyBuffer = [](VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy* regions) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (regions[i].size == 16) {
+                ++reports;
+                if (counts.open || !counts.end) { ++misplaced; }
+            }
+        }
+        copy(cb, src, dst, n, regions);
+    };
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier* mem, uint32_t b,
+                               const VkBufferMemoryBarrier* buffers, uint32_t i, const VkImageMemoryBarrier* images) {
+        if (src == VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT && dst == VK_PIPELINE_STAGE_TRANSFER_BIT) {
+            ++dependencies;
+        }
+        barrier(cb, src, dst, flags, n, mem, b, buffers, i, images);
+    };
+    Commands list;
+    list.pass(kCapture);
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto address = kControl + i * 32;
+        f.memory[address].resize(20);
+        f.memory[kOutput + i * 256].resize(kBytes);
+        list.buffer(3, kOutput + i * 256);
+        list.feedback(0, address);
+        list.draw(0, 6);
+        list.feedback(1, address);
+    }
+    if (!f.submit(list.list) || counts.begin != 1 || counts.end != 1 || counts.in_pass_barriers ||
+        dependencies != 1 || strides != 8 || reports != 8 || misplaced) {
+        std::fprintf(stderr, "deferred scopes %u/%u dependencies %u strides %u copies %u misplaced %u\n",
+                     counts.begin, counts.end, dependencies, strides, reports, misplaced);
+        return 1;
+    }
+    for (unsigned i = 0; i < 8; ++i) {
+        const auto address = kControl + i * 32;
+        if (!read(f, address, 20)) { return 1; }
+        const uint32_t expected[] = {kStride, kBytes, 0, 0, 0};
+        if (std::memcmp(f.memory[address].data(), expected, sizeof(expected))) { return 1; }
+    }
+    counts = {};
+    list.list.clear();
+    for (unsigned i = 0; i < 2; ++i) {
+        list.buffer(3, kOutput + i * 256);
+        list.feedback(0, kControl);
+        list.draw(0, 3 + i * 3);
+        list.feedback(1, kControl);
+    }
+    if (!f.submit(list.list) || counts.begin != 2 || !counts.transfer_dependencies ||
+        !counters(f, {kStride, kBytes, 0, 0, 0})) {
+        std::fprintf(stderr, "control reuse was not ordered\n");
+        return 1;
+    }
+    counts = {};
+    list.list.clear();
+    list.buffer(2, kSource);
+    list.buffer(3, kOutput);
+    list.feedback(0, kControl);
+    list.draw(0, 6);
+    list.feedback(1, kControl);
+    // The next capture consumes the byte count as vertex data, with a fresh counter slice.
+    list.buffer(2, kControl + 4, 0, 16);
+    list.buffer(3, kOutput + 256);
+    list.feedback(0, 0);
+    list.draw(0, 2, 1);
+    list.feedback(1, 0);
+    if (!f.submit(list.list) || counts.begin != 2 || !counts.transfer_dependencies || counts.in_pass_barriers) {
+        std::fprintf(stderr, "draw missed pending control bytes\n");
+        return 1;
+    }
+    return 0;
+}
+
 int controls() {
     Fixture f;
     if (!f.init()) { return 1; }
@@ -353,6 +449,7 @@ int main() {
     if (const int result = run(true)) { return result; }
     if (const int result = run(true, false, true)) { return result; }
     if (const int result = run(false, false, true)) { return result; }
+    if (const int result = deferred_controls()) { return result; }
     if (const int result = controls()) { return result; }
     return points();
 }

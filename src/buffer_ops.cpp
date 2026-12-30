@@ -51,16 +51,22 @@ const T* descriptor(const asagiri_objects::Snapshot& objects, asagiri_object_kin
 
 bool event_value(uint64_t address, const CounterState& state, const BufferPlan& plan, const asagiri_callbacks& callbacks,
                  void* user, uint32_t& value, std::string& error) {
-    std::vector<RangeEntry> owned;
-    plan.owned.query_gpu_written(address, 4, owned);
-    if (owned.empty()) {
+    if (!plan.owned.overlaps_gpu_written(address, 4)) {
         return asagiri_mem::copy_from_guest_strict(callbacks, user, address, &value, 4) ||
                fail(error, "SIGNAL_EVENT ADD on unmapped guest word");
     }
     const auto it = state.events.find(address);
-    if (it == state.events.end() || owned.size() != 1 || owned[0].start != address || owned[0].end != address + 4 ||
-        owned[0].writer_sync_token != it->second.serial) {
+    if (it == state.events.end()) {
         return fail(error, "SIGNAL_EVENT ADD depends on an unknown GPU write");
+    }
+    // A capture or shader write since the cached signal can replace the word.
+    for (auto w = plan.writes.rbegin(); w != plan.writes.rend(); ++w) {
+        if (w->span.address >= address + 4 || w->span.address + w->span.size <= address) { continue; }
+        if (w->span.address != address || w->inline_len != 4 ||
+            std::memcmp(w->inline_data.data(), &it->second.value, 4)) {
+            return fail(error, "SIGNAL_EVENT ADD depends on an unknown GPU write");
+        }
+        break;
     }
     value = it->second.value;
     return true;

@@ -34,7 +34,8 @@ public:
     size_t size() const;
     // The engine may call back into notify during object_find. Never hold the cache mutex across that call.
     const char* capture(const asagiri_op::DecodedOp& op, const asagiri_callbacks& callbacks, void* user, Snapshot& out);
-    const char* pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out);
+    const char* pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
+                    const Payload** payload = nullptr);
 
 private:
     struct Entry {

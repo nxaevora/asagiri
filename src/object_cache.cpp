@@ -65,9 +65,13 @@ size_t Cache::size() const {
     return live_.size();
 }
 
-const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out) {
+const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
+                       const Payload** result) {
     if (!id.address || !id.generation) { return "missing object address or generation"; }
-    if (out.contains(id)) { return nullptr; }
+    if (auto it = out.find(id); it != out.end()) {
+        if (result) { *result = it->second.get(); }
+        return nullptr;
+    }
     const auto key = std::pair{id.kind, id.address};
     uint64_t revision;
     std::shared_ptr<const Payload> cached;
@@ -96,7 +100,8 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
             live_.insert_or_assign(key, Entry{id.generation, cached, dependency});
         }
     }
-    out.emplace(id, std::move(cached));
+    const auto it = out.emplace(id, std::move(cached)).first;
+    if (result) { *result = it->second.get(); }
     return nullptr;
 }
 

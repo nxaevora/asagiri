@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 
 namespace asagiri_res {
 
@@ -38,7 +39,14 @@ void include(std::vector<Span>& spans, Span span) {
 }
 } // namespace
 
+bool RecordContext::overlaps_any(Span span) {
+    return overlaps(written, span) || overlaps(read, span) || overlaps(pending_xfb_spans, span);
+}
+
+void RecordContext::defer_control(Span span) { include(pending_xfb_spans, span); }
+
 void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
+    flush_xfb_control(vk, cb);
     pass.end(vk, cb);
     if (!sources) { return; }
     VkMemoryBarrier dependency{};
@@ -64,7 +72,9 @@ void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
 
 void RecordContext::before_transfer(const VulkanLoader& vk, VkCommandBuffer cb, Span span, bool write) {
     pass.end(vk, cb);
-    if (overlaps(written, span) || (write && overlaps(read, span))) { barrier(vk, cb); }
+    if (overlaps(pending_xfb_spans, span) || overlaps(written, span) || (write && overlaps(read, span))) {
+        barrier(vk, cb);
+    }
 }
 
 void RecordContext::transfer(Span dst, Span src) {
@@ -115,8 +125,9 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
         }
     };
     bool hazard = (work.feedback_mask && counters_written) || (work.storage && storage_written);
-    if (!written.empty() || ((work.buffer_writer || work.feedback_mask) && !read.empty())) {
+    if (!pending_xfb_spans.empty() || !written.empty() || ((work.buffer_writer || work.feedback_mask) && !read.empty())) {
         visit([&](Span span, bool write, bool) {
+            hazard |= overlaps(pending_xfb_spans, span);
             if (write) { hazard |= overlaps(written, span) || overlaps(read, span); }
             else { hazard |= overlaps(written, span); }
         });
@@ -245,11 +256,28 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
 
 bool Backend::validate_render(Batch& batch, Work& work, const State& state, const Op& op,
                               uint32_t mask, std::string& error) {
-    asagiri_vk::RenderTargets targets;
-    std::array<Image, 9> images;
-    std::array<ImageViewKey, 9> views;
-    const bool discard = op.code == asagiri_op::kNvnOpDraw && state.pipeline.raster.discard;
-    if (!attachments(batch, state, discard, true, targets, images, views, error)) { return false; }
+    auto& cache = batch.prep_cache;
+    auto& targets = cache.targets;
+    auto& images = cache.images;
+    auto& views = cache.views;
+    const auto* draw = std::get_if<asagiri_op::Draw>(&op.value);
+    const bool discard = draw && state.pipeline.raster.discard;
+    auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
+        return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
+               (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));
+    };
+    const auto& fb = state.framebuffer;
+    const bool hit = cache.fb_valid && cache.fb_discard == discard && cache.tex_gen == submit_tex_init_.generation() &&
+                     cache.fb_key.count == fb.count && same(cache.fb_key.depth, fb.depth) &&
+                     std::equal(fb.color, fb.color + fb.count, cache.fb_key.color, same);
+    if (!hit) {
+        cache.fb_valid = false;
+        targets = {};
+        images = {};
+        views = {};
+        if (!attachments(batch, state, discard, true, targets, images, views, error)) { return false; }
+        ++cache.fb_serial;
+    }
     if (work.storage) {
         for (auto& stage : work.stages.view(batch.stages)) {
             for (const auto& d : stage.descriptors.view(batch.descriptors)) {
@@ -263,9 +291,28 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
             }
         }
     }
+    if (draw && cache.gfx_valid && cache.gfx_fb_serial == cache.fb_serial &&
+        cache.gfx_pipe_rev == batch.pipe_rev && cache.gfx_vb_mask == state.bindings.vb_mask &&
+        cache.gfx_in_mask == mask && cache.gfx_draw_mode == draw->mode &&
+        cache.gfx_depth_ro == targets.depth_read_only) { return true; }
     if (!asagiri_vk::validate_graphics(targets, state, op, mask, error)) { return false; }
-    for (unsigned i = 0; i < images.size(); ++i) {
-        if (images[i]) { submit_tex_init_.define(images[i], views[i]); }
+    if (!hit) {
+        for (unsigned i = 0; i < images.size(); ++i) {
+            if (images[i]) { submit_tex_init_.define(images[i], views[i]); }
+        }
+        cache.fb_key = fb;
+        cache.fb_discard = discard;
+        cache.tex_gen = submit_tex_init_.generation();
+        cache.fb_valid = true;
+    }
+    if (draw) {
+        cache.gfx_valid = true;
+        cache.gfx_fb_serial = cache.fb_serial;
+        cache.gfx_pipe_rev = batch.pipe_rev;
+        cache.gfx_vb_mask = state.bindings.vb_mask;
+        cache.gfx_in_mask = mask;
+        cache.gfx_draw_mode = draw->mode;
+        cache.gfx_depth_ro = targets.depth_read_only;
     }
     return true;
 }

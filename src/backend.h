@@ -131,7 +131,22 @@ public:
 
 class DescriptorPoolArena;
 
+struct PrepareCache {
+    bool fb_valid = false, fb_discard = false;
+    uint64_t tex_gen = 0, fb_serial = 0;
+    asagiri_vk::FramebufferKey fb_key{};
+    asagiri_vk::RenderTargets targets{};
+    std::array<Image, 9> images{};
+    std::array<ImageViewKey, 9> views{};
+    bool gfx_valid = false, gfx_depth_ro = false;
+    uint64_t gfx_fb_serial = 0, gfx_pipe_rev = 0;
+    uint32_t gfx_vb_mask = 0, gfx_in_mask = 0, gfx_draw_mode = 0;
+};
+
 struct Batch {
+    PrepareCache prep_cache;
+    uint64_t pipe_rev = 1;
+    StagingSlice zero_cb;
     DeviceScratchRing* scratch = nullptr;
     DescriptorPoolArena* arena = nullptr;
     std::vector<Span> invalidations;
@@ -210,6 +225,18 @@ public:
 struct RecordContext {
     asagiri_vk::RenderPassController pass;
     asagiri_vk::RecordedStateShadow shadow;
+    struct DeferredXfbUpdate { VkBuffer dst; VkDeviceSize offset; uint32_t word; };
+    struct DeferredXfbCopy {
+        VkBuffer src, dst;
+        VkDeviceSize src_offset, dst_offset;
+        bool need_xfb_barrier;
+    };
+    std::vector<DeferredXfbUpdate> pending_xfb_updates;
+    std::vector<DeferredXfbCopy> pending_xfb_copies;
+    std::vector<Span> pending_xfb_spans;
+    bool overlaps_any(Span);
+    void defer_control(Span);
+    void flush_xfb_control(const VulkanLoader&, VkCommandBuffer);
     std::vector<Span> written, read;
     VkPipelineStageFlags sources = 0;
     VkAccessFlags writes = 0;
@@ -222,6 +249,7 @@ struct RecordContext {
 };
 
 class Backend {
+    friend struct PrepareTest;
     DeviceMemoryAllocator memory_;
 public:
     ~Backend();
@@ -290,7 +318,7 @@ private:
     std::array<Image, 4> free_present_{};
     void recycle_present(Image& image);
 
-    bool pin(Batch& batch, asagiri_objects::Identity id, std::string& error);
+    const asagiri_objects::Payload* pin_payload(Batch&, asagiri_objects::Identity, std::string&);
     static uint32_t feedback_stride(const asagiri_op::BindProgram&);
     bool prepare_feedback(Batch&, QueueState&, Work&, const asagiri_op::TransformFeedback&, std::string&);
     bool prepare_capture(Batch&, Work&, const State&, std::string&);

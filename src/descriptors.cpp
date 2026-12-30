@@ -200,21 +200,34 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const auto& active = state.bindings.active_program[stage];
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_PROGRAM, active.program, active.generation};
     if (!id.address) { error = "no bound shader for stage " + std::to_string(stage); return false; }
-    if (!pin(batch, id, error)) { return false; }
-    const auto& program = std::get<asagiri_program_desc>(*batch.objects.at(id));
+    const auto* payload = pin_payload(batch, id, error);
+    if (!payload) { return false; }
+    const auto& program = std::get<asagiri_program_desc>(*payload);
     if (active.set_ns != program.set_ns || !(program.stage_mask & (1u << stage))) {
         error = "stale program binding";
         return false;
     }
     const asagiri_vk::ShaderKey key{id.address, id.generation, stage, active.set_ns};
-    if (!shaders_.capture(key, callbacks_, user_, batch.shaders, error)) { return false; }
     auto& pass = work.stages.append(batch.stages);
-    pass.shader = batch.shaders.at(key);
+    pass.shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
+    if (!pass.shader) { return false; }
     const auto& meta = pass.shader->bindings;
     if (meta.entries.empty()) { return true; }
     auto allocate = [&](uint32_t size, StagingSlice& slice) {
         if (!staging.allocate(batch.plan.serial, size, 256, slice, error)) { return false; }
         std::memset(slice.mapped, 0, size);
+        return true;
+    };
+    auto zero = [&](uint32_t bytes, StagingSlice& out) {
+        if (batch.zero_cb.size < bytes && !allocate(std::max(2048u, bytes), batch.zero_cb)) { return false; }
+        out = batch.zero_cb;
+        return true;
+    };
+    auto zero_driver = [&] {
+        const auto& b = state.bindings;
+        if (!draw) { return !b.ssbo_mask[5] && !b.ubo_mask[5]; }
+        if (draw->base_vertex || draw->base_instance) { return false; }
+        for (unsigned i = 0; i < 5; ++i) { if (b.ssbo_mask[i]) { return false; } }
         return true;
     };
     auto bank_span = [&](uint32_t bank) -> Span {
@@ -265,6 +278,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 }
             } else {
                 StagingSlice slice;
+                if (!bank && zero_driver()) {
+                    if (!zero(bytes, slice)) { return false; }
+                    dst.host = host_info(slice, bytes);
+                    continue;
+                }
                 if (!allocate(bytes, slice)) { return false; }
                 if (bank == 0) {
                     driver_constants(state, draw, slice.mapped, bytes);
@@ -293,7 +311,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
             if (!dst.device.address || !dst.device.size) {
                 StagingSlice slice;
-                if (!allocate(256, slice)) { return false; }
+                // A writable fallback must never alias the immutable constants.
+                if (entry.aux_flags & 1) {
+                    if (!allocate(256, slice)) { return false; }
+                } else if (!zero(256, slice)) { return false; }
                 dst.host = host_info(slice, 256);
                 dst.device = {};
             } else if (dst.device.address & 63u) {

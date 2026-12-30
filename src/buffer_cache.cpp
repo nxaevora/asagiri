@@ -165,6 +165,42 @@ bool BufferPlan::request(Span span, std::string& error) {
     return true;
 }
 
+void OwnedSpans::copy_gpu_written(const RangeTable& table) {
+    entries_.clear();
+    entries_.reserve(table.entries().size());
+    for (const auto& e : table.entries()) {
+        if (e.state != RangeState::GPU_WRITTEN) { continue; }
+        if (!empty() && entries_.back().end == e.start) { entries_.back().end = e.end; }
+        else { entries_.push_back({e.start, e.end}); }
+    }
+}
+
+bool OwnedSpans::overlaps_gpu_written(uint64_t address, uint64_t size) const {
+    if (!size || empty()) { return false; }
+    const auto end = address + std::min(size, UINT64_MAX - address);
+    auto it = std::lower_bound(entries_.begin(), entries_.end(), address,
+                               [](Interval e, uint64_t at) { return e.end <= at; });
+    return it != entries_.end() && it->start < end;
+}
+
+void OwnedSpans::mark_gpu_written(uint64_t address, uint64_t size) {
+    const auto end = address + std::min(size, UINT64_MAX - address);
+    if (end == address) { return; }
+    if (empty() || entries_.back().end < address) {
+        entries_.push_back({address, end});
+        return;
+    }
+    auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
+                                  [](Interval e, uint64_t at) { return e.end < at; });
+    if (first->start > end) { entries_.insert(first, {address, end}); return; }
+    if (first->start <= address && first->end >= end) { return; }
+    auto last = first + 1;
+    while (last != entries_.end() && last->start <= end) { ++last; }
+    first->start = std::min(first->start, address);
+    first->end = std::max(last[-1].end, end);
+    entries_.erase(first + 1, last);
+}
+
 bool BufferPlan::write(Span span, std::string& error) {
     return write_inline(span, nullptr, error);
 }
@@ -185,7 +221,7 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error) 
         }
     }
     // Interleaved captures need exact ownership immediately. Update only the affected intervals.
-    owned.mark_gpu_written(span.address, span.size, sync_token, 0, 0, 0);
+    owned.mark_gpu_written(span.address, span.size);
     return true;
 }
 
@@ -319,9 +355,8 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         has_data = true;
         const auto& entries = owned.entries();
         auto it = std::lower_bound(entries.begin(), entries.end(), cursor,
-                                   [](const RangeEntry& entry, uint64_t addr) { return entry.end <= addr; });
+                                   [](const OwnedSpans::Interval& entry, uint64_t addr) { return entry.end <= addr; });
         for (; it != entries.end() && it->start < end; ++it) {
-            if (it->state != RangeState::GPU_WRITTEN) { continue; }
             if (!copy_until(it->start)) { return false; }
             cursor = std::min(end, it->end);
         }

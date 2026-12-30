@@ -88,17 +88,33 @@ void Backend::drain_invalidations(Batch& batch) {
         invalid_.clear();
     }
     // Keep the worker copy pending across rejected submissions.
-    for (auto span : pending_invalid_) { submit_tex_init_.invalidate(span.address, span.size); }
+    std::sort(pending_invalid_.begin(), pending_invalid_.end(), [](Span a, Span b) { return a.address < b.address; });
+    size_t count = 0;
+    for (auto span : pending_invalid_) {
+        if (!span.size) { continue; }
+        span.size = std::min(span.size, UINT64_MAX - span.address);
+        if (count) {
+            auto& prev = pending_invalid_[count - 1];
+            if (span.address <= prev.address + prev.size) {
+                prev.size = std::max(prev.size, span.address - prev.address + span.size);
+                continue;
+            }
+        }
+        pending_invalid_[count++] = span;
+    }
+    pending_invalid_.resize(count);
+    submit_tex_init_.invalidate_batch(pending_invalid_);
     batch.invalidations = pending_invalid_;
 }
 
 void Backend::apply_invalidations(const Batch& batch) {
-    for (auto span : batch.invalidations) { textures_.invalidate(span.address, span.size); }
+    textures_.invalidate_batch(batch.invalidations);
 }
 
-bool Backend::pin(Batch& batch, asagiri_objects::Identity id, std::string& error) {
-    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects)) { return fail(error, reason); }
-    return true;
+const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    const asagiri_objects::Payload* payload = nullptr;
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload)) { error = reason; }
+    return payload;
 }
 
 bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
@@ -160,6 +176,10 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         const auto check = validate_submission_op(vk_->commands, op);
         if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
         update_queue_state(state, op);
+        if (op.code != kNvnOpBindTexture && op.code != kNvnOpBindProgram && op.code != kNvnOpSetTexturePool &&
+            op.code != kNvnOpSetSamplerPool && (op.code != kNvnOpBindBuffer || std::get<BindBuffer>(op.value).kind == 2)) {
+            ++batch.pipe_rev;
+        }
         return true;
     }
     auto& work = add_work();
@@ -176,8 +196,9 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (!t.texture) { return true; }
         any = true;
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation};
-        if (!pin(batch, id, error)) { return false; }
-        batch.mark_rendered(std::get<asagiri_texture_desc>(*batch.objects.at(id)).address);
+        const auto* payload = pin_payload(batch, id, error);
+        if (!payload) { return false; }
+        batch.mark_rendered(std::get<asagiri_texture_desc>(*payload).address);
         return true;
     };
     const bool discard = op.code == kNvnOpDraw && state.pipeline.raster.discard;

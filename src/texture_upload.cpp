@@ -179,8 +179,9 @@ ImageViewKey sample_view(const Sample& sample, const Image& image, uint32_t base
 
 bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out,
                              std::string& error) {
-    if (!pin(batch, id, error)) { return false; }
-    const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
+    const auto* payload = pin_payload(batch, id, error);
+    if (!payload) { return false; }
+    const auto& desc = std::get<asagiri_texture_desc>(*payload);
     auto image = submit_tex_init_.resolve(desc, error, id.generation);
     if (!image) { return false; }
     if (submit_tex_init_.initialized(desc, id.generation)) { return true; }
@@ -258,8 +259,9 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     auto entry = [&](const asagiri_op::Pool& pool, uint32_t kind, uint32_t index, Words& words) {
         if (!pool.pool) { return true; }
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_POOL, pool.pool, pool.generation};
-        if (!pin(batch, id, error)) { return false; }
-        const auto& desc = std::get<asagiri_pool_desc>(*batch.objects.at(id));
+        const auto* payload = pin_payload(batch, id, error);
+        if (!payload) { return false; }
+        const auto& desc = std::get<asagiri_pool_desc>(*payload);
         if (desc.pool_kind != kind) { return fail(error, "unexpected texture or sampler pool type"); }
         const uint64_t offset = uint64_t(index) * sizeof(words);
         if (index >= desc.entry_count || offset + sizeof(words) > desc.byte_size) { return true; }

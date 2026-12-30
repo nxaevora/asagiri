@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
 
+#include <algorithm>
 #include <bit>
 
 namespace asagiri_res {
@@ -72,8 +73,9 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
             const auto& vs = candidate.state.bindings.active_program[0];
             if (!stride && vs.program) {
                 const asagiri_vk::ShaderKey key{vs.program, vs.generation, 0, vs.set_ns};
-                if (!shaders_.capture(key, callbacks_, user_, batch.shaders, error)) { return false; }
-                stride = batch.shaders.at(key)->feedback_stride;
+                auto shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
+                if (!shader) { return false; }
+                stride = shader->feedback_stride;
             }
             control.words[0] = stride;
             control.dst = {op.address, kWord};
@@ -126,6 +128,37 @@ bool Backend::init_feedback(Batch& batch, VkCommandBuffer cb, std::string& error
     return true;
 }
 
+void RecordContext::flush_xfb_control(const VulkanLoader& vk, VkCommandBuffer cb) {
+    if (pending_xfb_updates.empty() && pending_xfb_copies.empty()) { return; }
+    pass.end(vk, cb);
+    if (std::any_of(pending_xfb_copies.begin(), pending_xfb_copies.end(),
+                    [](const auto& copy) { return copy.need_xfb_barrier; })) {
+        counters_to_transfer(vk, cb);
+    }
+    for (const auto& u : pending_xfb_updates) {
+        vk.cmdUpdateBuffer(cb, u.dst, u.offset, kWord, &u.word);
+    }
+    std::array<VkBufferCopy, 64> regions;
+    for (size_t i = 0; i < pending_xfb_copies.size();) {
+        const auto& first = pending_xfb_copies[i];
+        uint32_t count = 0;
+        while (i < pending_xfb_copies.size() && count < regions.size()) {
+            const auto& copy = pending_xfb_copies[i];
+            if (copy.src != first.src || copy.dst != first.dst) { break; }
+            regions[count++] = {copy.src_offset, copy.dst_offset, kCounts};
+            ++i;
+        }
+        vk.cmdCopyBuffer(cb, first.src, first.dst, count, regions.data());
+    }
+    // Only barrier() drains the queue. It orders every transfer immediately, so
+    // no interval insertion or allocation is needed in the recording destructor.
+    sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
+    pending_xfb_updates.clear();
+    pending_xfb_copies.clear();
+    pending_xfb_spans.clear();
+}
+
 bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work, const TransformFeedback& op,
                               std::string& error) {
     // Independent captures use disjoint counter words. A resume continues the previous slice,
@@ -136,15 +169,32 @@ bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work
         batch.counter_cursor += 2 * kCounts;
         record_.counters_written = false;
     }
+    if (op.kind == kPause || (op.kind == kResume && !op.address && !record_.pending_xfb_copies.empty())) {
+        if (!record_.pending_xfb_spans.empty()) { record_.barrier(*vk_, cb); }
+    }
     if (!op.address) { return true; }
     if (!feedback_counters_) { return fail(error, "missing transform feedback counters"); }
     batch.plan.pin(feedback_counters_);
-    record_.before_transfer(*vk_, cb, work.buffer.dst, op.kind != kResume);
     const auto counters = feedback_counters_->buffer;
     const auto span = work.buffer.dst;
     const auto control = buffers.resolve(span);
     if (!control) { return fail(error, "missing transform feedback control buffer"); }
     const auto offset = span.address - control->start;
+    if (op.kind == kBegin || op.kind == kEnd) {
+        if (!record_.overlaps_any(span)) {
+            record_.defer_control(span);
+            if (op.kind == kBegin) {
+                record_.pending_xfb_updates.push_back({control->buffer, offset, work.buffer.words[0]});
+            } else {
+                record_.pending_xfb_copies.push_back({counters, control->buffer, counter_offset_, offset,
+                                                      record_.counters_written});
+                record_.counters_written = true;
+            }
+            return true;
+        }
+        record_.barrier(*vk_, cb);
+    }
+    record_.before_transfer(*vk_, cb, span, op.kind != kResume);
     if (op.kind == kBegin) {
         vk_->cmdUpdateBuffer(cb, control->buffer, offset, kWord, work.buffer.words);
     } else if (op.kind == kResume) {
@@ -171,7 +221,7 @@ bool Backend::preserve_feedback(Batch& batch, VkCommandBuffer cb, std::string& e
         carry_counters_ = buffers.scratch(batch.plan, 64, error);
         if (!carry_counters_) { return false; }
     }
-    counters_to_transfer(*vk_, cb);
+    // The recording close barrier already orders all counter writes before this copy.
     const VkBufferCopy region{counter_offset_, 0, 2 * kCounts};
     vk_->cmdCopyBuffer(cb, feedback_counters_->buffer, carry_counters_->buffer, 1, &region);
     counters_ready(*vk_, cb);

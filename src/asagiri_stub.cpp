@@ -1267,12 +1267,22 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
+        auto candidate = backend.queue;
         {
             std::lock_guard lock(instance->range_mutex);
-            if (!instance->range_table.entries().empty()) { batch->plan.owned = instance->range_table; }
+            batch->plan.owned.copy_gpu_written(instance->range_table);
+            // Event ADD needs the original writer, which the coverage union deliberately drops.
+            const auto& entries = instance->range_table.entries();
+            std::erase_if(candidate.counters.events, [&](const auto& event) {
+                const auto address = event.first;
+                auto it = std::lower_bound(entries.begin(), entries.end(), address,
+                                           [](const RangeEntry& e, uint64_t at) { return e.end <= at; });
+                return it == entries.end() || it->start != address || it->inline_len != 4 ||
+                       it->writer_sync_token != event.second.serial ||
+                       std::memcmp(it->inline_data.data(), &event.second.value, 4);
+            });
         }
         backend.drain_invalidations(*batch);
-        auto candidate = backend.queue;
         batch->initial = candidate.state;
         const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
         if (result != ASAGIRI_RESULT_OK) { return result; }

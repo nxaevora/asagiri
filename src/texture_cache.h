@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,6 +81,8 @@ private:
 
 // Recording thread only. Pin shared resources through fence retirement or target release.
 // The device, loader and allocator must outlive all leases.
+struct Span;
+
 class TextureCache {
 public:
     void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator);
@@ -92,6 +95,8 @@ public:
     bool initialized(const asagiri_texture_desc& desc, uint64_t generation) const;
     bool initialized(const asagiri_tex::DecodedTic& tic) const;
     void invalidate(uint64_t gva, uint64_t size);
+    void invalidate_batch(std::span<const Span> sorted_merged);
+    uint64_t generation() const { return generation_; }
     VkImageView view(TextureImage& image, ImageViewKey key, std::string& error);
     std::shared_ptr<TextureSampler> sampler(const asagiri_tex::SamplerKey& key, std::string& error);
 
@@ -121,6 +126,7 @@ private:
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
     std::multimap<uint64_t, Entry> by_gva_;
+    uint64_t max_storage_size_ = 0, generation_ = 0;
     std::map<std::pair<VkFormat, VkImageType>, std::shared_ptr<TextureImage>> fallbacks_;
     std::map<asagiri_tex::SamplerKey, std::shared_ptr<TextureSampler>> samplers_;
     std::shared_ptr<TextureSampler> default_sampler_, shadow_sampler_;
@@ -141,6 +147,8 @@ public:
         metadata_only_ = true;
     }
     using TextureCache::invalidate;
+    using TextureCache::invalidate_batch;
+    using TextureCache::generation;
     using TextureCache::initialized;
     using TextureCache::view;
     std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation);

@@ -4,6 +4,7 @@
 #include "texture_cache.h"
 
 #include "blocklinear.h"
+#include "buffer_cache.h"
 
 #include <algorithm>
 #include <bit>
@@ -189,6 +190,7 @@ void TextureInitTracker::finish(bool accepted) noexcept {
         if (!accepted) { image->layout = std::move(layout); }
         image->touched_serial = 0;
     }
+    if (!accepted && (!layouts_.empty() || !saved_.empty())) { ++generation_; }
     layouts_.clear();
     if (!accepted) {
         for (auto address : saved_) {
@@ -196,6 +198,7 @@ void TextureInitTracker::finish(bool accepted) noexcept {
             while (previous_.contains(address)) { by_gva_.insert(previous_.extract(previous_.find(address))); }
         }
     }
+    if (by_gva_.empty()) { max_storage_size_ = 0; }
     saved_.clear();
     previous_.clear();
 }
@@ -221,6 +224,7 @@ void TextureCache::shutdown() {
     pending_fallbacks_.clear();
     fallbacks_.clear();
     by_gva_.clear();
+    max_storage_size_ = 0;
     default_sampler_.reset();
     shadow_sampler_.reset();
     samplers_.clear();
@@ -367,10 +371,12 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& 
     auto image = create_image(desc, format, error);
     if (image) {
         by_gva_.emplace(desc.address, Entry{generation, image, desc});
+        max_storage_size_ = std::max(max_storage_size_, image->storage_size);
         // Old leases stay alive through their fences. A new descriptor supersedes prior definitions at this GVA.
         for (auto it = by_gva_.lower_bound(desc.address); it != by_gva_.end() && it->first == desc.address;) {
             if (it->second.image == image) { break; }
             it = by_gva_.erase(it);
+            ++generation_;
         }
     }
     return image;
@@ -404,7 +410,10 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const DecodedTic& tic, uint3
     desc.tile_y = tic.tile_y;
     desc.tile_z = tic.tile_z;
     auto image = create_image(desc, format, error);
-    if (image) { by_gva_.emplace(tic.gva, Entry{0, image}); }
+    if (image) {
+        by_gva_.emplace(tic.gva, Entry{0, image});
+        max_storage_size_ = std::max(max_storage_size_, image->storage_size);
+    }
     return image;
 }
 
@@ -442,15 +451,37 @@ bool TextureCache::initialized(const DecodedTic& tic) const {
 }
 
 void TextureCache::invalidate(uint64_t gva, uint64_t size) {
-    if (!size) { return; }
-    const uint64_t end = gva + std::min(size, UINT64_MAX - gva);
-    for (auto it = by_gva_.begin(); it != by_gva_.end() && it->first < end;) {
-        if (it->first + it->second.image->storage_size > gva) {
-            it = by_gva_.erase(it);
-        } else {
-            ++it;
-        }
+    if (!size || by_gva_.empty()) { return; }
+    const Span span{gva, size};
+    invalidate_batch({&span, 1});
+}
+
+void TextureCache::invalidate_batch(std::span<const Span> spans) {
+    if (spans.empty() || by_gva_.empty()) { return; }
+    if (!spans.front().address && spans.front().size == UINT64_MAX) {
+        by_gva_.clear();
+        max_storage_size_ = 0;
+        ++generation_;
+        return;
     }
+    const auto first = spans.front().address;
+    auto it = by_gva_.lower_bound(first - std::min(first, max_storage_size_));
+    const auto count = by_gva_.size();
+    // Each image only needs the first dirty span ending after its start.
+    for (const auto& span : spans) {
+        if (!span.size) { continue; }
+        const auto end = span.address + std::min(span.size, UINT64_MAX - span.address);
+        while (it != by_gva_.end() && it->first < end) {
+            if (it->first >= span.address || it->second.image->storage_size > span.address - it->first) {
+                it = by_gva_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (it == by_gva_.end()) { break; }
+    }
+    if (count != by_gva_.size()) { ++generation_; }
+    if (by_gva_.empty()) { max_storage_size_ = 0; }
 }
 
 VkImageView TextureCache::view(TextureImage& image, ImageViewKey key, std::string& error) {

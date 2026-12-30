@@ -137,7 +137,7 @@ struct Fixture {
 
     ShaderRef capture(uint32_t stage, uint64_t ns = 0) {
         ShaderKey key{42, 7, stage, ns};
-        check(cache.capture(key, callbacks, this, pins, error), "shader captured");
+        check(cache.capture(key, callbacks, this, pins, error) != nullptr, "shader captured");
         return pins.at(key);
     }
 

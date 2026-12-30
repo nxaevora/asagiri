@@ -130,14 +130,14 @@ void ShaderCache::init(VkDevice device, const VulkanLoader* loader) {
     loader_ = loader;
 }
 
-bool ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out,
+ShaderRef ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out,
                           std::string& error) {
-    auto reject = [&](const char* reason) {
+    auto reject = [&](const char* reason) -> ShaderRef {
         error = std::string(reason) + " program=" + std::to_string(key.program) +
                 " generation=" + std::to_string(key.generation) + " stage=" + std::to_string(key.stage);
-        return false;
+        return {};
     };
-    if (out.contains(key)) { return true; }
+    if (auto it = out.find(key); it != out.end()) { return it->second; }
     if (!key.program || !key.generation || key.generation > UINT32_MAX || key.stage > kCompute ||
         !callbacks.shader_get) {
         return reject("Invalid shader key or missing shader_get");
@@ -146,7 +146,7 @@ bool ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, voi
     if (auto it = live_.find(key); it != live_.end()) {
         if (it->second->spirv.empty()) { return reject("Concurrent shader_get"); }
         out.emplace(key, it->second);
-        return true;
+        return it->second;
     }
 
     // Reserve a slot before calling into the engine without the mutex. An object removal
@@ -168,7 +168,7 @@ bool ShaderCache::capture(ShaderKey key, const asagiri_callbacks& callbacks, voi
     if (!copy_shader(raw, *shader)) { return reject("Invalid SPIR-V or binding layout"); }
     live_.insert(std::move(node));
     out.emplace(key, shader);
-    return true;
+    return shader;
 }
 
 void ShaderCache::notify(const asagiri_object_event& event) {

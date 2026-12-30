@@ -93,7 +93,7 @@ public:
     void shutdown();
 
     // capture runs on the submit thread. notify can concurrently invalidate the engine's borrowed data.
-    bool capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out, std::string& error);
+    ShaderRef capture(ShaderKey key, const asagiri_callbacks& callbacks, void* user, ShaderSnapshot& out, std::string& error);
     void notify(const asagiri_object_event& event);
 
     // Only the Vulkan worker creates layouts and modules or collects unpinned modules.

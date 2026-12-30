@@ -71,6 +71,19 @@ struct PendingDigest {
     asagiri_mem::Digest128 digest;
 };
 
+// Submission preparation needs byte coverage, not device allocation lifetimes.
+class OwnedSpans {
+public:
+    struct Interval { uint64_t start, end; };
+    void copy_gpu_written(const RangeTable& table);
+    bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
+    void mark_gpu_written(uint64_t address, uint64_t size);
+    const std::vector<Interval>& entries() const { return entries_; }
+    bool empty() const { return entries_.empty(); }
+private:
+    std::vector<Interval> entries_;
+};
+
 struct BufferPlan {
     struct Upload {
         uint64_t address;
@@ -79,7 +92,7 @@ struct BufferPlan {
     Profile* profile = nullptr;
     uint64_t serial = 0;
     uint64_t sync_token = 0;
-    RangeTable owned;
+    OwnedSpans owned;
     std::map<uint64_t, uint64_t> requests;
     std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
     PageSet written_pages;
