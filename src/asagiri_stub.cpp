@@ -5,6 +5,7 @@
 #include "range_table.h"
 #include "vulkan_loader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -41,9 +43,17 @@ struct Snapshot {
     std::vector<asagiri_vulkan_handle> command_buffers;
 };
 
-struct StoredObjectEvent {
-    asagiri_object_event event{};
-    bool removed = false;
+struct ObjectKey {
+    asagiri_object_kind kind;
+    uint64_t address;
+
+    bool operator==(const ObjectKey&) const = default;
+};
+
+struct ObjectKeyHash {
+    size_t operator()(const ObjectKey& key) const noexcept {
+        return std::hash<uint64_t>{}(key.address) ^ static_cast<size_t>(key.kind);
+    }
 };
 
 struct asagiri {
@@ -59,10 +69,12 @@ struct asagiri {
     std::vector<VkCommandBuffer> retire_queue;
 
     std::mutex object_event_mutex;
-    std::vector<StoredObjectEvent> object_events;
+    std::unordered_map<ObjectKey, uint64_t, ObjectKeyHash> live_object_generations;
 
     std::mutex range_mutex;
     RangeTable range_table;
+    uint32_t range_fence_waiters = 0;
+    std::condition_variable range_fence_cv;
 
     std::mutex readback_mutex;
     VkCommandPool readback_pool = VK_NULL_HANDLE;
@@ -282,19 +294,14 @@ asagiri_result accept_object_event(asagiri* instance, const asagiri_object_event
     }
     try {
         std::lock_guard<std::mutex> lock(instance->object_event_mutex);
-        StoredObjectEvent stored;
-        stored.event = copy;
-        stored.removed = removed;
-        instance->object_events.push_back(stored);
+        const ObjectKey key{copy.kind, copy.address};
+        if (removed) {
+            instance->live_object_generations.erase(key);
+        } else {
+            instance->live_object_generations.insert_or_assign(key, copy.generation);
+        }
     } catch (const std::bad_alloc&) {
         return reject_object_event(instance, call_name, kObjectEventOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
-    }
-    if (instance->callbacks.log != nullptr) {
-        char message[160];
-        std::snprintf(message, sizeof(message), "%s: accepted kind %u address %llu generation %llu", call_name,
-                      static_cast<unsigned>(copy.kind), static_cast<unsigned long long>(copy.address),
-                      static_cast<unsigned long long>(copy.generation));
-        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_INFO, message);
     }
     return ASAGIRI_RESULT_OK;
 }
@@ -547,6 +554,37 @@ ReadbackError copy_entry_to_host(asagiri* instance, const RangeEntry& entry, voi
     return error;
 }
 
+VkResult wait_for_range_writers(asagiri* instance, const asagiri_range& range, std::vector<RangeEntry>& written) {
+    std::vector<asagiri_vulkan_handle> fences;
+    {
+        std::lock_guard<std::mutex> lock(instance->range_mutex);
+        instance->range_table.query_gpu_written(range.address, range.length, written);
+        for (const RangeEntry& entry : written) {
+            const auto fence = entry.writer_fence;
+            if (fence != 0 && std::find(fences.begin(), fences.end(), fence) == fences.end()) {
+                fences.push_back(fence);
+            }
+        }
+        if (fences.empty()) { return VK_SUCCESS; }
+        // Pin the snapshot after all allocations succeed, before completion can retire a fence.
+        ++instance->range_fence_waiters;
+    }
+    // Release the pin before any engine callback or readback submission, even on a failed wait.
+    struct WaiterGuard {
+        asagiri* instance;
+        ~WaiterGuard() {
+            std::lock_guard<std::mutex> lock(instance->range_mutex);
+            if (--instance->range_fence_waiters == 0) { instance->range_fence_cv.notify_all(); }
+        }
+    } guard{instance};
+    for (asagiri_vulkan_handle handle : fences) {
+        const VkFence fence = to_vulkan_handle<VkFence>(handle);
+        const VkResult result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS) { return result; }
+    }
+    return VK_SUCCESS;
+}
+
 const char* validate_submission(const asagiri_submission* submission) {
     if (submission == nullptr) { return kSubmissionNull; }
     if (!header_ok(submission->size, submission->version, sizeof(*submission))) { return kSubmissionHeader; }
@@ -634,11 +672,13 @@ void record_snapshot(asagiri* instance, Snapshot& snapshot) {
         VkResult result = instance->loader.beginCommandBuffer(buffer, &begin_info);
         if (result != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri thread: vkBeginCommandBuffer failed", result);
+            instance->loader.freeCommandBuffers(instance->device, instance->command_pool, 1, &buffer);
             continue;
         }
         result = instance->loader.endCommandBuffer(buffer);
         if (result != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri thread: vkEndCommandBuffer failed", result);
+            instance->loader.freeCommandBuffers(instance->device, instance->command_pool, 1, &buffer);
             continue;
         }
         snapshot.command_buffers.push_back(from_vulkan_handle(buffer));
@@ -700,6 +740,12 @@ void completion_thread_main(asagiri* instance) {
         if (wait_result != VK_SUCCESS) {
             log_vulkan_error(instance, "completion thread: vkWaitForFences failed", wait_result);
         }
+        {
+            // submission_done lets the engine immediately reset or destroy this fence.
+            std::unique_lock<std::mutex> lock(instance->range_mutex);
+            instance->range_table.clear_writer_fence(snapshot.sync_token);
+            instance->range_fence_cv.wait(lock, [instance] { return instance->range_fence_waiters == 0; });
+        }
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
         if (snapshot.is_frame_last == 1) { instance->callbacks.frame_done(instance->user_data, snapshot.frame_number); }
         if (!snapshot.command_buffers.empty()) {
@@ -732,6 +778,11 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 }
 
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
+
+extern "C" size_t asagiri_test_live_object_count(asagiri* instance) {
+    std::lock_guard<std::mutex> lock(instance->object_event_mutex);
+    return instance->live_object_generations.size();
+}
 
 // Internal range table entry points used by host tests until submission_submit marks GPU-written ranges.
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
@@ -937,36 +988,13 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
     const asagiri_result check = validate_range_call(instance, range, kRangeReadCall, &copy);
     if (check != ASAGIRI_RESULT_OK) { return check; }
     std::vector<RangeEntry> written;
-    std::vector<asagiri_vulkan_handle> fences;
+    std::vector<RangeEntry> read_back;
     try {
-        {
-            std::lock_guard<std::mutex> lock(instance->range_mutex);
-            instance->range_table.query_gpu_written(copy.address, copy.length, written);
-        }
-        for (const RangeEntry& entry : written) {
-            if (entry.writer_fence == 0) { continue; }
-            bool seen = false;
-            for (asagiri_vulkan_handle fence : fences) {
-                if (fence == entry.writer_fence) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) { fences.push_back(entry.writer_fence); }
-        }
-    } catch (const std::bad_alloc&) {
-        return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
-    }
-    for (asagiri_vulkan_handle fence_handle : fences) {
-        const VkFence fence = to_vulkan_handle<VkFence>(fence_handle);
-        const VkResult wait_result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        const VkResult wait_result = wait_for_range_writers(instance, copy, written);
         if (wait_result != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait_result);
             return ASAGIRI_RESULT_UNSUPPORTED;
         }
-    }
-    std::vector<RangeEntry> read_back;
-    try {
         read_back.reserve(written.size());
         for (const RangeEntry& entry : written) {
             const uint64_t length = entry.end - entry.start;

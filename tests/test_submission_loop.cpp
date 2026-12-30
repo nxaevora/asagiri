@@ -1,20 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef VK_NO_PROTOTYPES
-#define VK_NO_PROTOTYPES
-#endif
-
-#include <windows.h>
-
-#include <vulkan/vulkan.h>
+#include "vulkan_loader.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -25,11 +12,14 @@
 #include <string>
 #include <vector>
 
+extern "C" size_t asagiri_test_live_object_count(asagiri* instance);
+
 namespace {
 
 constexpr int kCallbackTimeoutSeconds = 30;
 constexpr uint32_t kNoQueueFamily = 0xFFFFFFFFu;
 constexpr uint32_t kListByteCount = 4;
+constexpr uint32_t kObjectEventCycles = 10000;
 
 int failures = 0;
 
@@ -56,9 +46,8 @@ template <typename Handle> Handle u64_to_handle(asagiri_vulkan_handle value) {
 }
 
 struct TestVulkan {
-    HMODULE module = nullptr;
+    VulkanLoader loader;
     PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
-    PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
     PFN_vkCreateInstance createInstance = nullptr;
     PFN_vkDestroyInstance destroyInstance = nullptr;
     PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
@@ -73,10 +62,6 @@ struct TestVulkan {
     PFN_vkWaitForFences waitForFences = nullptr;
     PFN_vkQueueSubmit queueSubmit = nullptr;
     PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
-
-    ~TestVulkan() {
-        if (module != nullptr) { FreeLibrary(module); }
-    }
 };
 
 template <typename Function>
@@ -102,15 +87,11 @@ bool loadDeviceProc(PFN_vkGetDeviceProcAddr getProc, VkDevice device, const char
 }
 
 bool loadVulkanLibrary(TestVulkan& vk, std::string& error) {
-    vk.module = LoadLibraryW(L"vulkan-1.dll");
-    if (vk.module == nullptr) {
-        error = "LoadLibraryW(vulkan-1.dll) failed";
-        return false;
-    }
+    if (!vk.loader.loadLibrary(error)) { return false; }
     vk.getInstanceProcAddr =
-        reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(vk.module, "vkGetInstanceProcAddr"));
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(vk.loader.libraryProc("vkGetInstanceProcAddr"));
     if (vk.getInstanceProcAddr == nullptr) {
-        error = "GetProcAddress(vkGetInstanceProcAddr) failed";
+        error = "missing Vulkan function vkGetInstanceProcAddr";
         return false;
     }
     return loadInstanceProc(vk.getInstanceProcAddr, nullptr, "vkCreateInstance", vk.createInstance, error);
@@ -124,12 +105,11 @@ bool loadInstanceFunctions(TestVulkan& vk, VkInstance instance, std::string& err
     ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetPhysicalDeviceQueueFamilyProperties",
                                 vk.getPhysicalDeviceQueueFamilyProperties, error);
     ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkCreateDevice", vk.createDevice, error);
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetDeviceProcAddr", vk.getDeviceProcAddr, error);
     return ok;
 }
 
 bool loadDeviceFunctions(TestVulkan& vk, VkDevice device, std::string& error) {
-    const PFN_vkGetDeviceProcAddr getProc = vk.getDeviceProcAddr;
+    const PFN_vkGetDeviceProcAddr getProc = vk.loader.getDeviceProcAddr;
     bool ok = true;
     ok = ok && loadDeviceProc(getProc, device, "vkDestroyDevice", vk.destroyDevice, error);
     ok = ok && loadDeviceProc(getProc, device, "vkGetDeviceQueue", vk.getDeviceQueue, error);
@@ -464,18 +444,36 @@ void testUnsupportedCalls(TestContext& ctx) {
     object.size = sizeof(object);
     object.version = ASAGIRI_INTERFACE_VERSION;
     object.kind = ASAGIRI_OBJECT_TEXTURE;
-    expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("object_changed logs once", state.log_count == 1);
-        expect_true("object_changed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
-        state.log_count = 0;
+    object.address = 0x1000;
+    expect_result("add texture", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    object.generation++;
+    expect_result("replace texture generation", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_true("generation update replaces one entry", asagiri_test_live_object_count(instance) == 1);
+    object.kind = ASAGIRI_OBJECT_POOL;
+    expect_result("add pool at same address", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_true("object kind distinguishes entries", asagiri_test_live_object_count(instance) == 2);
+    expect_result("remove pool", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+    object.kind = ASAGIRI_OBJECT_TEXTURE;
+    for (uint32_t i = 0; i < kObjectEventCycles; ++i) {
+        object.generation = i + 1;
+        expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+        expect_true("one live object", asagiri_test_live_object_count(instance) == 1);
+        expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+        expect_true("no live objects after removal", asagiri_test_live_object_count(instance) == 0);
+        object.address++;
     }
-    expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_result("remove unknown object", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("object_removed logs once", state.log_count == 1);
-        expect_true("object_removed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
+        expect_true("valid object events do not log", state.log_count == 0);
+    }
+
+    expect_result("object_changed(NULL object)", asagiri_object_changed(instance, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("invalid object event logs once", state.log_count == 1);
+        expect_true("invalid object event logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
         state.log_count = 0;
     }
 

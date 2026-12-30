@@ -155,11 +155,11 @@ void test_draw() {
     put_u32(legacy, 4, 1);
     put_u32(legacy, 8, 3);
     put_u32(legacy, 12, 1234);
-    put_u32(legacy, 16, 5);
-    put_u32(legacy, 20, 7);
-    put_u32(legacy, 24, 9);
-    put_u32(legacy, 28, 2);
-    put_u64(legacy, 32, 0x1122334455667788ULL);
+    put_u64(legacy, 16, 0x1122334455667788ULL);
+    put_u32(legacy, 24, 5);
+    put_u32(legacy, 28, 7);
+    put_u32(legacy, 32, 9);
+    put_u32(legacy, 36, 2);
     std::vector<uint8_t> list;
     append_entry(list, op::kNvnOpDraw, legacy, {});
     const op::DecodeResult result = decode(list);
@@ -176,7 +176,7 @@ void test_draw() {
     expect_value("draw base_vertex", value.base_vertex, 7u);
     expect_value("draw base_instance", value.base_instance, 9u);
     expect_value("draw instances", value.instances, 2u);
-    expect_value("draw address", value.address, 0x1122334455667788ULL);
+    expect_value("draw address", value.address, UINT64_C(0x1122334455667788));
 }
 
 void test_bind_texture() {
@@ -194,8 +194,9 @@ void test_bind_texture() {
     const op::BindTexture& value = std::get<op::BindTexture>(result.ops[0].value);
     expect_value("bind_texture stage", value.stage, 3u);
     expect_value("bind_texture slot", value.slot, 17u);
-    expect_value("bind_texture handle", value.handle, 0xAABBCCDDEEFF0011ULL);
+    expect_value("bind_texture handle", value.handle, UINT64_C(0xAABBCCDDEEFF0011));
     expect_value("bind_texture plural", value.plural, 1u);
+    expect_true("bind_texture legacy only", !value.has_native);
 }
 
 void test_bind_buffer() {
@@ -217,8 +218,56 @@ void test_bind_buffer() {
     expect_value("bind_buffer stage", value.stage, 1u);
     expect_value("bind_buffer slot", value.slot, 5u);
     expect_value("bind_buffer plural", value.plural, 1u);
-    expect_value("bind_buffer addr", value.addr, 0x0102030405060708ULL);
-    expect_value("bind_buffer size", value.size, 0x1000ULL);
+    expect_value("bind_buffer addr", value.addr, UINT64_C(0x0102030405060708));
+    expect_value("bind_buffer size", value.size, UINT64_C(0x1000));
+    expect_true("bind_buffer legacy only", !value.has_native);
+}
+
+void test_native_bindings() {
+    const uint64_t texture = 0x12345678ABCDEF00ULL;
+    const uint64_t buffer = 0xFEDCBA9876543210ULL;
+    for (uint32_t resolved : {0u, 1u}) {
+        std::vector<uint8_t> list;
+        std::vector<uint8_t> native = make_native(24);
+        put_u64(native, 8, texture);
+        put_u32(native, 16, 9);
+        put_u32(native, 20, resolved);
+        append_entry(list, op::kNvnOpBindTexture, std::vector<uint8_t>(24), native);
+        put_u64(native, 8, buffer);
+        put_u32(native, 16, 3);
+        append_entry(list, op::kNvnOpBindBuffer, std::vector<uint8_t>(32), native);
+
+        const op::DecodeResult result = decode(list);
+        expect_ok("native bindings", result);
+        expect_value("native bindings count", result.ops.size(), size_t{2});
+        if (result.ops.size() != 2) { continue; }
+        const auto& tex = std::get<op::BindTexture>(result.ops[0].value);
+        expect_true("bind_texture has_native", tex.has_native);
+        expect_value("bind_texture texture", tex.texture, texture);
+        expect_value("bind_texture generation", tex.generation, 9u);
+        expect_value("bind_texture resolved", tex.resolved, resolved);
+        const auto& buf = std::get<op::BindBuffer>(result.ops[1].value);
+        expect_true("bind_buffer has_native", buf.has_native);
+        expect_value("bind_buffer buffer", buf.buffer, buffer);
+        expect_value("bind_buffer generation", buf.generation, 3u);
+        expect_value("bind_buffer resolved", buf.resolved, resolved);
+    }
+
+    for (uint32_t code : {op::kNvnOpBindTexture, op::kNvnOpBindBuffer}) {
+        std::vector<uint8_t> legacy(code == op::kNvnOpBindTexture ? 24 : 32);
+        for (uint32_t size : {16u, 32u}) {
+            std::vector<uint8_t> list;
+            append_entry(list, code, legacy, make_native(size));
+            expect_error("binding native size", decode(list), op::DecodeResultCode::InvalidNativeBlock);
+        }
+        std::vector<uint8_t> list;
+        append_entry(list, code, legacy, make_native(24, 2));
+        expect_error("binding native version", decode(list), op::DecodeResultCode::InvalidNativeVersion);
+        list.clear();
+        legacy.resize(legacy.size() - 8);
+        append_entry(list, code, legacy, make_native(24));
+        expect_error("short binding payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload);
+    }
 }
 
 void test_bind_vertex_stream() {
@@ -611,7 +660,7 @@ void test_bind_state() {
             case 10:
                 expect_value("bind_state form", state.values.form, 3u);
                 expect_value("bind_state condition", state.values.condition, 1u);
-                expect_value("bind_state sync", state.values.sync, 0x0102030405060708ULL);
+                expect_value("bind_state sync", state.values.sync, UINT64_C(0x0102030405060708));
                 break;
             default: break;
         }
@@ -627,7 +676,8 @@ void test_bind_program() {
     put_u32(legacy, 16, 0x05);
     put_u32(legacy, 20, 0x03);
     put_u32(legacy, 24, 178);
-    for (uint32_t i = 0; i < 178; ++i) { put_u32(legacy, 28 + i * 4, 0x1000 + i); }
+    put_u32(legacy, 28, 0xDEADBEEF); // Reserved word
+    for (uint32_t i = 0; i < 178; ++i) { put_u32(legacy, 32 + i * 4, 0x1000 + i); }
     std::vector<uint8_t> native = make_native(40 + 2 * 112);
     put_u64(native, 8, program);
     put_u32(native, 16, 0xABCDEF01);
@@ -785,7 +835,7 @@ void test_set_raster() {
                 break;
             case 1: put_u32(native, 12, 1); break;
             case 2:
-                put_u32(native, 12, 5);
+                put_f32(native, 12, 5.0f);
                 put_f32(native, 16, 2.5f);
                 put_f32(native, 20, 4.0f);
                 break;
@@ -814,7 +864,7 @@ void test_set_raster() {
                 break;
             case 1: expect_value("set_raster discard", raster.values.discard, 1u); break;
             case 2:
-                expect_value("set_raster polygon_offset_factor", raster.values.polygon_offset_factor, 5u);
+                expect_value("set_raster polygon_offset_factor", raster.values.polygon_offset_factor, 5.0f);
                 expect_value("set_raster polygon_offset_units", raster.values.polygon_offset_units, 2.5f);
                 expect_value("set_raster polygon_offset_clamp", raster.values.polygon_offset_clamp, 4.0f);
                 break;
@@ -929,6 +979,30 @@ void test_error_cases() {
 }
 
 void test_native_errors() {
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindProgram, std::vector<uint8_t>(736), make_native(40));
+        expect_error("short program", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "less than legacy size 744");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindProgram, std::vector<uint8_t>(744), make_native(32));
+        expect_error("short native program", decode(list), op::DecodeResultCode::InvalidNativeBlock,
+                     "truncated native program header");
+    }
+    {
+        std::vector<uint8_t> list;
+        std::vector<uint8_t> legacy(32);
+        put_u32(legacy, 4, 1);
+        append_entry(list, op::kNvnOpBindState, legacy, make_native(8));
+        expect_error("short native state", decode(list), op::DecodeResultCode::InvalidNativeBlock, "native_bytes 8");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpSetRaster, std::vector<uint8_t>(16), make_native(8));
+        expect_error("short native raster", decode(list), op::DecodeResultCode::InvalidNativeBlock, "native_bytes 8");
+    }
     {
         std::vector<uint8_t> legacy(72, 0);
         put_u32(legacy, 0, 1);
@@ -1103,6 +1177,7 @@ int main() {
     test_draw();
     test_bind_texture();
     test_bind_buffer();
+    test_native_bindings();
     test_bind_vertex_stream();
     test_viewport();
     test_scissor();

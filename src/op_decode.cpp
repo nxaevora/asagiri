@@ -26,10 +26,11 @@ constexpr uint32_t kLegacyDepthRangeBytes = 16;
 constexpr uint32_t kLegacyClearColorBytes = 24;
 constexpr uint32_t kLegacyClearDepthStencilBytes = 16;
 constexpr uint32_t kLegacyBindStateBytes = 28;
-constexpr uint32_t kLegacyBindProgramBytes = 740;
+constexpr uint32_t kLegacyBindProgramBytes = 744;
 constexpr uint32_t kLegacyBindVertexAttribBytes = 68;
 constexpr uint32_t kLegacySetRasterBytes = 16;
 
+constexpr uint32_t kBindObjectNativeBytes = 24;
 constexpr uint32_t kTargetBytes = 56;
 constexpr uint32_t kRenderTargetsColorOffset = 8;
 constexpr uint32_t kRenderTargetsDepthOffset = 456;
@@ -169,12 +170,17 @@ DecodeResult fail(DecodeResultCode code, std::string message) {
     return result;
 }
 
-bool require_typed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
+bool require_legacy(uint32_t raw_bytes, uint32_t legacy_bytes, EntryError& err) {
     if (raw_bytes < legacy_bytes) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
                          "raw_bytes " + std::to_string(raw_bytes) + " is less than legacy size " +
                              std::to_string(legacy_bytes));
     }
+    return true;
+}
+
+bool require_typed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
+    if (!require_legacy(raw_bytes, legacy_bytes, err)) { return false; }
     if (native_bytes != 0) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "typed op has native_bytes " + std::to_string(native_bytes));
@@ -183,11 +189,7 @@ bool require_typed(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_by
 }
 
 bool require_raw(uint32_t raw_bytes, uint32_t native_bytes, uint32_t legacy_bytes, EntryError& err) {
-    if (raw_bytes < legacy_bytes) {
-        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
-                         "raw_bytes " + std::to_string(raw_bytes) + " is less than legacy size " +
-                             std::to_string(legacy_bytes));
-    }
+    if (!require_legacy(raw_bytes, legacy_bytes, err)) { return false; }
     if (native_bytes == 0) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock, "native_bytes is 0 for a raw-word op");
     }
@@ -312,26 +314,44 @@ bool decode_barrier(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes,
     return true;
 }
 
+template <typename Binding>
+bool decode_bind_object(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Binding& out,
+                        uint64_t& object, EntryError& err) {
+    if (native_bytes == 0) { return true; }
+    NativeView native;
+    if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    if (native.size != kBindObjectNativeBytes) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                         "native_bytes " + std::to_string(native.size) + " is not " +
+                             std::to_string(kBindObjectNativeBytes) + " for an object binding");
+    }
+    object = read_u64(native.data + 8);
+    out.generation = read_u32(native.data + 16);
+    out.resolved = read_u32(native.data + 20);
+    out.has_native = true;
+    return true;
+}
+
 bool decode_bind_texture(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindTexture& out,
                          EntryError& err) {
-    if (!require_typed(raw_bytes, native_bytes, kLegacyBindTextureBytes, err)) { return false; }
+    if (!require_legacy(raw_bytes, kLegacyBindTextureBytes, err)) { return false; }
     out.stage = read_u32(p + 0);
     out.slot = read_u32(p + 4);
     out.handle = read_u64(p + 8);
     out.plural = read_u32(p + 16);
-    return true;
+    return decode_bind_object(p, raw_bytes, native_bytes, out, out.texture, err);
 }
 
 bool decode_bind_buffer(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindBuffer& out,
                         EntryError& err) {
-    if (!require_typed(raw_bytes, native_bytes, kLegacyBindBufferBytes, err)) { return false; }
+    if (!require_legacy(raw_bytes, kLegacyBindBufferBytes, err)) { return false; }
     out.kind = read_u32(p + 0);
     out.stage = read_u32(p + 4);
     out.slot = read_u32(p + 8);
     out.plural = read_u32(p + 12);
     out.addr = read_u64(p + 16);
     out.size = read_u64(p + 24);
-    return true;
+    return decode_bind_object(p, raw_bytes, native_bytes, out, out.buffer, err);
 }
 
 bool decode_draw(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Draw& out, EntryError& err) {
@@ -340,11 +360,11 @@ bool decode_draw(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Dr
     out.mode = read_u32(p + 4);
     out.type = read_u32(p + 8);
     out.count = read_u32(p + 12);
-    out.first = read_u32(p + 16);
-    out.base_vertex = read_u32(p + 20);
-    out.base_instance = read_u32(p + 24);
-    out.instances = read_u32(p + 28);
-    out.address = read_u64(p + 32);
+    out.address = read_u64(p + 16);
+    out.first = read_u32(p + 24);
+    out.base_vertex = read_u32(p + 28);
+    out.base_instance = read_u32(p + 32);
+    out.instances = read_u32(p + 36);
     return true;
 }
 
@@ -495,18 +515,18 @@ bool decode_bind_state(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
     }
     NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    const uint32_t expected = bind_state_native_size(out.kind);
+    if (native.size != expected) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                         "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
+                             " for state kind " + std::to_string(out.kind));
+    }
     const uint8_t* n = native.data;
     const uint32_t native_kind = read_u32(n + 8);
     if (native_kind != out.kind) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native state kind " + std::to_string(native_kind) + " is not legacy kind " +
                              std::to_string(out.kind));
-    }
-    const uint32_t expected = bind_state_native_size(out.kind);
-    if (native.size != expected) {
-        return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                         "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
-                             " for state kind " + std::to_string(out.kind));
     }
     out.values.kind = out.kind;
     return decode_bind_state_values(n, out.kind, out.values, err);
@@ -533,7 +553,7 @@ bool decode_set_raster_values(const uint8_t* n, uint32_t which, RasterValues& ou
             break;
         case kRasterDiscard: out.discard = read_u32(n + 12); break;
         case kRasterPolygonOffset:
-            out.polygon_offset_factor = read_u32(n + 12);
+            out.polygon_offset_factor = read_f32(n + 12);
             out.polygon_offset_units = read_f32(n + 16);
             out.polygon_offset_clamp = read_f32(n + 20);
             break;
@@ -558,18 +578,18 @@ bool decode_set_raster(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
     }
     NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    const uint32_t expected = raster_native_size(out.which);
+    if (native.size != expected) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                         "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
+                             " for raster which " + std::to_string(out.which));
+    }
     const uint8_t* n = native.data;
     const uint32_t native_which = read_u32(n + 8);
     if (native_which != out.which) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native raster which " + std::to_string(native_which) + " is not legacy which " +
                              std::to_string(out.which));
-    }
-    const uint32_t expected = raster_native_size(out.which);
-    if (native.size != expected) {
-        return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                         "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
-                             " for raster which " + std::to_string(out.which));
     }
     out.values.which = out.which;
     return decode_set_raster_values(n, out.which, out.values, err);
@@ -610,13 +630,16 @@ bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
     out.stage_mask = read_u32(p + 16);
     out.program_mask = read_u32(p + 20);
     out.word_count = read_u32(p + 24);
-    for (uint32_t i = 0; i < kMaxProgramWords; ++i) { out.words[i] = read_u32(p + 28 + i * 4); }
+    for (uint32_t i = 0; i < kMaxProgramWords; ++i) { out.words[i] = read_u32(p + 32 + i * 4); }
     if (out.word_count > kMaxProgramWords) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
                          "program word_count " + std::to_string(out.word_count) + " is greater than 178");
     }
     NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
+    if (native.size < kProgramStageHeaderBytes) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock, "truncated native program header");
+    }
     const uint8_t* n = native.data;
     if (read_u64(n + 8) != out.program) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock, "native program address does not match legacy");

@@ -13,9 +13,6 @@ namespace {
 
 using namespace asagiri_op;
 
-constexpr float kViewportMinDepth = 0.0f;
-constexpr float kViewportMaxDepth = 1.0f;
-
 constexpr uint32_t kBarrierBitWaitIdle = 1u << 0;
 constexpr uint32_t kBarrierBitFragment = 1u << 1;
 constexpr uint32_t kBarrierBitTiled = 1u << 2;
@@ -121,6 +118,14 @@ bool valid_stencil_face(uint32_t face) {
     return face == kStencilFaceFront || face == kStencilFaceBack || face == kStencilFaceBoth;
 }
 
+bool validate_viewport(const VkRecordContext& context, const DecodedOp& op, uint32_t index, VkRecordResultCode& code,
+                       std::string& reason) {
+    if (index >= kMaxViewports) {
+        return invalid_op(op, "viewport index " + std::to_string(index) + " is out of range", code, reason);
+    }
+    return require_function(context.functions.set_viewport, "vkCmdSetViewport", code, reason);
+}
+
 bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordResultCode& code,
                  std::string& reason) {
     switch (op.code) {
@@ -136,7 +141,7 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
         }
         case kNvnOpSetViewport:
             if (!require_value<Viewport>(op, code, reason)) { return false; }
-            return require_function(context.functions.set_viewport, "vkCmdSetViewport", code, reason);
+            return validate_viewport(context, op, std::get<Viewport>(op.value).index, code, reason);
         case kNvnOpSetScissor: {
             if (!require_value<Scissor>(op, code, reason)) { return false; }
             const Scissor& value = std::get<Scissor>(op.value);
@@ -190,7 +195,7 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
             return require_value<AlphaRef>(op, code, reason);
         case kNvnOpSetDepthRange:
             if (!require_value<DepthRange>(op, code, reason)) { return false; }
-            return require_function(context.functions.set_depth_bounds, "vkCmdSetDepthBounds", code, reason);
+            return validate_viewport(context, op, std::get<DepthRange>(op.value).index, code, reason);
         case kNvnOpSetRaster: {
             if (!require_value<SetRaster>(op, code, reason)) { return false; }
             const SetRaster& value = std::get<SetRaster>(op.value);
@@ -269,6 +274,10 @@ void store_buffer_binding(BindingTable& table, const BindBuffer& op) {
     entry.plural = op.plural;
     entry.addr = op.addr;
     entry.size = op.size;
+    entry.buffer = op.buffer;
+    entry.generation = op.generation;
+    entry.resolved = op.resolved;
+    entry.has_native = op.has_native;
     for (BufferBinding& existing : table.buffers) {
         if (existing.kind == entry.kind && existing.stage == entry.stage && existing.slot == entry.slot) {
             existing = entry;
@@ -284,6 +293,10 @@ void store_texture_binding(BindingTable& table, const BindTexture& op) {
     entry.slot = op.slot;
     entry.plural = op.plural;
     entry.handle = op.handle;
+    entry.texture = op.texture;
+    entry.generation = op.generation;
+    entry.resolved = op.resolved;
+    entry.has_native = op.has_native;
     for (TextureBinding& existing : table.textures) {
         if (existing.stage == entry.stage && existing.slot == entry.slot) {
             existing = entry;
@@ -309,6 +322,11 @@ void store_program_binding(BindingTable& table, const BindProgram& op) {
     table.programs.push_back(entry);
 }
 
+void emit_viewport(const VkRecordContext& context, uint32_t index, const ViewportState& vp) {
+    const VkViewport viewport{vp.x, vp.y, vp.width, vp.height, vp.min_depth, vp.max_depth};
+    context.functions.set_viewport(context.command_buffer, index, 1, &viewport);
+}
+
 void apply_op(const VkRecordContext& context, VkRecordState& state, const DecodedOp& op) {
     switch (op.code) {
         case kNvnOpSetRenderTargets: {
@@ -320,14 +338,13 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
         }
         case kNvnOpSetViewport: {
             const Viewport& value = std::get<Viewport>(op.value);
-            VkViewport viewport{};
-            viewport.x = value.x;
-            viewport.y = value.y;
-            viewport.width = value.width;
-            viewport.height = value.height;
-            viewport.minDepth = kViewportMinDepth;
-            viewport.maxDepth = kViewportMaxDepth;
-            context.functions.set_viewport(context.command_buffer, value.index, 1, &viewport);
+            ViewportState& vp = state.viewports[value.index];
+            vp.x = value.x;
+            vp.y = value.y;
+            vp.width = value.width;
+            vp.height = value.height;
+            vp.has_viewport = true;
+            emit_viewport(context, value.index, vp);
             break;
         }
         case kNvnOpSetScissor: {
@@ -390,8 +407,10 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             const DepthRange& value = std::get<DepthRange>(op.value);
             state.pipeline.depth_range_index = value.index;
             state.pipeline.depth_range_mode = value.depth_mode;
-            context.functions.set_depth_bounds(context.command_buffer, bits_to_float(value.near_bits),
-                                               bits_to_float(value.far_bits));
+            ViewportState& vp = state.viewports[value.index];
+            vp.min_depth = bits_to_float(value.near_bits);
+            vp.max_depth = bits_to_float(value.far_bits);
+            if (vp.has_viewport) { emit_viewport(context, value.index, vp); }
             break;
         }
         case kNvnOpSetRaster: {

@@ -19,6 +19,7 @@ namespace asagiri_vk {
 
 inline constexpr uint32_t kBindStateKindCount = 11;
 inline constexpr uint32_t kColorComponentCount = 4;
+inline constexpr uint32_t kMaxViewports = 16;
 inline constexpr uint32_t kMaxRasterWhich = 5;
 inline constexpr uint32_t kRasterWhichDepthBounds = 0;
 inline constexpr uint32_t kStencilWhichReference = 0;
@@ -66,6 +67,10 @@ struct BufferBinding {
     uint32_t plural = 0;
     uint64_t addr = 0;
     uint64_t size = 0;
+    uint64_t buffer = 0;
+    uint32_t generation = 0;
+    uint32_t resolved = 0;
+    bool has_native = false;
 };
 
 struct TextureBinding {
@@ -73,6 +78,10 @@ struct TextureBinding {
     uint32_t slot = 0;
     uint32_t plural = 0;
     uint64_t handle = 0;
+    uint64_t texture = 0;
+    uint32_t generation = 0;
+    uint32_t resolved = 0;
+    bool has_native = false;
 };
 
 struct ProgramBinding {
@@ -102,11 +111,23 @@ struct ClearDepthStencilIntent {
     uint32_t stencil_mask = 0;
 };
 
+// NVN can set the depth range before it supplies the viewport rectangle.
+struct ViewportState {
+    bool has_viewport = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 0.0f;
+    float height = 0.0f;
+    float min_depth = 0.0f;
+    float max_depth = 1.0f;
+};
+
 // Host-owned recording state. The recorder never writes to game memory.
 struct VkRecordState {
     PipelineKey pipeline;
     FramebufferKey framebuffer;
     BindingTable bindings;
+    ViewportState viewports[kMaxViewports];
     std::vector<ClearColorIntent> clear_colors;
     std::vector<ClearDepthStencilIntent> clear_depth_stencils;
 };

@@ -34,6 +34,8 @@ public:
                           uint64_t device_offset);
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
+    // Retires a completed writer's fence without discarding its pending device data.
+    void clear_writer_fence(uint64_t writer_sync_token) noexcept;
     // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
     void mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token);
     // Sets [address, address + length) to INVALIDATED and clears its writer metadata.

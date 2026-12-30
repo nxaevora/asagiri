@@ -25,6 +25,14 @@ uint64_t clipped_device_offset(const RangeEntry& entry, uint64_t piece_start) {
     return entry.device_offset + (piece_start - entry.start);
 }
 
+bool merge_adjacent(RangeEntry& left, const RangeEntry& right) {
+    if (left.end != right.start || !same_metadata(left, right) || !device_contiguous(left, right.device_offset)) {
+        return false;
+    }
+    left.end = right.end;
+    return true;
+}
+
 void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, RangeState state,
                 uint64_t writer_sync_token, asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
                 uint64_t device_offset) {
@@ -38,11 +46,7 @@ void push_entry(std::vector<RangeEntry>& out, uint64_t start, uint64_t end, Rang
     entry.writer_fence = writer_fence;
     entry.device_buffer = device_buffer;
     entry.device_offset = device_offset;
-    if (!out.empty() && out.back().end == start && same_metadata(out.back(), entry) &&
-        device_contiguous(out.back(), device_offset)) {
-        out.back().end = end;
-        return;
-    }
+    if (!out.empty() && merge_adjacent(out.back(), entry)) { return; }
     out.push_back(entry);
 }
 
@@ -83,6 +87,17 @@ void RangeTable::query_gpu_written(uint64_t address, uint64_t length, std::vecto
         const uint64_t stop = std::min(entry.end, end);
         if (start < stop) { push_clipped(out, entry, start, stop); }
     }
+}
+
+void RangeTable::clear_writer_fence(uint64_t writer_sync_token) noexcept {
+    // Clearing can only merge entries. Compact in place so completion never needs to allocate.
+    auto out = entries_.begin();
+    for (RangeEntry entry : entries_) {
+        if (entry.writer_sync_token == writer_sync_token) { entry.writer_fence = 0; }
+        if (out != entries_.begin() && merge_adjacent(out[-1], entry)) { continue; }
+        *out++ = entry;
+    }
+    entries_.erase(out, entries_.end());
 }
 
 void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token) {

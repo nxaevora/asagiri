@@ -163,6 +163,19 @@ void capture_log(void*, const char* message) {
     last_log = message;
 }
 
+void expect_viewport(const vkr::MockViewportCall& call, const op::Viewport& value, float min_depth, float max_depth) {
+    expect_value("viewport command buffer", call.command_buffer, test_command_buffer());
+    expect_value("viewport first", call.first, value.index);
+    expect_value("viewport count", call.values.size(), size_t{1});
+    if (call.values.empty()) { return; }
+    expect_value("viewport x", call.values[0].x, value.x);
+    expect_value("viewport y", call.values[0].y, value.y);
+    expect_value("viewport width", call.values[0].width, value.width);
+    expect_value("viewport height", call.values[0].height, value.height);
+    expect_value("viewport min depth", call.values[0].minDepth, min_depth);
+    expect_value("viewport max depth", call.values[0].maxDepth, max_depth);
+}
+
 void test_viewport() {
     std::vector<uint8_t> legacy(24, 0);
     put_u32(legacy, 0, 2);
@@ -176,17 +189,7 @@ void test_viewport() {
     if (!record_decoded("viewport record", fixture, decoded)) { return; }
     expect_value("viewport calls", fixture.mock.viewports.size(), size_t{1});
     if (fixture.mock.viewports.empty()) { return; }
-    const vkr::MockViewportCall& call = fixture.mock.viewports[0];
-    expect_value("viewport command buffer", call.command_buffer, test_command_buffer());
-    expect_value("viewport first", call.first, value.index);
-    expect_value("viewport count", call.values.size(), size_t{1});
-    if (call.values.empty()) { return; }
-    expect_value("viewport x", call.values[0].x, value.x);
-    expect_value("viewport y", call.values[0].y, value.y);
-    expect_value("viewport width", call.values[0].width, value.width);
-    expect_value("viewport height", call.values[0].height, value.height);
-    expect_value("viewport min depth", call.values[0].minDepth, 0.0f);
-    expect_value("viewport max depth", call.values[0].maxDepth, 1.0f);
+    expect_viewport(fixture.mock.viewports[0], value, 0.0f, 1.0f);
 }
 
 void test_scissor() {
@@ -467,19 +470,54 @@ void test_depth_range() {
     put_u32(legacy, 4, 2);
     put_f32(legacy, 8, 0.25f);
     put_f32(legacy, 12, 0.75f);
-    const op::DecodedOp decoded = decode_single("depth_range decode", op::kNvnOpSetDepthRange, legacy);
-    const op::DepthRange& value = std::get<op::DepthRange>(decoded.value);
-    Fixture fixture;
-    if (!record_decoded("depth_range record", fixture, decoded)) { return; }
-    expect_value("depth_range calls", fixture.mock.depth_bounds.size(), size_t{1});
-    if (!fixture.mock.depth_bounds.empty()) {
-        const vkr::MockDepthBoundsCall& call = fixture.mock.depth_bounds[0];
-        expect_value("depth_range command buffer", call.command_buffer, test_command_buffer());
-        expect_value("depth_range min", call.min_depth_bound, bits_to_float(value.near_bits));
-        expect_value("depth_range max", call.max_depth_bound, bits_to_float(value.far_bits));
+    const op::DecodedOp range = decode_single("depth_range decode", op::kNvnOpSetDepthRange, legacy);
+    const op::Viewport rect{1, -1.0f, 2.0f, 640.0f, 360.0f};
+    const op::DecodedOp viewport{op::kNvnOpSetViewport, rect};
+    {
+        Fixture fixture;
+        if (!record_decoded("viewport first", fixture, viewport)) { return; }
+        if (!record_decoded("depth_range after viewport", fixture, range)) { return; }
+        expect_true("depth_range leaves depth bounds alone", fixture.mock.depth_bounds.empty());
+        expect_value("depth_range index", fixture.state.pipeline.depth_range_index, 1u);
+        expect_value("depth_range mode", fixture.state.pipeline.depth_range_mode, 2u);
+        expect_value("depth_range viewport calls", fixture.mock.viewports.size(), size_t{2});
+        if (fixture.mock.viewports.size() != 2) { return; }
+        expect_viewport(fixture.mock.viewports[0], rect, 0.0f, 1.0f);
+        expect_viewport(fixture.mock.viewports[1], rect, 0.25f, 0.75f);
     }
-    expect_value("depth_range index", fixture.state.pipeline.depth_range_index, value.index);
-    expect_value("depth_range mode", fixture.state.pipeline.depth_range_mode, value.depth_mode);
+    {
+        Fixture fixture;
+        fixture.context.functions.set_depth_bounds = nullptr;
+        if (!record_decoded("depth_range first", fixture, range)) { return; }
+        expect_true("depth_range deferred", fixture.mock.viewports.empty());
+        const op::Viewport other{0, 1.0f, 3.0f, 32.0f, 32.0f};
+        if (!record_decoded("other viewport", fixture, {op::kNvnOpSetViewport, other})) { return; }
+        if (!record_decoded("viewport after depth_range", fixture, viewport)) { return; }
+        expect_value("independent viewport calls", fixture.mock.viewports.size(), size_t{2});
+        if (fixture.mock.viewports.size() != 2) { return; }
+        expect_viewport(fixture.mock.viewports[0], other, 0.0f, 1.0f);
+        expect_viewport(fixture.mock.viewports[1], rect, 0.25f, 0.75f);
+    }
+}
+
+void test_viewport_validation() {
+    const op::DecodedOp valid[] = {{op::kNvnOpSetViewport, op::Viewport{vkr::kMaxViewports - 1}},
+                                   {op::kNvnOpSetDepthRange, op::DepthRange{vkr::kMaxViewports - 1}}};
+    const op::DecodedOp invalid[] = {{op::kNvnOpSetViewport, op::Viewport{vkr::kMaxViewports}},
+                                     {op::kNvnOpSetDepthRange, op::DepthRange{vkr::kMaxViewports}}};
+    Fixture fixture;
+    for (const auto& decoded : invalid) {
+        const op::DecodedOp list[] = {valid[0], decoded};
+        const auto result = vkr::record_command_list(fixture.context, fixture.state, list, 2);
+        expect_record_error("bad viewport index", result, vkr::VkRecordResultCode::InvalidArgument, "viewport index");
+        expect_true("bad viewport no calls", fixture.mock.viewports.empty());
+        expect_true("bad viewport no state", !fixture.state.viewports[vkr::kMaxViewports - 1].has_viewport);
+    }
+    fixture.context.functions.set_viewport = nullptr;
+    for (const auto& decoded : valid) {
+        const auto result = vkr::record_command_list(fixture.context, fixture.state, &decoded, 1);
+        expect_record_error("missing viewport", result, vkr::VkRecordResultCode::MissingFunction, "vkCmdSetViewport");
+    }
 }
 
 void test_set_raster() {
@@ -497,7 +535,7 @@ void test_set_raster() {
                 break;
             case 1: put_u32(native, 12, 1); break;
             case 2:
-                put_u32(native, 12, 5);
+                put_f32(native, 12, 5.0f);
                 put_f32(native, 16, 2.5f);
                 put_f32(native, 20, 4.0f);
                 break;
@@ -529,8 +567,8 @@ void test_set_raster() {
                 expect_value("set_raster discard", fixture.state.pipeline.raster.discard, value.values.discard);
                 break;
             case 2:
-                expect_value("set_raster polygon_offset_factor",
-                             fixture.state.pipeline.raster.polygon_offset_factor, value.values.polygon_offset_factor);
+                expect_value("set_raster polygon_offset_factor", fixture.state.pipeline.raster.polygon_offset_factor,
+                             5.0f);
                 expect_value("set_raster polygon_offset_units", fixture.state.pipeline.raster.polygon_offset_units,
                              value.values.polygon_offset_units);
                 expect_value("set_raster polygon_offset_clamp", fixture.state.pipeline.raster.polygon_offset_clamp,
@@ -609,7 +647,12 @@ void test_bind_buffer() {
     put_u32(legacy, 12, 1);
     put_u64(legacy, 16, 0x0102030405060708ULL);
     put_u64(legacy, 24, 0x1000ULL);
-    const op::DecodedOp decoded = decode_single("bind_buffer decode", op::kNvnOpBindBuffer, legacy);
+    constexpr uint64_t object = 0x1122334455667788ULL;
+    std::vector<uint8_t> native = make_native(24);
+    put_u64(native, 8, object);
+    put_u32(native, 16, 13);
+    put_u32(native, 20, 1);
+    const op::DecodedOp decoded = decode_single("bind_buffer decode", op::kNvnOpBindBuffer, legacy, native);
     const op::BindBuffer& value = std::get<op::BindBuffer>(decoded.value);
     Fixture fixture;
     if (!record_decoded("bind_buffer record", fixture, decoded)) { return; }
@@ -622,6 +665,16 @@ void test_bind_buffer() {
     expect_value("bind_buffer plural", entry.plural, value.plural);
     expect_value("bind_buffer addr", entry.addr, value.addr);
     expect_value("bind_buffer size", entry.size, value.size);
+    expect_true("bind_buffer native", entry.has_native);
+    expect_value("bind_buffer object", entry.buffer, object);
+    expect_value("bind_buffer generation", entry.generation, 13u);
+    expect_value("bind_buffer resolved", entry.resolved, 1u);
+
+    const auto rebind = decode_single("legacy buffer", op::kNvnOpBindBuffer, legacy);
+    if (!record_decoded("rebind buffer", fixture, rebind)) { return; }
+    expect_value("rebind buffer entries", fixture.state.bindings.buffers.size(), size_t{1});
+    if (fixture.state.bindings.buffers.empty()) { return; }
+    expect_true("rebind buffer clears native", !fixture.state.bindings.buffers[0].has_native);
 }
 
 void test_bind_texture() {
@@ -630,7 +683,12 @@ void test_bind_texture() {
     put_u32(legacy, 4, 17);
     put_u64(legacy, 8, 0xAABBCCDDEEFF0011ULL);
     put_u32(legacy, 16, 1);
-    const op::DecodedOp decoded = decode_single("bind_texture decode", op::kNvnOpBindTexture, legacy);
+    constexpr uint64_t object = 0x8877665544332211ULL;
+    std::vector<uint8_t> native = make_native(24);
+    put_u64(native, 8, object);
+    put_u32(native, 16, 42);
+    put_u32(native, 20, 1);
+    const op::DecodedOp decoded = decode_single("bind_texture decode", op::kNvnOpBindTexture, legacy, native);
     const op::BindTexture& value = std::get<op::BindTexture>(decoded.value);
     Fixture fixture;
     if (!record_decoded("bind_texture record", fixture, decoded)) { return; }
@@ -641,6 +699,16 @@ void test_bind_texture() {
     expect_value("bind_texture slot", entry.slot, value.slot);
     expect_value("bind_texture handle", entry.handle, value.handle);
     expect_value("bind_texture plural", entry.plural, value.plural);
+    expect_true("bind_texture native", entry.has_native);
+    expect_value("bind_texture object", entry.texture, object);
+    expect_value("bind_texture generation", entry.generation, 42u);
+    expect_value("bind_texture resolved", entry.resolved, 1u);
+
+    const auto rebind = decode_single("legacy texture", op::kNvnOpBindTexture, legacy);
+    if (!record_decoded("rebind texture", fixture, rebind)) { return; }
+    expect_value("rebind texture entries", fixture.state.bindings.textures.size(), size_t{1});
+    if (fixture.state.bindings.textures.empty()) { return; }
+    expect_true("rebind texture clears native", !fixture.state.bindings.textures[0].has_native);
 }
 
 void test_bind_program() {
@@ -797,11 +865,11 @@ void test_draw() {
         put_u32(legacy, 4, 1);
         put_u32(legacy, 8, 3);
         put_u32(legacy, 12, 1234);
-        put_u32(legacy, 16, 5);
-        put_u32(legacy, 20, 7);
-        put_u32(legacy, 24, 9);
-        put_u32(legacy, 28, 2);
-        put_u64(legacy, 32, 0x1122334455667788ULL);
+        put_u64(legacy, 16, 0x1122334455667788ULL);
+        put_u32(legacy, 24, 5);
+        put_u32(legacy, 28, 7);
+        put_u32(legacy, 32, 9);
+        put_u32(legacy, 36, 2);
         const op::DecodedOp decoded = decode_single("draw decode", op::kNvnOpDraw, legacy);
         const op::Draw& value = std::get<op::Draw>(decoded.value);
         Fixture fixture;
@@ -876,6 +944,7 @@ void test_unsupported_op() {
 
 int main() {
     test_viewport();
+    test_viewport_validation();
     test_scissor();
     test_render_targets();
     test_clear_color();

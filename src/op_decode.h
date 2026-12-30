@@ -98,6 +98,10 @@ struct BindTexture {
     uint32_t slot = 0;
     uint64_t handle = 0;
     uint32_t plural = 0;
+    uint64_t texture = 0;
+    uint32_t generation = 0;
+    uint32_t resolved = 0;
+    bool has_native = false;
 };
 
 struct BindBuffer {
@@ -107,6 +111,10 @@ struct BindBuffer {
     uint32_t plural = 0;
     uint64_t addr = 0;
     uint64_t size = 0;
+    uint64_t buffer = 0;
+    uint32_t generation = 0;
+    uint32_t resolved = 0;
+    bool has_native = false;
 };
 
 struct BindVertexStream {
@@ -303,7 +311,7 @@ struct RasterValues {
     float min_depth = 0.0f;
     float max_depth = 0.0f;
     uint32_t discard = 0;
-    uint32_t polygon_offset_factor = 0;
+    float polygon_offset_factor = 0.0f;
     float polygon_offset_units = 0.0f;
     float polygon_offset_clamp = 0.0f;
     uint32_t depth_clamp_near = 0;

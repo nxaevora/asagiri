@@ -2,25 +2,30 @@
 // Copyright 2026 the NXAevora contributors
 #pragma once
 
+#if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <windows.h>
+#endif
+
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
-
-#include <windows.h>
-
 #include <vulkan/vulkan.h>
 
 #include <string>
 
 // Function pointers loaded at runtime from the Vulkan loader library.
 struct VulkanLoader {
+#if defined(_WIN32)
     HMODULE module = nullptr;
+#else
+    void* module = nullptr;
+#endif
     PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
 
     PFN_vkCreateCommandPool createCommandPool = nullptr;
@@ -53,5 +58,6 @@ struct VulkanLoader {
     VulkanLoader& operator=(const VulkanLoader&) = delete;
 
     bool loadLibrary(std::string& error);
+    PFN_vkVoidFunction libraryProc(const char* name) const;
     bool loadDevice(VkDevice device, std::string& error);
 };

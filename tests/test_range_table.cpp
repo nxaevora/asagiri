@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -42,6 +44,9 @@ constexpr uint32_t kHostMemoryTypeIndex = 7;
 constexpr uint64_t kDesignReadbackChunkBytes = 16ull * 1024ull * 1024ull;
 constexpr asagiri_vulkan_handle kDeviceBufferA = 0x9001;
 constexpr uint64_t kDeviceOffset = 4096;
+constexpr auto kCallbackTimeout = std::chrono::seconds(5);
+constexpr auto kRetirementPollInterval = std::chrono::milliseconds(1);
+constexpr auto kEarlyCompletionWindow = std::chrono::milliseconds(100);
 
 int failures = 0;
 
@@ -110,7 +115,11 @@ struct RecordedMemoryAllocate {
 
 struct LoaderRecorder {
     std::mutex mutex;
+    std::condition_variable wait_cv;
+    bool pause_first_wait = false;
+    VkResult first_wait_result = VK_SUCCESS;
     std::vector<asagiri_vulkan_handle> waited_fences;
+    std::vector<asagiri_vulkan_handle> freed_command_buffers;
     VkResult wait_result = VK_SUCCESS;
     VkResult create_pool_result = VK_SUCCESS;
     VkResult allocate_buffers_result = VK_SUCCESS;
@@ -172,7 +181,12 @@ VkResult VKAPI_CALL fake_allocate_command_buffers(VkDevice, const VkCommandBuffe
     return VK_SUCCESS;
 }
 
-void VKAPI_CALL fake_free_command_buffers(VkDevice, VkCommandPool, uint32_t, const VkCommandBuffer*) {}
+void VKAPI_CALL fake_free_command_buffers(VkDevice, VkCommandPool, uint32_t count, const VkCommandBuffer* buffers) {
+    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    for (uint32_t i = 0; i < count; ++i) {
+        g_loader_state.freed_command_buffers.push_back(handle_to_u64(buffers[i]));
+    }
+}
 
 VkResult VKAPI_CALL fake_begin_command_buffer(VkCommandBuffer, const VkCommandBufferBeginInfo* info) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
@@ -187,11 +201,16 @@ VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer) {
 }
 
 VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t fence_count, const VkFence* fences, VkBool32, uint64_t) {
-    std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    std::unique_lock<std::mutex> lock(g_loader_state.mutex);
     if (fences != nullptr) {
         for (uint32_t i = 0; i < fence_count; ++i) {
             g_loader_state.waited_fences.push_back(handle_to_u64(fences[i]));
         }
+    }
+    g_loader_state.wait_cv.notify_all();
+    if (g_loader_state.pause_first_wait && g_loader_state.waited_fences.size() == 1) {
+        g_loader_state.wait_cv.wait(lock, [] { return !g_loader_state.pause_first_wait; });
+        return g_loader_state.first_wait_result;
     }
     return g_loader_state.wait_result;
 }
@@ -382,6 +401,9 @@ void VKAPI_CALL fake_cmd_copy_buffer(VkCommandBuffer command_buffer, VkBuffer so
 
 void reset_loader(VkResult wait_result = VK_SUCCESS) {
     std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+    g_loader_state.pause_first_wait = false;
+    g_loader_state.first_wait_result = VK_SUCCESS;
+    g_loader_state.freed_command_buffers.clear();
     g_loader_state.waited_fences.clear();
     g_loader_state.wait_result = wait_result;
     g_loader_state.create_pool_result = VK_SUCCESS;
@@ -513,6 +535,11 @@ struct MemoryFindCall {
 
 struct TestState {
     std::mutex mutex;
+    std::condition_variable done_cv;
+    uint64_t done_token = 0;
+    bool wait_for_completion_in_find = false;
+    bool completed_in_find = false;
+    std::vector<uint32_t> ready_counts;
     int log_count = 0;
     int warning_count = 0;
     int error_count = 0;
@@ -526,7 +553,12 @@ struct TestState {
 
 void* on_memory_find(void* user_data, uint64_t address, uint64_t length) {
     TestState* state = static_cast<TestState*>(user_data);
-    std::lock_guard<std::mutex> lock(state->mutex);
+    std::unique_lock<std::mutex> lock(state->mutex);
+    if (state->wait_for_completion_in_find) {
+        state->completed_in_find = state->done_cv.wait_for(lock, kCallbackTimeout, [state] {
+            return state->done_token != 0;
+        });
+    }
     MemoryFindCall call;
     call.address = address;
     call.length = length;
@@ -542,13 +574,22 @@ asagiri_result dummy_shader_get(void*, uint64_t, uint64_t, uint32_t, asagiri_sha
     return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
-void dummy_submission_done(void*, uint64_t) {}
+void on_submission_done(void* user_data, uint64_t token) {
+    auto* state = static_cast<TestState*>(user_data);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->done_token = token;
+    state->done_cv.notify_all();
+}
 
 void dummy_frame_done(void*, uint64_t) {}
 
 void dummy_effect_point(void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {}
 
-void dummy_command_buffers_ready(void*, uint64_t, const asagiri_vulkan_handle*, uint32_t) {}
+void on_command_buffers_ready(void* user_data, uint64_t, const asagiri_vulkan_handle*, uint32_t count) {
+    auto* state = static_cast<TestState*>(user_data);
+    std::lock_guard<std::mutex> lock(state->mutex);
+    state->ready_counts.push_back(count);
+}
 
 asagiri_result on_submit_readback(void* user_data, asagiri_vulkan_handle command_buffer,
                                   asagiri_vulkan_handle fence) {
@@ -590,11 +631,11 @@ asagiri_create_info make_create_info(TestState* state) {
     info.callbacks.memory_find = on_memory_find;
     info.callbacks.object_find = dummy_object_find;
     info.callbacks.shader_get = dummy_shader_get;
-    info.callbacks.submission_done = dummy_submission_done;
+    info.callbacks.submission_done = on_submission_done;
     info.callbacks.frame_done = dummy_frame_done;
     info.callbacks.effect_point = dummy_effect_point;
     info.callbacks.log = on_log;
-    info.callbacks.command_buffers_ready = dummy_command_buffers_ready;
+    info.callbacks.command_buffers_ready = on_command_buffers_ready;
     info.callbacks.submit_readback = on_submit_readback;
     info.callbacks.range_gpu_written = dummy_range_gpu_written;
     info.user_data = state;
@@ -718,6 +759,129 @@ void test_interface_contract() {
 
     range = make_range(ASAGIRI_RANGE_ALL_ADDRESS, ASAGIRI_RANGE_ALL_LENGTH);
     expect_true("sentinel range accepted", asagiri_validate_range(&range) == nullptr);
+}
+
+void test_clear_writer_fence() {
+    RangeTable table;
+    const uint64_t middle = kBaseAddress + kHalfRange;
+    const uint64_t end = kBaseAddress + kRangeSize;
+    table.mark_gpu_written(kBaseAddress, kHalfRange, 1, kFenceA, kDeviceBufferA, kDeviceOffset);
+    table.mark_gpu_written(middle, kHalfRange, 1, 0, kDeviceBufferA, kDeviceOffset + kHalfRange);
+    table.mark_gpu_written(end, kHalfRange, 2, kFenceA, kDeviceBufferA, kDeviceOffset + kRangeSize);
+    table.mark_gpu_written(end + kHalfRange, kHalfRange, 1, kFenceB, kDeviceBufferA, 0);
+    expect_true("distinct writer metadata before completion", table.entries().size() == 4);
+    table.clear_writer_fence(1);
+    expect_true("cleared contiguous entries merged", table.entries().size() == 3);
+    if (table.entries().size() != 3) { return; }
+    expect_table_entry("pending data retained", table.entries()[0], kBaseAddress, end, RangeState::GPU_WRITTEN,
+                       1, 0, kDeviceBufferA, kDeviceOffset);
+    expect_table_entry("other token retained", table.entries()[1], end, end + kHalfRange, RangeState::GPU_WRITTEN,
+                       2, kFenceA, kDeviceBufferA, kDeviceOffset + kRangeSize);
+    expect_table_entry("all matching fences cleared", table.entries()[2], end + kHalfRange, end + kRangeSize,
+                       RangeState::GPU_WRITTEN, 1, 0, kDeviceBufferA, 0);
+}
+
+asagiri_submission make_submission() {
+    asagiri_submission submission{};
+    submission.size = sizeof(submission);
+    submission.version = ASAGIRI_INTERFACE_VERSION;
+    submission.sync_token = 1;
+    submission.completion_fence = kFenceA;
+    return submission;
+}
+
+bool wait_for_fence_clear(asagiri* instance, uint64_t token) {
+    const auto deadline = std::chrono::steady_clock::now() + kCallbackTimeout;
+    do {
+        const auto pending = read_entries(instance);
+        if (pending.size() == 1 && pending[0].writer_sync_token == token && pending[0].writer_fence == 0) {
+            return true;
+        }
+        std::this_thread::sleep_for(kRetirementPollInterval);
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+void test_fence_retirement(VkResult reader_wait) {
+    TestState state;
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    const auto submission = make_submission();
+    expect_result("seed writer", asagiri_test_range_mark_gpu_written(instance, kBaseAddress, kRangeSize,
+                                                                    submission.sync_token, kFenceA),
+                  ASAGIRI_RESULT_OK);
+    state.wait_for_completion_in_find = true;
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.pause_first_wait = true;
+        g_loader_state.first_wait_result = reader_wait;
+    }
+    const auto left = make_range(kBaseAddress, kHalfRange);
+    asagiri_result read_result{};
+    std::thread reader([&] { read_result = asagiri_range_need_read(instance, &left); });
+    {
+        std::unique_lock<std::mutex> lock(g_loader_state.mutex);
+        expect_true("reader entered fence wait", g_loader_state.wait_cv.wait_for(lock, kCallbackTimeout, [] {
+            return g_loader_state.waited_fences.size() == 1;
+        }));
+    }
+    expect_result("submit writer", asagiri_submission_submit(instance, &submission, nullptr), ASAGIRI_RESULT_OK);
+    expect_true("no new readers can borrow the retiring fence", wait_for_fence_clear(instance, submission.sync_token));
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        expect_true("no recycle while reader is inside Vulkan",
+                    !state.done_cv.wait_for(lock, kEarlyCompletionWindow, [&] { return state.done_token != 0; }));
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        g_loader_state.pause_first_wait = false;
+        g_loader_state.wait_cv.notify_all();
+    }
+    reader.join();
+    expect_result("reader wait result", read_result,
+                  reader_wait == VK_SUCCESS ? ASAGIRI_RESULT_OK : ASAGIRI_RESULT_UNSUPPORTED);
+    if (reader_wait == VK_SUCCESS) { expect_true("memory_find does not pin completion", state.completed_in_find); }
+    {
+        std::unique_lock<std::mutex> lock(state.mutex);
+        expect_true("recycle after reader exits Vulkan", state.done_cv.wait_for(lock, kCallbackTimeout, [&] {
+            return state.done_token == submission.sync_token;
+        }));
+    }
+    // The right half is still GPU_WRITTEN, so a stale fence would be waited on here.
+    const auto right = make_range(kBaseAddress + kHalfRange, kHalfRange);
+    expect_result("read after recycle", asagiri_range_need_read(instance, &right), ASAGIRI_RESULT_OK);
+    expect_true("no wait after recycle", waited_fences() == std::vector<asagiri_vulkan_handle>{kFenceA, kFenceA});
+    expect_result("destroy writer", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_failed_command_buffers(bool fail_begin) {
+    TestState state;
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    asagiri_vulkan_handle first;
+    {
+        std::lock_guard<std::mutex> lock(g_loader_state.mutex);
+        first = g_loader_state.next_command_buffer;
+        if (fail_begin) {
+            g_loader_state.begin_result = VK_ERROR_DEVICE_LOST;
+        } else {
+            g_loader_state.end_result = VK_ERROR_DEVICE_LOST;
+        }
+    }
+    const asagiri_command_list list{sizeof(asagiri_command_list), ASAGIRI_INTERFACE_VERSION, nullptr, 0};
+    const asagiri_command_list lists[]{list, list};
+    auto submission = make_submission();
+    submission.command_lists = lists;
+    submission.command_list_count = 2;
+    expect_result("submit with recording failure", asagiri_submission_submit(instance, &submission, nullptr),
+                  ASAGIRI_RESULT_OK);
+    expect_result("drain failed recording", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("failed buffers not submitted", state.ready_counts == std::vector<uint32_t>{0});
+    const char* operation = fail_begin ? "vkBeginCommandBuffer" : "vkEndCommandBuffer";
+    expect_true("recording errors logged",
+                state.error_count == 2 && state.last_message.find(operation) != std::string::npos);
+    expect_true("each failed buffer freed once",
+                g_loader_state.freed_command_buffers == std::vector<asagiri_vulkan_handle>{first, first + 1});
 }
 
 void test_range_table_split_and_merge() {
@@ -1573,6 +1737,11 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
 
 int main() {
     test_interface_contract();
+    test_clear_writer_fence();
+    test_fence_retirement(VK_SUCCESS);
+    test_fence_retirement(VK_ERROR_DEVICE_LOST);
+    test_failed_command_buffers(true);
+    test_failed_command_buffers(false);
     test_range_table_split_and_merge();
     test_range_table_read_back_guard();
     test_public_range_rejects_invalid_arguments();
