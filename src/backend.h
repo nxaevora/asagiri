@@ -364,6 +364,7 @@ struct Batch {
     uint64_t prof_stage_hit_ticks = 0, prof_stage_handle_ticks = 0, prof_stage_indexed_ticks = 0;
     uint64_t prof_validate_ticks = 0, prof_decode_reallocs = 0;
     uint64_t prof_draws = 0, prof_xfb_draws = 0;
+    uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0, prof_last_stage_hits = 0;

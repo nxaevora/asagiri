@@ -1288,16 +1288,16 @@ void BufferCache::commit_clean_digests(const BufferPlan& plan) {
 void BufferCache::commit_writes(const BufferPlan& plan) noexcept {
     std::lock_guard lock(digest_mutex_);
     for (auto page : plan.erased_pages) { digests_.erase_range(page, page + kPage); }
-    // Consecutive counter writes often share a page. No seed can
-    // intervene while digest_mutex_ is held.
+    // Only invalidation can use the sorted byte union. The range table and
+    // callbacks still consume every writer in its original order.
     uint64_t last_page = UINT64_MAX;
-    for (const auto& w : plan.writes) {
-        const auto end = w.span.address + w.span.size;
-        const auto page = (end - 1) / kPage;
-        subpage_digests_.erase_range(w.span.address, end);
-        if (page == last_page && w.span.address / kPage == page) { continue; }
-        digests_.erase_range(w.span.address, end);
-        last_page = page;
+    for (const auto& span : plan.batch_writes.entries()) {
+        subpage_digests_.erase_range(span.start, span.end);
+        const auto page = (span.end - 1) / kPage;
+        if (page != last_page) {
+            digests_.erase_range(span.start, span.end);
+            last_page = page;
+        }
     }
     reset_prepare_locked(false);
 }

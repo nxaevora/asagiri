@@ -955,7 +955,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         {
             asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
-                                                           stream, error, reallocs)) {
+                                                           stream, error, reallocs,
+                                                           asagiri_op::ProgramDecode::Submission)) {
                 if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
                     return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
                 }

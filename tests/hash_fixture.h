@@ -5,6 +5,10 @@
 namespace asagiri_res {
 struct BufferCacheTest {
     static void threads(BufferCache& c, unsigned n) { c.max_threads_ = n; }
+    static bool has_digest(BufferCache& c, uint64_t address, uint32_t length = 0) {
+        std::shared_lock lock(c.digest_mutex_);
+        return length ? c.subpage_digests_.find(address, length) != nullptr : c.digests_.find(address) != nullptr;
+    }
     static bool drained(BufferCache& c) {
         std::lock_guard lock(c.hash_mutex_);
         return c.pending_jobs_.empty() && !c.next_job_ && !c.active_workers_;

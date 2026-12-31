@@ -190,21 +190,31 @@ struct BindingTable : TextureSlots {
     uint32_t cb2_rev[asagiri_op::kMaxProgramStages]{};
     uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
 
+    // UBO and SSBO binds share the same 16-slot layout. A single comparison
+    // covers both slot data and mask, including explicitly unbound slots.
+    bool set_descriptor_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size) {
+        if (stage >= asagiri_op::kMaxProgramStages || slot >= std::size(ubo[stage])) { return false; }
+        auto& dst = kind ? ssbo[stage][slot] : ubo[stage][slot];
+        auto& mask = kind ? ssbo_mask[stage] : ubo_mask[stage];
+        const auto bit = 1u << slot;
+        if (dst.addr == addr && dst.size == size && bool(mask & bit) == bool(size)) { return false; }
+        dst = {addr, size};
+        if (size) { mask |= bit; }
+        else { mask &= ~bit; }
+        if (!kind) { ++ubo_rev[stage]; }
+        return true;
+    }
     void set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size) {
+        if (kind <= 1) {
+            set_descriptor_buffer(kind, stage, slot, addr, size);
+            return;
+        }
         auto bind = [&](auto& slots, auto& mask) {
             if (slot >= std::size(slots)) { return; }
             slots[slot] = {addr, size};
             if (size) { mask |= 1u << slot; }
             else { mask &= ~(1u << slot); }
         };
-        if (kind == 0 && stage < asagiri_op::kMaxProgramStages && slot < std::size(ubo[stage])) {
-            const auto& old = ubo[stage][slot];
-            if (old.addr != addr || old.size != size || bool(ubo_mask[stage] & (1u << slot)) != bool(size)) {
-                bind(ubo[stage], ubo_mask[stage]);
-                ++ubo_rev[stage];
-            }
-        }
-        if (kind == 1 && stage < asagiri_op::kMaxProgramStages) { bind(ssbo[stage], ssbo_mask[stage]); }
         if (kind == 2) { bind(vb, vb_mask); }
         if (kind == 3 && !stage) { bind(xfb, xfb_mask); }
     }

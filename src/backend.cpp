@@ -206,20 +206,19 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (b.kind == 3 && (b.stage || b.slot >= kMaxXfbStreams)) {
             return fail(error, "invalid transform feedback buffer slot or stage");
         }
-        auto& bindings = candidate.state.bindings;
-        if (b.kind == 1 && b.stage < 5 && b.slot < std::size(bindings.ssbo[b.stage])) {
-            const auto old = bindings.ssbo[b.stage][b.slot];
-            const auto mask = bindings.ssbo_mask[b.stage];
-            apply_buffer(candidate.state, b);
-            if (mask != bindings.ssbo_mask[b.stage] || old.addr != b.addr || old.size != b.size) {
+        auto& state = candidate.state;
+        if (b.kind <= 1) {
+            state.dirty_mask |= kDirtyBuffers | kDirtyDescriptors;
+            if (state.bindings.set_descriptor_buffer(b.kind, b.stage, b.slot, b.addr, b.size) &&
+                b.kind == 1 && b.stage < 5) {
                 ++batch.ssbo_bind_rev;
             }
         } else {
-            apply_buffer(candidate.state, b);
+            apply_buffer(state, b);
         }
         return true;
     }
-    if (compact.flags) { return prepare_expanded(batch, candidate, compact, stream, error); }
+    if (compact.needs_expansion()) { return prepare_expanded(batch, candidate, compact, stream, error); }
     auto& state = candidate.state;
     static constexpr VkCommandFns unavailable{};
     const InlineUpdate update{state, vk_ ? &vk_->commands : &unavailable, error};
@@ -312,14 +311,20 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
 const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, DecodedStream& stream,
                                          DecodedListRange list, std::string& error) {
     PrepTimer timer(batch, batch.prof_state_ticks);
-    for (auto& op : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
-        if (!prepare(batch, candidate, op, stream, error)) { return &op; }
+    auto ops = std::span(stream.ops).subspan(list.op_begin, list.op_count);
+    for (auto& op : ops) {
+        if (!prepare(batch, candidate, op, stream, error)) {
+            if (batch.plan.profile) { batch.prof_prep_ops += &op - ops.data() + 1; }
+            return &op;
+        }
     }
+    if (batch.plan.profile) { batch.prof_prep_ops += ops.size(); }
     return nullptr;
 }
 
 bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& compact,
                                const DecodedStream& stream, std::string& error) {
+    if (batch.plan.profile) { ++batch.prof_prep_expanded; }
     Op op;
     compact.expand(stream, op);
     if (op.code == kNvnOpBindTargetName) {
@@ -618,6 +623,8 @@ void Batch::flush_profile_ticks() const {
     p.stage_indexed.fetch_add(prof_stage_indexed_ticks, std::memory_order_relaxed);
     p.draws.fetch_add(prof_draws, std::memory_order_relaxed);
     p.xfb_draws.fetch_add(prof_xfb_draws, std::memory_order_relaxed);
+    p.prep_ops.fetch_add(prof_prep_ops, std::memory_order_relaxed);
+    p.prep_expanded.fetch_add(prof_prep_expanded, std::memory_order_relaxed);
     p.prep_state.fetch_add(prof_state_ticks, std::memory_order_relaxed);
     p.prep_write.fetch_add(prof_write_ticks, std::memory_order_relaxed);
     p.prep_draw.fetch_add(prof_draw_ticks, std::memory_order_relaxed);
@@ -732,6 +739,7 @@ void Batch::reset() noexcept {
     prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
     prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
     prof_validate_ticks = prof_decode_reallocs = 0;
+    prof_prep_ops = prof_prep_expanded = 0;
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
     prof_draws = prof_xfb_draws = 0;
     prof_set_hit = prof_set_miss = 0;
@@ -826,8 +834,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
         const auto index = compact.work_index;
         bool changed;
-        // Only BindBuffer uses flags on the compact path.
-        const bool expanded = compact.flags && compact.code != kNvnOpBindBuffer;
+        const bool expanded = compact.needs_expansion();
         switch (expanded ? 0 : compact.code) {
             case kNvnOpSetViewport: update.apply(compact.copy_inline<Viewport>()); continue;
             case kNvnOpSetScissor: update.apply(compact.copy_inline<Scissor>()); continue;

@@ -3,6 +3,7 @@
 #include "backend.h"
 #include "record_counts.h"
 #include "textured_fixture.h"
+#include "xfb_shaders.h"
 
 #include <cstdlib>
 
@@ -272,6 +273,231 @@ void run() {
 }
 } // namespace wave19_cache
 
+namespace wave19_stream {
+using namespace asagiri_res;
+
+// T3. Native stream zero follows an unrelated stream. Two legacy packets
+// override it in order, even if the winning stride is zero.
+Words program(uint32_t count = 8, uint32_t stride = 8, uint32_t mask = 1) {
+    Words list{kNvnOpBindProgram, 744 + 152, 744, 152, kProgram, 0, 1, 0, mask, 1, count, 0,
+               0x200301c0, 0, 2, stride, 0x200301c0, 0, 2, 44};
+    list.resize(4 + 744 / 4);
+    list.insert(list.end(), {kNativeVersion, 152, kProgram, 0, 1, mask, 1, 0, 1, 1});
+    list.resize(list.size() + 56 / 4);
+    list.insert(list.end(), {2, 1, 100, 0, 0, 24, 0});
+    list.resize(4 + (744 + 152) / 4);
+    return list;
+}
+
+Words buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint32_t addr, uint32_t bytes = 16) {
+    return {kNvnOpBindBuffer, 56, 32, 24, kind, stage, slot, 0, addr, 0, bytes, 0,
+            kNativeVersion, 24, 0, 0, 0, 0};
+}
+
+void append(Words& list, const Words& next) { list.insert(list.end(), next.begin(), next.end()); }
+
+void parity(Fixture& f) {
+    asagiri_objects::Cache objects;
+    auto backend = std::make_unique<Backend>();
+    asagiri_create_info info{};
+    info.host_memory_type_index = f.host_type;
+    info.user_data = &f;
+    info.callbacks.object_find = Fixture::object;
+    backend->init(f.ctx.device, f.ctx.vk.loader, info, objects);
+    auto batch = std::make_unique<Batch>();
+    auto& q = backend->queue;
+    std::string error;
+    auto decode = [&](const Words& w, DecodedStream& stream, ProgramDecode mode = ProgramDecode::Submission) {
+        return decode_command_stream_append(reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4,
+                                            stream, error, nullptr, mode);
+    };
+    auto compare = [&](uint32_t count, uint32_t first, uint32_t mask, uint32_t expected) {
+        const auto w = program(count, first, mask);
+        DecodedStream full, fast;
+        CHECK(decode(w, full, ProgramDecode::Full) && decode(w, fast));
+        CHECK(fast.arena.empty() && fast.ops.size() == 1 && full.ops.size() == 1);
+        auto expanded = std::make_unique<DecodedOp>();
+        full.ops[0].expand(full, *expanded);
+        const auto& b = std::get<BindProgram>(expanded->value);
+        CHECK(b.word_count == count && b.stage_count == 1 && b.stages[0].xfb[1].stride == 24);
+        if (count >= 4) { CHECK(b.words[3] == first); }
+        q.feedback_stride = 99;
+        uint32_t reference = 99;
+        CHECK(fast.ops[0].program(fast) == full.ops[0].program(full, &reference));
+        CHECK(!backend->prepare_stream(*batch, q, fast, fast.lists[0], error));
+        CHECK(q.feedback_stride == expected && reference == expected);
+    };
+    compare(8, 8, 1, 8);
+    compare(8, 0, 1, 0);
+    compare(3, 8, 1, 24);
+    compare(0, 0, 1, 24);
+    compare(8, 8, 2, 99);
+
+    // A legacy winner must not hide errors in the native records. Leave
+    // earlier lists intact and discard even a valid prefix of the bad list.
+    for (uint32_t field : {0, 4, 56}) {
+        auto invalid = program();
+        invalid[4 + (744 + 40 + field) / 4] = 7;
+        auto list = buffer(0, 1, 2, kUniform);
+        append(list, invalid);
+        DecodedStream fast, full;
+        CHECK(decode(program(), fast));
+        CHECK(!decode(list, full, ProgramDecode::Full));
+        const auto reason = error;
+        CHECK(!decode(list, fast) && error == reason && fast.status == full.status);
+        CHECK(fast.lists.size() == 1 && fast.ops.size() == 1 && fast.arena.empty());
+        uint32_t saved = 0;
+        CHECK(fast.ops[0].program(fast, &saved).program == kProgram && saved == 8);
+    }
+
+    auto ref = std::make_unique<State>(q.state);
+    auto bind = [&](uint32_t kind, uint32_t stage, uint32_t slot, uint32_t bytes = 16) {
+        auto list = buffer(kind, stage, slot, kUniform, bytes);
+        auto legacy = decode_command_list(reinterpret_cast<const uint8_t*>(list.data()), list.size() * 4);
+        DecodedStream fast;
+        CHECK(legacy.ops.size() == 1 && decode(list, fast));
+        ref->dirty_mask = q.state.dirty_mask = 0;
+        ref->vb_dirty_mask = q.state.vb_dirty_mask = 0;
+        asagiri_vk::update_queue_state(*ref, legacy.ops[0]);
+        CHECK(!backend->prepare_stream(*batch, q, fast, fast.lists[0], error));
+        CHECK(ref->bindings == q.state.bindings && ref->dirty_mask == q.state.dirty_mask &&
+              ref->vb_dirty_mask == q.state.vb_dirty_mask);
+    };
+    const auto& b = q.state.bindings;
+    bind(0, 2, 15);
+    bind(0, 2, 15);
+    CHECK(b.ubo_mask[2] == 0x8000 && b.ubo_rev[2] == 1);
+    ref->bindings.ubo_mask[2] = q.state.bindings.ubo_mask[2] = 0;
+    bind(0, 2, 15);
+    bind(0, 2, 15, 0);
+    bind(0, 2, 16);
+    CHECK(!b.ubo_mask[2] && b.ubo_rev[2] == 3);
+    bind(1, 4, 0);
+    bind(1, 4, 0);
+    bind(1, 4, 16);
+    bind(1, 5, 0);
+    bind(1, 6, 0);
+    CHECK(batch->ssbo_bind_rev == 1 && b.ssbo_mask[4] == 1 && b.ssbo_mask[5] == 1);
+    bind(1, 4, 0, 0);
+    CHECK(batch->ssbo_bind_rev == 2 && !b.ssbo_mask[4]);
+    bind(2, 0, 3);
+    bind(2, 0, 3);
+    CHECK(b.vb_mask == 8 && q.state.vb_dirty_mask == 8);
+    bind(2, 0, 3, 0);
+    bind(3, 0, 3);
+    CHECK(!b.vb_mask && b.xfb_mask == 8 && !q.state.vb_dirty_mask);
+    CHECK(!batch->prof_prep_ops && !batch->prof_prep_expanded);
+
+    auto profile = std::make_unique<Profile>();
+    batch->plan.profile = profile.get();
+    const Words pool{kNvnOpSetSamplerPool, 16, 16, 0, kTexPool, 0, 1, 0};
+    for (bool pool_first : {false, true}) {
+        for (const auto& rejected : {buffer(3, 1, 0, kUniform), buffer(3, 0, 4, kUniform)}) {
+            auto list = program();
+            append(list, buffer(0, 2, 15, kUniform, 0));
+            const auto offset = list.size() * 4;
+            append(list, pool_first ? pool : rejected);
+            append(list, pool_first ? rejected : pool);
+            DecodedStream fast;
+            CHECK(decode(list, fast));
+            const auto* bad = backend->prepare_stream(*batch, q, fast, fast.lists[0], error);
+            CHECK(bad && bad->offset == offset && ref->bindings == b);
+            CHECK(error == (pool_first ? "descriptor pool kind mismatch" :
+                                         "invalid transform feedback buffer slot or stage"));
+        }
+    }
+    batch->flush_profile_ticks();
+    CHECK(profile->prep_ops == 12 && profile->prep_expanded == 2);
+    DecodedStream reserved;
+    reserved.reserve_bytes(64 * 32);
+    CHECK(reserved.ops.empty() && reserved.ops.capacity() >= 64);
+}
+
+void capture(Fixture& f) {
+    if (!f.ctx.transformFeedback) { std::fprintf(stderr, "Skipped XFB capture on unsupported device\n"); return; }
+    static constexpr asagiri_binding_layout xfb{sizeof(xfb), kVersion, 0, 0, 0, sizeof(asagiri_binding_entry), 1, 1};
+    f.shaders[0] = {sizeof(asagiri_shader), kVersion, kCaptureVertex, std::size(kCaptureVertex), &xfb, sizeof(xfb)};
+    constexpr uint32_t output = 0x500100, control = 0x510100;
+    constexpr float expected[]{-0.25f, 0.5f, 0.75f, 0.5f, 0.75f, -0.5f};
+    constexpr uint32_t counters[]{8, 24, 0, 0, 0};
+    f.memory[output].resize(sizeof(expected), 0xcd);
+    f.memory[control].resize(sizeof(counters), 0xcd);
+    Words list;
+    auto emit = [&](uint32_t op, const Words& raw, const Words& native = {}) {
+        const uint32_t r = raw.size() * 4, n = native.size() * 4;
+        list.insert(list.end(), {op, r + n, r, n});
+        append(list, raw);
+        append(list, native);
+    };
+    emit(kNvnOpSetRenderTargets, Words(128));
+    const auto side = std::bit_cast<uint32_t>(16.f);
+    emit(kNvnOpSetViewport, {0, 0, 0, side, side, 0});
+    emit(kNvnOpSetScissor, {0, 0, 0, 16, 16, 0});
+    emit(kNvnOpSetRaster, {1, 1, 0, 0}, {kNativeVersion, 16, 1, 1});
+    append(list, program());
+    append(list, buffer(2, 0, 0, kFloat.address, 40));
+    Words stream{1, 8}, attrib{1};
+    stream.resize(34);
+    attrib.resize(18);
+    emit(kNvnOpBindVertexStream, stream);
+    emit(kNvnOpBindVertexAttrib, attrib, {kNativeVersion, 24, 1, 0x16, 0, 0});
+    append(list, buffer(3, 0, 0, output, sizeof(expected)));
+    emit(kNvnOpTransformFeedback, {0, 0, control, 0});
+    emit(kNvnOpDraw, {0, 4, 0, 3, 0, 0, 1, 0, 0, 1});
+    emit(kNvnOpTransformFeedback, {1, 0, control, 0});
+    CHECK(f.submit(list));
+    asagiri_test_wait_retired(f.instance);
+    for (auto address : {output, control}) {
+        const asagiri_range range{sizeof(range), kVersion, address, f.memory[address].size()};
+        CHECK(asagiri_range_need_read(f.instance, &range) == ASAGIRI_RESULT_OK);
+    }
+    CHECK(!std::memcmp(f.memory[output].data(), expected, sizeof(expected)));
+    CHECK(!std::memcmp(f.memory[control].data(), counters, sizeof(counters)));
+    CHECK(asagiri_test_profile(f.instance)->prep_ops == 12);
+}
+
+void merged_writes() {
+    constexpr uint64_t base = 0x800000, page = 4096;
+    auto cache = std::make_unique<BufferCache>();
+    auto plan = std::make_unique<BufferPlan>();
+    cache->begin_prepare();
+    for (uint64_t i = 1; i <= 4; ++i) { plan->digests.emplace_back(base + i * page, asagiri_mem::Digest128{1, i}); }
+    for (uint64_t i = 0; i < 6; ++i) { plan->subpage_digests.push_back({base + i * 4, 4, {1, i}}); }
+    cache->commit_clean_digests(*plan);
+    cache->commit_writes(*plan);
+
+    plan->reset();
+    cache->begin_prepare();
+    std::string error;
+    constexpr unsigned offsets[]{8, 0, 4, 0, 16};
+    for (uint32_t i = 0; i < std::size(offsets); ++i) {
+        CHECK(plan->write_inline({base + offsets[i], 4}, &i, error));
+    }
+    CHECK(plan->write({base + 2 * page - 4, 8}, error));
+    plan->erased_pages.push_back(base + 3 * page);
+    CHECK(plan->batch_writes.entries().size() == 3 && plan->writes.size() == 6);
+    cache->commit_writes(*plan);
+    for (uint32_t i = 0; i < std::size(offsets); ++i) {
+        const auto& w = plan->writes[i];
+        CHECK(w.span.address == base + offsets[i] && w.inline_len == 4 && !std::memcmp(w.inline_data.data(), &i, 4));
+    }
+    for (unsigned i = 0; i < 6; ++i) {
+        CHECK(BufferCacheTest::has_digest(*cache, base + i * 4, 4) == (i == 3 || i == 5));
+    }
+    for (unsigned i = 1; i <= 4; ++i) { CHECK(BufferCacheTest::has_digest(*cache, base + i * page) == (i == 4)); }
+}
+
+void run() {
+    merged_writes();
+    auto f = std::make_unique<Fixture>();
+    CHECK(f->init());
+    setup(*f);
+    f->programs[kProgram].stage_mask = 1;
+    parity(*f);
+    capture(*f);
+}
+} // namespace wave19_stream
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -280,4 +506,5 @@ int main() {
 #endif
     wave19_buffers::run();
     wave19_cache::run();
+    wave19_stream::run();
 }

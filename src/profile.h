@@ -29,6 +29,7 @@ struct Profile {
     Counter buf_find{}, buf_subpage{}, buf_defer{};
     Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
     Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
+    Counter prep_ops{}, prep_expanded{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
@@ -131,7 +132,8 @@ struct Profile {
                       "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f last_stage_hits=%.1f "
                       "fin_pad_hash_us=%.1f fin_pad_copy_us=%.1f fin_subpage_us=%.1f "
                       "fin_drain_work_us=%.1f fin_drain_wait_us=%.1f fin_lookup_copy_us=%.1f "
-                      "padded_unaligned=%.1f padded_short=%.1f digest_absent=%.1f digest_changed=%.1f digest_forced=%.1f",
+                      "padded_unaligned=%.1f padded_short=%.1f digest_absent=%.1f digest_changed=%.1f digest_forced=%.1f "
+                      "prep_ops=%.1f prep_expanded=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -155,7 +157,8 @@ struct Profile {
                       micros(buf_find), micros(buf_subpage), micros(buf_defer), average(last_stage_hits),
                       micros(fin_pad_hash), micros(fin_pad_copy), micros(fin_subpage), micros(fin_drain_work),
                       micros(fin_drain_wait), micros(fin_lookup_copy), average(padded_unaligned), average(padded_short),
-                      average(digest_absent), average(digest_changed), average(digest_forced));
+                      average(digest_absent), average(digest_changed), average(digest_forced), average(prep_ops),
+                      average(prep_expanded));
         frames = 0;
         start = now;
         start_fast = now_fast;

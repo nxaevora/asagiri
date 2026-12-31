@@ -757,16 +757,64 @@ bool decode_program_header(const uint8_t* p, uint32_t raw_bytes, uint32_t native
     return true;
 }
 
+bool check_program_stage(const uint8_t* r, uint32_t stage, uint32_t kind, uint32_t& streams, EntryError& err) {
+    if (stage >= kMaxProgramStages) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                         "stage record stage " + std::to_string(stage) + " is greater than 5");
+    }
+    if (kind == kStageKindGraphics) {
+        streams = read_u32(r + 56);
+        if (streams > kMaxXfbStreams) {
+            return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                             "xfb_count " + std::to_string(streams) + " is greater than 4");
+        }
+    } else if (kind != kStageKindCompute) {
+        return set_error(err, DecodeResultCode::InvalidNativeBlock,
+                         "stage record kind " + std::to_string(kind) + " is not 0 or 1");
+    }
+    return true;
+}
+
+bool decode_submission_program(const uint8_t* p, const uint8_t* n, const auto& header,
+                               CompactOp& op, EntryError& err) {
+    uint32_t stride = 0;
+    bool found = !(header.stage_mask & 1);
+    // The first complete legacy packet wins, even if its stride is zero.
+    for (uint32_t i = 0; !found && i + 3 < header.word_count; ++i) {
+        if (read_u32(p + 32 + i * 4) == 0x200301c0) {
+            stride = read_u32(p + 32 + (i + 3) * 4);
+            found = true;
+        }
+    }
+    // Validate every stage even after finding a stride. No stage records
+    // need to be materialized or retained on the submission path.
+    for (uint32_t i = 0; i < header.stage_count; ++i) {
+        const auto* r = n + kProgramStageHeaderBytes + i * kProgramStageRecordBytes;
+        const auto stage = read_u32(r);
+        uint32_t streams = 0;
+        if (!check_program_stage(r, stage, read_u32(r + 4), streams, err)) { return false; }
+        if (found || stage) { continue; }
+        for (uint32_t j = 0; j < streams; ++j) {
+            const auto* xfb = r + 60 + j * 12;
+            if (!read_u32(xfb)) {
+                stride = read_u32(xfb + 4);
+                found = true;
+                break;
+            }
+        }
+    }
+    std::construct_at(&op.program_info, CompactOp::ProgramInfo{header, stride});
+    op.flags = CompactOp::kBindingOnly;
+    return true;
+}
+
 bool decode_program_stages(const uint8_t* n, uint32_t stage_count, auto store, EntryError& err) {
     for (uint32_t s = 0; s < stage_count; ++s) {
         const uint8_t* r = n + kProgramStageHeaderBytes + s * kProgramStageRecordBytes;
         ProgramStage stage{};
         stage.stage = read_u32(r + 0);
         stage.kind = read_u32(r + 4);
-        if (stage.stage >= kMaxProgramStages) {
-            return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                             "stage record stage " + std::to_string(stage.stage) + " is greater than 5");
-        }
+        if (!check_program_stage(r, stage.stage, stage.kind, stage.xfb_count, err)) { return false; }
         if (stage.kind == kStageKindGraphics) {
             stage.code_offset = read_u32(r + 8);
             stage.cb_offset = read_u32(r + 12);
@@ -780,18 +828,13 @@ bool decode_program_stages(const uint8_t* n, uint32_t stage_count, auto store, E
             stage.fragment_3d1 = read_u32(r + 44);
             stage.fragment_084 = read_u32(r + 48);
             stage.fragment_3c7 = read_u32(r + 52);
-            stage.xfb_count = read_u32(r + 56);
-            if (stage.xfb_count > kMaxXfbStreams) {
-                return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                                 "xfb_count " + std::to_string(stage.xfb_count) + " is greater than 4");
-            }
             for (uint32_t x = 0; x < kMaxXfbStreams; ++x) {
                 const uint8_t* xfb = r + 60 + x * 12;
                 stage.xfb[x].buffer_index = read_u32(xfb + 0);
                 stage.xfb[x].stride = read_u32(xfb + 4);
                 stage.xfb[x].layout_id = read_u32(xfb + 8);
             }
-        } else if (stage.kind == kStageKindCompute) {
+        } else {
             const uint8_t* c = r + kProgramStageFieldOffset;
             stage.compute_code_offset = read_u32(c + 0);
             stage.compute_cb_offset = read_u32(c + 4);
@@ -810,9 +853,6 @@ bool decode_program_stages(const uint8_t* n, uint32_t stage_count, auto store, E
             stage.compute_h778_low = read_u32(c + 56);
             stage.compute_h778_high = read_u32(c + 60);
             stage.compute_flags = read_u32(c + 64);
-        } else {
-            return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                             "stage record kind " + std::to_string(stage.kind) + " is not 0 or 1");
         }
         store(s, stage);
     }
@@ -1319,7 +1359,8 @@ DecodeResult decode_command_list(const uint8_t* data, size_t length) {
 }
 
 void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
-    // Budget one byte of compact ops and half a byte of arena per input byte.
+    // Estimate one op per 32 wire bytes. Cap the estimate at 2.5 MiB so
+    // lists dominated by large payloads leave room for the arena.
     // A growing sequence of short lists must not copy the entire prefix on each append.
     auto grow = [reallocs](auto& v, size_t extra) {
         const size_t limit = std::min<size_t>(UINT32_MAX, v.max_size());
@@ -1330,12 +1371,12 @@ void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
             if (reallocs) { ++*reallocs; }
         }
     };
-    grow(ops, bytes / sizeof(CompactOp));
+    grow(ops, std::min<size_t>(bytes / 32, 40 * 1024));
     grow(arena, bytes / 16);
 }
 
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
-                                  uint64_t* reallocs) {
+                                  uint64_t* reallocs, ProgramDecode programs) {
     const size_t begin = out.ops.size(), first_word = out.arena.size();
     error.clear();
     try {
@@ -1390,6 +1431,9 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
                 struct Header : ProgramBinding { uint32_t word_count, stage_count; } h;
                 NativeView view;
                 if (!decode_program_header(p, raw, native, h, view, err)) { return false; }
+                if (programs == ProgramDecode::Submission) {
+                    return decode_submission_program(p, view.data, h, op, err);
+                }
                 const auto words = h.word_count * sizeof(uint32_t);
                 const auto prefix = offsetof(T, words) + words;
                 auto* dst = allocate(prefix + 8 + h.stage_count * sizeof(ProgramStage));
@@ -1463,7 +1507,7 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     return false;
 }
 
-ProgramBinding CompactOp::program(const DecodedStream& stream, uint32_t* feedback_stride) const noexcept {
+ProgramBinding CompactOp::arena_program(const DecodedStream& stream, uint32_t* feedback_stride) const noexcept {
     const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
     auto word = [](const uint8_t* p) {
         uint32_t v;
@@ -1515,6 +1559,16 @@ SetRaster CompactOp::raster() const noexcept {
 void CompactOp::expand(const DecodedStream& stream, DecodedOp& out) const noexcept {
     out.code = code;
     out.offset = offset;
+    if (code == kNvnOpBindProgram && flags == kBindingOnly) {
+        auto& value = out.value.emplace<BindProgram>();
+        const auto& b = program_info.binding;
+        value.program = b.program;
+        value.set_ns = b.set_ns;
+        value.stage_mask = b.stage_mask;
+        value.program_mask = b.program_mask;
+        value.generation = b.generation;
+        return;
+    }
     dispatch(code, [&]<class T>(auto) {
         auto& value = out.value.emplace<T>();
         if constexpr (std::is_same_v<T, BindBuffer>) {

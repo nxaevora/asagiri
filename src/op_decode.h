@@ -573,8 +573,11 @@ struct alignas(8) CompactOp {
     uint16_t code = 0;
     uint16_t flags = 0;
     struct Ref { uint32_t word, bytes; };
+    static constexpr uint16_t kBindingOnly = 2;
+    struct ProgramInfo { ProgramBinding binding; uint32_t feedback_stride; };
     union {
         Ref arena;
+        ProgramInfo program_info;
         std::byte data[48];
     };
     CompactOp() noexcept : data{} {}
@@ -591,7 +594,17 @@ struct alignas(8) CompactOp {
         return value;
     }
     // Only for entries validated by decode_command_stream_append.
-    ProgramBinding program(const DecodedStream&, uint32_t* feedback_stride = nullptr) const noexcept;
+    ProgramBinding program(const DecodedStream& stream, uint32_t* feedback_stride = nullptr) const noexcept {
+        if (flags != kBindingOnly) { return arena_program(stream, feedback_stride); }
+        if (feedback_stride && (program_info.binding.stage_mask & 1)) {
+            *feedback_stride = program_info.feedback_stride;
+        }
+        return program_info.binding;
+    }
+    ProgramBinding arena_program(const DecodedStream&, uint32_t*) const noexcept;
+    bool needs_expansion() const noexcept {
+        return flags && code != kNvnOpBindBuffer && !(code == kNvnOpBindProgram && flags == kBindingOnly);
+    }
     BindStateFields bind_state(const DecodedStream&) const noexcept;
     SetRaster raster() const noexcept;
     void expand(const DecodedStream& stream, DecodedOp& out) const noexcept;
@@ -630,9 +643,13 @@ inline BindStateFields CompactOp::bind_state(const DecodedStream& stream) const 
     return {kind, field_offsets[kind], field_size(kind), data, sync};
 }
 
+// Full retains program words and native stage records for expand(). Submission
+// only needs the validated binding and stream-zero transform feedback stride.
+enum class ProgramDecode { Full, Submission };
+
 // Appends one list atomically. On failure prior lists stay valid and status describes the error.
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
-                                  uint64_t* reallocs = nullptr);
+                                  uint64_t* reallocs = nullptr, ProgramDecode programs = ProgramDecode::Full);
 
 struct DecodeResult {
     DecodeResultCode code = DecodeResultCode::Ok;
