@@ -125,8 +125,12 @@ void readback_pages(Fixture& f) {
         asagiri_callbacks cb{};
         cb.memory_find = Fixture::find;
         std::string error;
-        check(asagiri_test_buffers(f.instance).stage(plan, {page + offset, 4096}, "test", cb, &f, error), "restage page");
-        return plan.uploads.size();
+        auto& cache = asagiri_test_buffers(f.instance);
+        cache.begin_prepare();
+        check(cache.stage(plan, {page + offset, 4096}, "test", cb, &f, error) &&
+              cache.finalize_stage(plan, error), "restage page");
+        cache.end_prepare();
+        return plan.uploads.size() + plan.deferred_uploads.size();
     };
     fill();
     read(f, page, 4096);
@@ -367,7 +371,8 @@ void staging(Fixture& f) {
     BufferPlan first;
     first.serial = 1;
     for (unsigned i = 0; i < 64; ++i) { stage(first, i * 4096); }
-    check(first.uploads.size() == 64 && ring.flush_submission(first.serial, error) &&
+    check(cache.finalize_stage(first, error) && first.deferred_uploads.size() == 64 &&
+          ring.flush_submission(first.serial, error) &&
           cache.upload(first, cb, error), "64 dirty pages");
     check(transfers == 1 && regions == 64 && barriers == 1, "one copy per buffer pair and one upload barrier");
     BufferPlan ordered;
@@ -375,7 +380,7 @@ void staging(Fixture& f) {
     check(ordered.request({base, 8192}, error), "request fallback destinations");
     ordered.has_fallback = true;
     ordered.written_pages.insert(base);
-    auto slice = first.uploads.front().source;
+    auto slice = first.deferred_uploads.front().source;
     slice.size = 64;
     ordered.uploads = {{base, slice}, {base + 128, slice}, {base + 4096, slice}, {base + 32, slice}};
     check(cache.upload(ordered, cb, error) && transfers == 3 && regions == 68 && barriers == 3,
@@ -402,30 +407,33 @@ void staging(Fixture& f) {
     BufferPlan second;
     second.serial = 2;
     stage(second, 256);
-    check(second.uploads.empty() && second.digests.empty(), "unchanged page needs no upload or commit");
     stage(second, 4096);
     check(second.write({base + 4096, 65 * 4096}, error), "large overlapping write");
     check(second.staged_pages.contains(base) && !second.staged_pages.contains(base + 4096),
           "large write preserves unrelated pages");
+    check(cache.finalize_stage(second, error) && second.uploads.empty() && second.deferred_uploads.empty() &&
+          second.digests.empty(), "unchanged pages need no upload or commit");
     src[300]++;
     BufferPlan third;
     third.serial = 3;
     stage(third, 256);
     stage(third, 512);
-    check(third.uploads.size() == 1 && third.uploads[0].source.size == 4096, "changed page staged once");
     check(third.write({base, 64}, error), "mark partial GPU write");
+    check(cache.finalize_stage(third, error) && third.deferred_uploads.size() == 1 &&
+          third.deferred_uploads[0].source.size == 4096, "changed page staged once");
     cache.commit(third);
     check(third.owned.overlaps_gpu_written(base, 64) && !third.owned.overlaps_gpu_written(base + 64, 1),
           "exact write visible immediately");
     BufferPlan fourth;
     fourth.serial = 4;
     stage(fourth, 256);
-    check(fourth.uploads.size() == 1, "written page excluded from commit");
     check(fourth.write({base, 64}, error), "overwrite staged page");
     check(!fourth.staged_pages.contains(base) && fourth.owned.contains_entire(base, 64) &&
           !fourth.owned.contains_entire(base, 65), "write removes staged page");
     stage(fourth, 768);
-    check(fourth.uploads.size() == 2 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
+    check(cache.finalize_stage(fourth, error) && fourth.deferred_uploads.size() == 1,
+          "written page excluded from commit");
+    check(fourth.uploads.size() == 1 && fourth.uploads.back().source.size == 256, "write invalidates staged page");
     check(fourth.has_fallback, "overwritten full upload must preserve order");
     BufferPlan partial;
     partial.serial = 5;
@@ -470,7 +478,8 @@ void staging(Fixture& f) {
     auto probe = [&](uint64_t bytes, size_t uploads, const char* why) {
         start();
         stage(watched, 0);
-        check(watched.hash_bytes == bytes && watched.uploads.size() == uploads, why);
+        check(cache.finalize_stage(watched, error) && watched.hash_bytes == bytes &&
+              watched.uploads.size() + watched.deferred_uploads.size() == uploads, why);
     };
     static unsigned calls;
     static uint64_t mapped_address, mapped_size;
@@ -582,6 +591,24 @@ void staging(Fixture& f) {
     cache.set_trust_write_notify(false);
     probe(4096, 0, "default hashes every page");
     cache.end_prepare();
+
+    // Changing modes during prepare must leave newly committed digests dirty.
+    start();
+    ++src[2];
+    std::thread enable([&] { cache.set_trust_write_notify(true); });
+    enable.join();
+    stage(watched, 256);
+    check(watched.deferred_runs.size() == 1 && !watched.hash_bytes && watched.uploads.empty(),
+          "prepare keeps its hash mode for widened pages");
+    check(cache.finalize_stage(watched, error) && watched.deferred_uploads.size() == 1 &&
+          watched.hash_bytes == 4096 && watched.upload_bytes == 4096 && watched.prof_hash_wait_ticks &&
+          watched.prof_buffer_stage_ticks >= watched.prof_hash_wait_ticks, "deferred hash counters");
+    cache.commit(watched);
+    probe(4096, 0, "mode change forces recheck");
+    cache.commit(watched);
+    probe(0, 0, "reverified digest clean");
+    cache.commit(watched);
+    cache.set_trust_write_notify(false);
 
     start();
     auto vertex = [&] {

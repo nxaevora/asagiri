@@ -958,6 +958,10 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         }
         snapshot.targets.push_back(std::move(copy));
     }
+    auto& batch = *snapshot.batch;
+    if (!instance->backend.buffers.finalize_stage(batch.plan, batch.error)) {
+        return reject_list(instance, submission.command_list_count, batch.error, out_reason);
+    }
     return ASAGIRI_RESULT_OK;
 }
 
@@ -1466,7 +1470,8 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         }
         if (instance->profile) {
             batch->flush_profile_ticks();
-            instance->profile->uploads.fetch_add(batch->plan.uploads.size(), std::memory_order_relaxed);
+            instance->profile->uploads.fetch_add(batch->plan.uploads.size() + batch->plan.deferred_uploads.size(),
+                                                 std::memory_order_relaxed);
             instance->profile->clean_skip_bytes.fetch_add(batch->plan.clean_skip_bytes, std::memory_order_relaxed);
             instance->profile->clean_fast_bytes.fetch_add(batch->plan.clean_fast_bytes, std::memory_order_relaxed);
             instance->profile->span_hits.fetch_add(batch->plan.span_hits, std::memory_order_relaxed);

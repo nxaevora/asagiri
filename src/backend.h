@@ -213,7 +213,10 @@ struct PrepareCache {
 struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
-        return (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
+        return plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
+               plan.hash_work.capacity() * sizeof(BufferPlan::HashPageWork) +
+               plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
+               (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
                memo_tex_spans.capacity() * sizeof(Span) + work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
                descriptors.capacity() * sizeof(Descriptor) + desc_samples.capacity() * sizeof(Sample);
     }

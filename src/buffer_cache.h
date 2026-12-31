@@ -7,8 +7,11 @@
 #include "range_table.h"
 #include "staging_ring.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <map>
 #include <memory>
+#include <thread>
 #include <vector>
 
 namespace asagiri_res {
@@ -45,7 +48,13 @@ public:
     void erase_range(uint64_t lo, uint64_t hi);
 
 private:
-    std::vector<uint64_t> slots_;
+    friend struct BufferCacheTest;
+    struct Slot {
+        uint64_t page = 0;
+        uint32_t epoch = 0;
+    };
+    std::vector<Slot> slots_;
+    uint32_t epoch_ = 1;
     size_t count_ = 0;
     size_t home(uint64_t page) const;
     size_t find(uint64_t page) const;
@@ -100,13 +109,25 @@ struct BufferPlan {
         size_t writes = 0;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kStagedSpanSlots = 1024;
-    std::array<StagedSpanSlot, kStagedSpanSlots> staged_spans{};
+    static constexpr size_t kStagedSpanSets = 1024;
+    StagedSpanSlot staged_spans[kStagedSpanSets][2]{};
+    uint8_t staged_spans_rr[kStagedSpanSets]{};
     uint32_t staged_spans_epoch = 1;
 
     struct Upload {
         uint64_t address;
         StagingSlice source;
+    };
+    struct DeferredRun {
+        uint64_t gva;
+        const uint8_t* host;
+        uint32_t page_count;
+    };
+    struct HashPageWork {
+        uint64_t gva;
+        const uint8_t* host;
+        asagiri_mem::Digest128 previous{}, computed{};
+        bool known = false, changed = false;
     };
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0;
@@ -122,6 +143,9 @@ struct BufferPlan {
     PageSet written_pages;
     PageSet staged_pages;
     std::vector<Upload> uploads;
+    std::vector<DeferredRun> deferred_runs;
+    std::vector<HashPageWork> hash_work;
+    std::vector<Upload> deferred_uploads;
     bool has_fallback = false, has_large_write = false;
     uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, clean_fast_bytes = 0, span_hits = 0;
     struct Write {
@@ -139,7 +163,7 @@ struct BufferPlan {
         profile = nullptr;
         prof_buffer_stage_ticks = prof_hash_wait_ticks = 0;
         if (++staged_spans_epoch == 0) {
-            staged_spans.fill({});
+            for (auto& set : staged_spans) { set[0].epoch = set[1].epoch = 0; }
             staged_spans_epoch = 1;
         }
         erased_pages.clear();
@@ -154,6 +178,9 @@ struct BufferPlan {
         written_pages.clear();
         staged_pages.clear();
         uploads.clear();
+        deferred_runs.clear();
+        hash_work.clear();
+        deferred_uploads.clear();
         writes.clear();
         pins.clear();
         original.clear();
@@ -174,9 +201,11 @@ void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
 // Submission snapshots own upload pages, old regions used for migration and every active device binding.
 class BufferCache {
 public:
+    ~BufferCache();
     void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging);
     bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                std::string& error);
+    bool finalize_stage(BufferPlan& plan, std::string& error);
     void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
     void set_trust_write_notify(bool on) noexcept;
@@ -203,12 +232,28 @@ private:
     std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
     bool trust_write_notify_ = false;
+    bool trust_write_notify_cached_ = false; // Only the submission thread reads this snapshot.
     bool in_prepare_ = false, in_prepare_clear_all_ = false;
     std::vector<OwnedSpans::Interval> in_prepare_invalidated_;
     static constexpr size_t kMaxPrepareInvalidations = 4096;
     void record_prepare_invalidation_locked(uint64_t address, uint64_t end) noexcept;
     void reset_prepare_locked(bool active) noexcept;
     PageDigestTable digests_;
+
+    // Only the submission thread publishes work. All workers finish before the batch leaves prepare.
+    friend struct BufferCacheTest;
+    unsigned max_threads_ = 1;
+    std::vector<std::thread> workers_;
+    std::mutex hash_mutex_;
+    std::condition_variable hash_ready_, hash_done_;
+    std::span<BufferPlan::HashPageWork> hash_pages_;
+    std::atomic<size_t> next_index_{};
+    uint64_t generation_ = 0;
+    size_t remaining_ = 0;
+    bool stopping_ = false;
+    void hash_worker();
+    void hash_chunks();
+    void hash_pages(std::span<BufferPlan::HashPageWork> work);
 
     // Recorder only. Keep the last region index valid across vector reallocations.
     struct PendingCopy {

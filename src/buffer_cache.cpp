@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <optional>
 
 namespace asagiri_res {
 namespace {
@@ -15,6 +16,8 @@ constexpr uint64_t kRegionSize = 65536;
 constexpr uint64_t kPage = asagiri_mem::kGuestPageBytes;
 constexpr uint64_t kMask = kRegionSize - 1;
 constexpr uint64_t kUploadBatch = 1024 * 1024;
+constexpr size_t kParallelHashThreshold = 64;
+constexpr size_t kChunkPages = 32;
 constexpr uint64_t kEmpty = UINT64_MAX;
 constexpr uint64_t kCleanBit = 1;
 constexpr uint64_t slot_page(uint64_t raw) { return raw & ~kCleanBit; }
@@ -32,29 +35,32 @@ size_t PageSet::home(uint64_t page) const {
 
 size_t PageSet::find(uint64_t page) const {
     size_t i = home(page);
-    while (slots_[i] != kEmpty && slots_[i] != page) { i = (i + 1) & (slots_.size() - 1); }
+    while (slots_[i].epoch == epoch_ && slots_[i].page != page) { i = (i + 1) & (slots_.size() - 1); }
     return i;
 }
 
 bool PageSet::contains(uint64_t page) const {
-    return !slots_.empty() && slots_[find(page)] != kEmpty;
+    return !slots_.empty() && slots_[find(page)].epoch == epoch_;
 }
 
 void PageSet::insert(uint64_t page) {
     if (count_ * 2 >= slots_.size()) {
-        std::vector<uint64_t> old(std::max<size_t>(16, 2 * slots_.size()), kEmpty);
+        std::vector<Slot> old(std::max<size_t>(16, 2 * slots_.size()));
         slots_.swap(old);
-        for (uint64_t key : old) {
-            if (key != kEmpty) { slots_[find(key)] = key; }
+        for (const auto& slot : old) {
+            if (slot.epoch == epoch_) { slots_[find(slot.page)] = slot; }
         }
     }
     auto& slot = slots_[find(page)];
-    if (slot == kEmpty) { slot = page; ++count_; }
+    if (slot.epoch != epoch_) { slot = {page, epoch_}; ++count_; }
 }
 
 void PageSet::clear() noexcept {
-    if (count_) { std::fill(slots_.begin(), slots_.end(), kEmpty); }
     count_ = 0;
+    if (++epoch_ == 0) {
+        std::fill(slots_.begin(), slots_.end(), Slot{});
+        epoch_ = 1;
+    }
 }
 
 bool PageSet::erase_and_check(uint64_t page) {
@@ -72,17 +78,17 @@ bool PageSet::erase_range_and_check(uint64_t lo, uint64_t hi) {
 void PageSet::erase(uint64_t page) {
     if (slots_.empty()) { return; }
     auto hole = find(page);
-    if (slots_[hole] == kEmpty) { return; }
+    if (slots_[hole].epoch != epoch_) { return; }
     --count_;
     const size_t mask = slots_.size() - 1;
-    for (size_t i = (hole + 1) & mask; slots_[i] != kEmpty; i = (i + 1) & mask) {
-        const size_t start = home(slots_[i]);
+    for (size_t i = (hole + 1) & mask; slots_[i].epoch == epoch_; i = (i + 1) & mask) {
+        const size_t start = home(slots_[i].page);
         if (((hole - start) & mask) < ((i - start) & mask)) {
             slots_[hole] = slots_[i];
             hole = i;
         }
     }
-    slots_[hole] = kEmpty;
+    slots_[hole].epoch = 0;
 }
 
 void PageSet::erase_range(uint64_t lo, uint64_t hi) {
@@ -94,7 +100,8 @@ void PageSet::erase_range(uint64_t lo, uint64_t hi) {
         return;
     }
     for (size_t i = 0; count_ && i < slots_.size();) {
-        if (slots_[i] >= first * kPage && slots_[i] < hi) { erase(slots_[i]); }
+        const auto& slot = slots_[i];
+        if (slot.epoch == epoch_ && slot.page >= first * kPage && slot.page < hi) { erase(slot.page); }
         else { ++i; }
     }
 }
@@ -321,11 +328,34 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, 
     return true;
 }
 
+static unsigned hash_threads() {
+    const char* env = std::getenv("SNX_ARCEUS_ASAGIRI_HASH_THREADS");
+    if (!env) { env = std::getenv("ASAGIRI_HASH_THREADS"); }
+    if (env) {
+        char* end;
+        const long value = std::strtol(env, &end, 10);
+        if (end != env && !*end) { return unsigned(std::clamp(value, 1L, 8L)); }
+    }
+    const unsigned cores = std::thread::hardware_concurrency();
+    return cores >= 4 ? std::min(4u, cores / 2) : 1;
+}
+
+BufferCache::~BufferCache() {
+    if (workers_.empty()) { return; }
+    {
+        std::lock_guard lock(hash_mutex_);
+        stopping_ = true;
+    }
+    hash_ready_.notify_all();
+    for (auto& worker : workers_) { worker.join(); }
+}
+
 void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging) {
     device_ = device;
     vk_ = vk;
     allocator_ = allocator;
     staging_ = staging;
+    max_threads_ = hash_threads();
 #if defined(_WIN32)
     const char* env = std::getenv("SNX_ARCEUS_ASAGIRI_WW_BUFFERS");
     if (!env) { env = std::getenv("ASAGIRI_WW_BUFFERS"); }
@@ -349,18 +379,25 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         error = "invalid device buffer span";
         return false;
     }
-    const size_t span_idx = (((span.address * 0x9e3779b185ebca87ull) ^
-                              (span.size * 0xbf58476d1ce4e5b9ull)) >> 54) & (BufferPlan::kStagedSpanSlots - 1);
-    auto& cached_span = plan.staged_spans[span_idx];
-    if (cached_span.epoch == plan.staged_spans_epoch &&
-        cached_span.address == span.address && cached_span.size == span.size) {
-        if (cached_span.writes == plan.writes.size() ||
-            !plan.owned.overlaps_gpu_written(span.address, span.size)) {
-            cached_span.writes = plan.writes.size();
+    const auto hash = (span.address * 0x9e3779b185ebca87ull) ^ (span.size * 0xbf58476d1ce4e5b9ull);
+    const size_t span_idx = hash >> (64 - std::countr_zero(BufferPlan::kStagedSpanSets));
+    auto& ways = plan.staged_spans[span_idx];
+    auto& victim = plan.staged_spans_rr[span_idx];
+    for (uint8_t i = 0; i < 2; ++i) {
+        auto& way = ways[i];
+        if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
+        if (way.writes == plan.writes.size() || !plan.owned.overlaps_gpu_written(span.address, span.size)) {
+            way.writes = plan.writes.size();
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
+        victim = i;
+        break;
     }
+    auto remember = [&] {
+        ways[victim] = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
+        victim ^= 1;
+    };
     const auto end = span.address + span.size;
     const auto page_start = span.address & ~(kPage - 1);
     if (((end - 1) & ~(kPage - 1)) == page_start && plan.staged_pages.contains(page_start)) { return true; }
@@ -368,7 +405,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     const auto& owned = plan.owned;
     const bool any_owned = owned.overlaps_gpu_written(span.address, span.size);
     if (any_owned && owned.contains_entire(span.address, span.size)) {
-        cached_span = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
+        remember();
         return true;
     }
     bool has_data = false;
@@ -387,9 +424,19 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         asagiri_mem::Digest128 previous[kUploadBatch / kPage];
         bool known[kUploadBatch / kPage];
         bool trust;
-    } snapshot;
+    };
+    // Avoid initializing the 4 KiB snapshot on the deferred path.
+    std::optional<DigestSnapshot> tracked;
+    if (trust_write_notify_cached_) { tracked.emplace(); }
     auto mapped_pages = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         has_data = true;
+        if (!tracked) {
+            // Only full, disjoint pages are deferred. Partial copies stay in submission order.
+            plan.deferred_runs.push_back({address, bytes, uint32_t(length / kPage)});
+            for (uint64_t off = 0; off < length; off += kPage) { plan.staged_pages.insert(address + off); }
+            return true;
+        }
+        const auto& snapshot = *tracked;
         asagiri_mem::Digest128 hashes[kUploadBatch / kPage];
         bool unchanged[kUploadBatch / kPage];
         const auto count = length / kPage;
@@ -417,7 +464,9 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     // Bound both clean and dirty runs so a single dirty page cannot force
     // a host lookup for clean neighbors. Never call the guest under the lock.
     auto skip_clean = [&](uint64_t page, uint64_t& length) {
+        if (!tracked) { return false; }
         {
+            auto& snapshot = *tracked;
             std::lock_guard lock(digest_mutex_);
             snapshot.trust = trust_write_notify_;
             const bool clean = snapshot.trust && digests_.is_clean(page);
@@ -541,7 +590,113 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     }
     if (!copy_until(end)) { return false; }
     if (!has_data) { warn_unmapped(span, role, callbacks, user); }
-    cached_span = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
+    remember();
+    return true;
+}
+
+static void hash_range(std::span<BufferPlan::HashPageWork> work) {
+    for (auto& page : work) {
+        page.computed = asagiri_mem::hash_bytes_128(page.host, kPage);
+        page.changed = !page.known || page.computed != page.previous;
+    }
+}
+
+void BufferCache::hash_chunks() {
+    const auto work = hash_pages_;
+    for (;;) {
+        const auto begin = next_index_.fetch_add(kChunkPages, std::memory_order_relaxed);
+        if (begin >= work.size()) { return; }
+        hash_range(work.subspan(begin, std::min(kChunkPages, work.size() - begin)));
+    }
+}
+
+void BufferCache::hash_worker() {
+    uint64_t seen = 0;
+    std::unique_lock lock(hash_mutex_);
+    for (;;) {
+        hash_ready_.wait(lock, [&] { return stopping_ || seen != generation_; });
+        if (stopping_) { return; }
+        seen = generation_;
+        lock.unlock();
+        hash_chunks();
+        lock.lock();
+        if (--remaining_ == 0) { hash_done_.notify_one(); }
+    }
+}
+
+void BufferCache::hash_pages(std::span<BufferPlan::HashPageWork> work) {
+    if (work.size() < kParallelHashThreshold || max_threads_ == 1) {
+        hash_range(work);
+        return;
+    }
+    if (workers_.empty()) {
+        workers_.reserve(max_threads_ - 1);
+        try {
+            for (unsigned i = 1; i < max_threads_; ++i) { workers_.emplace_back(&BufferCache::hash_worker, this); }
+        } catch (const std::system_error&) {
+            // Thread creation is optional. Finish with the workers already started.
+            max_threads_ = unsigned(workers_.size()) + 1;
+        }
+    }
+    std::unique_lock lock(hash_mutex_);
+    hash_pages_ = work;
+    next_index_.store(0, std::memory_order_relaxed);
+    remaining_ = workers_.size();
+    ++generation_;
+    lock.unlock();
+    hash_ready_.notify_all();
+    hash_chunks();
+    lock.lock();
+    hash_done_.wait(lock, [&] { return remaining_ == 0; });
+    hash_pages_ = {};
+}
+
+bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
+    if (plan.deferred_runs.empty()) { return true; }
+    BatchTimer stage_timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+    BatchTimer wait_timer(plan.profile != nullptr, plan.prof_hash_wait_ticks);
+
+    size_t total_pages = 0;
+    for (const auto& run : plan.deferred_runs) { total_pages += run.page_count; }
+    auto& work = plan.hash_work;
+    work.reserve(total_pages);
+    for (const auto& run : plan.deferred_runs) {
+        for (size_t i = 0; i < run.page_count; ++i) {
+            work.push_back({run.gva + i * kPage, run.host + i * kPage});
+        }
+    }
+    {
+        std::lock_guard lock(digest_mutex_);
+        for (auto& page : work) {
+            if (const auto* previous = digests_.find(page.gva)) {
+                page.previous = *previous;
+                page.known = true;
+            }
+        }
+    }
+    hash_pages(work);
+    if (plan.profile) { plan.hash_bytes += work.size() * kPage; }
+
+    // A host mapping is contiguous only within its own run. Stage adjacent dirty pages together.
+    size_t idx = 0;
+    for (const auto& run : plan.deferred_runs) {
+        const size_t end = idx + run.page_count;
+        while (idx < end) {
+            if (!work[idx].changed) { ++idx; continue; }
+            const auto& first = work[idx];
+            const auto begin = idx;
+            do {
+                plan.digests.emplace_back(work[idx].gva, work[idx].computed);
+                ++idx;
+            } while (idx < end && work[idx].changed);
+            const auto bytes = (idx - begin) * kPage;
+            StagingSlice slice;
+            if (!staging_->allocate(plan.serial, bytes, 4, slice, error)) { return false; }
+            std::memcpy(slice.mapped, first.host, bytes);
+            plan.deferred_uploads.push_back({first.gva, slice});
+            if (plan.profile) { plan.upload_bytes += bytes; }
+        }
+    }
     return true;
 }
 
@@ -561,6 +716,7 @@ void BufferCache::reset_prepare_locked(bool active) noexcept {
 
 void BufferCache::begin_prepare() {
     std::lock_guard lock(digest_mutex_);
+    trust_write_notify_cached_ = trust_write_notify_;
     reset_prepare_locked(true);
 }
 
@@ -744,7 +900,7 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
     if (plan.requests.empty()) { return true; }
     pending_.clear();
     destinations_.clear();
-    bool synchronized = !plan.uploads.empty();
+    bool synchronized = !plan.uploads.empty() || !plan.deferred_uploads.empty();
     if (synchronized) { memory_barrier(*vk_, cb); }
     for (const auto& [first, last] : plan.requests) {
         if (auto existing = resolve({first, last - first})) {
@@ -779,7 +935,7 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
         regions_.insert(regions_.erase(begin, stop), buffer);
         plan.pin(buffer);
     }
-    for (const auto& upload : plan.uploads) {
+    auto emit_upload = [&](const BufferPlan::Upload& upload) {
         const auto dst = resolve({upload.address, upload.source.size});
         if (!dst) { error = "missing upload destination"; return false; }
         const VkBufferCopy copy{upload.source.offset, upload.address - dst->start, upload.source.size};
@@ -801,6 +957,14 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
             destinations_.insert(it, {upload.address, copy.size});
         }
         pending_.push_back({upload.source.buffer, dst->buffer, copy});
+        return true;
+    };
+    // A later GPU write may have forced a subpage copy overlapping an earlier deferred page.
+    for (const auto& upload : plan.deferred_uploads) {
+        if (!emit_upload(upload)) { return false; }
+    }
+    for (const auto& upload : plan.uploads) {
+        if (!emit_upload(upload)) { return false; }
     }
     flush_uploads(cb);
     return true;
