@@ -177,8 +177,8 @@ public:
     uint64_t next_start_after(uint64_t address) const;
 };
 
-inline constexpr uint32_t kPaddedSlotBytes = 65536, kPaddedSlotsPerSlab = 256;
-inline constexpr uint32_t kMaxPaddedSlabs = 8, kMaxPaddedSlots = kPaddedSlotsPerSlab * kMaxPaddedSlabs;
+inline constexpr uint32_t kPaddedSlotBytes = 65536, kPaddedSlotsPerSlab = 1024;
+inline constexpr uint32_t kMaxPaddedSlabs = 2, kMaxPaddedSlots = kPaddedSlotsPerSlab * kMaxPaddedSlabs;
 
 struct PaddedSlot {
     uint64_t address = 0;

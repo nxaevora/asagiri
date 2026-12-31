@@ -642,6 +642,9 @@ public:
     BufferCache buffers;
     uint64_t serial = 0;
 
+    // Returns the first rejected op in this list, or nullptr on success.
+    const asagiri_op::CompactOp* prepare_stream(Batch&, QueueState&, asagiri_op::DecodedStream&,
+                                                asagiri_op::DecodedListRange, std::string&);
     bool prepare(Batch& batch, QueueState& candidate, asagiri_op::CompactOp& compact,
                  const asagiri_op::DecodedStream& stream, std::string& error);
     bool begin(Batch& batch, VkCommandBuffer cb, std::string& error);

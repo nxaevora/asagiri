@@ -194,6 +194,11 @@ static BindBuffer compact_binding(const CompactOp& op) {
     return b;
 }
 
+// Keep the hot state switch inside the list loop, even with the less
+// frequent draw, counter and validation branches in the same dispatcher.
+#if defined(__clang__)
+[[clang::always_inline]]
+#endif
 bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
                       const DecodedStream& stream, std::string& error) {
     if (compact.code == kNvnOpBindBuffer) {
@@ -302,6 +307,15 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         default: break;
     }
     return prepare_expanded(batch, candidate, compact, stream, error);
+}
+
+const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, DecodedStream& stream,
+                                         DecodedListRange list, std::string& error) {
+    PrepTimer timer(batch, batch.prof_state_ticks);
+    for (auto& op : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
+        if (!prepare(batch, candidate, op, stream, error)) { return &op; }
+    }
+    return nullptr;
 }
 
 bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& compact,

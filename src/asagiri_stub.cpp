@@ -962,14 +962,12 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                 return reject_list(instance, i, error, out_reason);
             }
         }
-        asagiri_res::PrepTimer prep(*snapshot.batch, snapshot.batch->prof_state_ticks);
-        for (auto& op : std::span(stream.ops).subspan(stream.lists.back().op_begin)) {
-            if (!instance->backend.prepare(*snapshot.batch, candidate, op, stream, error)) {
-                const std::string location = "offset " + std::to_string(op.offset) + ": " +
-                                             asagiri_op::op_code_name(op.code) + " (code " +
-                                             std::to_string(op.code) + "): ";
-                return reject_list(instance, i, location + error, out_reason);
-            }
+        if (const auto* op = instance->backend.prepare_stream(*snapshot.batch, candidate, stream,
+                                                              stream.lists.back(), error)) {
+            const std::string location = "offset " + std::to_string(op->offset) + ": " +
+                                         asagiri_op::op_code_name(op->code) + " (code " +
+                                         std::to_string(op->code) + "): ";
+            return reject_list(instance, i, location + error, out_reason);
         }
     }
     if (submission.wait_semaphore_count != 0) {
