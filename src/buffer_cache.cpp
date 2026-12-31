@@ -829,18 +829,26 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
 void BufferCache::defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length) {
     plan.deferred_runs.push_back({address, bytes, uint32_t(length / kPage)});
     plan.staged_pages.insert_run(address, length);
-    for (uint64_t off = 0; off < length; off += kPage) {
-        if (plan.hash_page_total % HashChunk::kCap == 0) {
+    auto remaining = uint32_t(length / kPage);
+    while (remaining) {
+        if (!plan.hash_chunk_count || plan.hash_chunks[plan.hash_chunk_count - 1]->count == HashChunk::kCap) {
             if (plan.hash_chunk_count == plan.hash_chunks.size()) {
                 plan.hash_chunks.push_back(std::make_unique<HashChunk>());
             }
             ++plan.hash_chunk_count;
         }
         auto& chunk = *plan.hash_chunks[plan.hash_chunk_count - 1];
-        auto& page = chunk.pages[chunk.count++];
-        page.gva = address + off;
-        page.host = bytes + off;
-        ++plan.hash_page_total;
+        const auto take = std::min(remaining, uint32_t(HashChunk::kCap) - chunk.count);
+        auto* dst = chunk.pages.data() + chunk.count;
+        for (uint32_t i = 0; i < take; ++i) {
+            dst[i].gva = address;
+            dst[i].host = bytes;
+            address += kPage;
+            bytes += kPage;
+        }
+        chunk.count += take;
+        plan.hash_page_total += take;
+        remaining -= take;
         if (chunk.count == HashChunk::kCap && max_threads_ > 1) { queue_chunk(chunk); }
     }
 }
@@ -910,6 +918,13 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     BatchTimer stage_timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
     BatchTimer wait_timer(plan.profile != nullptr, plan.prof_hash_wait_ticks);
 
+    // Full chunks were already published by defer_pages. A partial tail
+    // can run in parallel with the submitter once its length is final.
+    constexpr uint32_t kMinTail = 16;
+    if (max_threads_ > 1 && plan.hash_chunk_count) {
+        auto& tail = *plan.hash_chunks[plan.hash_chunk_count - 1];
+        if (tail.count >= kMinTail && tail.count < HashChunk::kCap) { queue_chunk(tail); }
+    }
     // Guest mappings live through prepare. Hash the small spans on this
     // thread while workers finish the published whole-page chunks.
     for (auto& s : plan.deferred_subpages) {
@@ -926,7 +941,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         }
     } else if (plan.hash_chunk_count) {
         auto& tail = *plan.hash_chunks[plan.hash_chunk_count - 1];
-        if (tail.count < HashChunk::kCap) { asagiri_mem::hash_pages_128(tail.pages.data(), tail.count); }
+        if (tail.count < kMinTail) { asagiri_mem::hash_pages_128(tail.pages.data(), tail.count); }
         drain_hash_workers(false);
     }
     // Each deferred slot is pinned to this serial. Only the submitter
@@ -944,7 +959,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         for (size_t c = 0; c < plan.hash_chunk_count; ++c) {
             auto& chunk = *plan.hash_chunks[c];
             for (size_t i = 0; i < chunk.count; ++i) {
-                if (i + 4 < chunk.count) { digests_.prefetch(chunk.pages[i + 4].gva); }
+                if (i + 8 < chunk.count) { digests_.prefetch(chunk.pages[i + 8].gva); }
                 auto& page = chunk.pages[i];
                 const auto* prev = digests_.find(page.gva);
                 page.changed = !prev || *prev != page.computed;

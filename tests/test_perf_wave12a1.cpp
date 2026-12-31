@@ -46,6 +46,7 @@ void parity(Fixture& f, unsigned threads) {
     std::string error;
     uint64_t serial = 0;
     auto& bytes = f.memory[base];
+    constexpr auto cap = BufferPlan::HashChunk::kCap;
     for (unsigned n : {1, 63, 64, 65, 231}) {
         bytes.resize(n * page);
         for (size_t i = 0; i < bytes.size(); ++i) { bytes[i] = uint8_t(i * 67 + i / page); }
@@ -59,20 +60,20 @@ void parity(Fixture& f, unsigned threads) {
             plan.serial = ++serial;
             cache.begin_prepare();
             check(cache.stage(plan, {base, bytes.size()}, "input", cb, &f, error), "T1 stage");
-            check(plan.hash_page_total == n && plan.hash_chunk_count == (n + 63) / 64 &&
-                  BufferCacheTest::published(cache, threads > 1 ? n / 64 : 0), "T1 published before finalize");
+            check(plan.hash_page_total == n && plan.hash_chunk_count == (n + cap - 1) / cap &&
+                  BufferCacheTest::published(cache, threads > 1 ? n / cap : 0), "T1 published before finalize");
             if (pass == 4) { cache.invalidate(base, 1); }
             check(cache.finalize_stage(plan, error), "T1 finalize");
             size_t dirty = 0, uploads = 0;
             for (unsigned i = 0; i < n; ++i) {
-                const auto& item = plan.hash_chunks[i / 64]->pages[i % 64];
+                const auto& item = plan.hash_chunks[i / cap]->pages[i % cap];
                 const bool changed = pass == 0 || pass == 3 || (pass == 4 && !i) ||
                                      (pass == 2 && (i == n - 1 || (i == 63 && n > 64)));
                 const auto digest = asagiri_mem::hash_bytes_128(bytes.data() + i * page, page);
                 check(item.computed == digest && item.changed == changed, "T1 page parity");
                 if (!changed) { continue; }
                 check(plan.digests.at(dirty++) == std::pair{uint64_t(base + i * page), digest}, "T1 digest order");
-                if (!i || !plan.hash_chunks[(i - 1) / 64]->pages[(i - 1) % 64].changed) {
+                if (!i || !plan.hash_chunks[(i - 1) / cap]->pages[(i - 1) % cap].changed) {
                     check(plan.deferred_uploads.at(uploads++).address == base + i * page, "T1 run start");
                 }
             }

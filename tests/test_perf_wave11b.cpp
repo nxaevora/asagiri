@@ -231,12 +231,12 @@ void collisions() {
     Profile profile;
     plan.profile = &profile;
     plan.owned.mark_gpu_written(0x100000, 0x100000);
-    // Three equal-sized spans in set 385. Fully owned spans need no Vulkan resources.
+    // Three equal-sized spans in set 770. Fully owned spans need no Vulkan resources.
     std::string error;
     auto stage = [&](uint64_t addr) { check(cache.stage(plan, {addr, 8192}, "test", {}, nullptr, error), "span"); };
     for (auto addr : {0x106000, 0x180000, 0x106000, 0x180000}) { stage(addr); }
     check(plan.span_hits == 2, "two ways retain both colliding spans");
-    for (auto addr : {0x1fa000, 0x180000, 0x106000, 0x180000}) { stage(addr); }
+    for (auto addr : {0x1ccb80, 0x180000, 0x106000, 0x180000}) { stage(addr); }
     check(plan.span_hits == 3, "round-robin eviction");
 }
 } // namespace

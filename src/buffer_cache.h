@@ -227,7 +227,7 @@ struct BufferPlan {
         uint32_t writes = 0;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kStagedSpanSets = 1024;
+    static constexpr size_t kStagedSpanSets = 2048;
     StagedSpanSlot staged_spans[kStagedSpanSets][2]{};
     uint8_t staged_spans_rr[kStagedSpanSets]{};
     uint32_t staged_spans_epoch = 1;
@@ -256,7 +256,7 @@ struct BufferPlan {
         bool changed = false;
     };
     struct HashChunk {
-        static constexpr size_t kCap = 64;
+        static constexpr size_t kCap = 128;
         std::array<HashPageWork, kCap> pages;
         uint32_t count = 0;
     };

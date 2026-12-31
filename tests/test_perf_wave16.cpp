@@ -12,6 +12,7 @@ extern thread_local bool asagiri_test_fail_publication;
 
 namespace asagiri_res {
 struct BufferCacheTest {
+    static void threads(BufferCache& cache, unsigned n) { cache.max_threads_ = n; }
     static uint32_t used(const BufferCache& cache) { return cache.padded_used_; }
     static const PaddedSlot& slot(const BufferCache& cache, uint32_t i) { return cache.padded_slots_[i]; }
 };
@@ -349,6 +350,109 @@ void run() {
 
 } // namespace wave16_stage
 
+namespace wave16_chunks {
+using namespace asagiri_res;
+
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave16 T3: %s\n", why); std::abort(); }
+}
+
+void parity(Fixture& f, unsigned threads) {
+    constexpr uint64_t base = 0x800000, page = 4096, small = 0xa00000;
+    constexpr auto cap = BufferPlan::HashChunk::kCap;
+    static_assert(cap == 128 && BufferPlan::kStagedSpanSets == 2048);
+    DeviceMemoryAllocator memory;
+    auto& vk = f.ctx.vk.loader;
+    memory.init(f.ctx.device, &vk, f.host_type, false);
+    StagingRing ring;
+    ring.init(f.ctx.device, &vk, &memory);
+    BufferCache cache;
+    cache.init(f.ctx.device, &vk, &memory, &ring);
+    cache.set_trust_write_notify(false);
+    BufferCacheTest::threads(cache, threads);
+    BufferPlan plan;
+    asagiri_callbacks cb{};
+    cb.memory_find = Fixture::find;
+    std::string error;
+    auto& bytes = f.memory[base];
+    bytes.resize(300 * page);
+    auto& neighbors = f.memory[small];
+    neighbors.assign(page, 0x34);
+    uint64_t serial = 0;
+
+    for (unsigned n : {1, 15, 16, 127, 128, 129, 143, 144, 256, 300}) {
+        for (size_t i = 0; i < n * page; ++i) { bytes[i] = uint8_t(i * 97 + i / page + n); }
+        cache.erase_digests(base, n * page);
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            // Initial upload, all clean, then dirty runs spanning chunk boundaries.
+            auto dirty = [&](unsigned i) {
+                return !pass || (pass == 2 && (!i || i + 1 == n || i % cap == 0 || (i + 1) % cap == 0));
+            };
+            if (pass == 2) {
+                for (unsigned i = 0; i < n; ++i) {
+                    if (dirty(i)) { bytes[(i + 1) * page - 1] ^= 0x1d; }
+                }
+            }
+            plan.reset();
+            plan.serial = ++serial;
+            plan.defer_subpages = true;
+            cache.begin_prepare();
+            // Split a large request at a non-chunk boundary. Hash chunks may
+            // straddle host mappings, but no copy may read past either one.
+            const unsigned split = n == 300 ? 73 : n;
+            check(cache.stage(plan, {base, split * page}, "vertex", cb, &f, error), "first run");
+            if (split < n) {
+                check(cache.stage(plan, {base + split * page, (n - split) * page}, "vertex", cb, &f, error),
+                      "second run");
+            }
+            check(plan.hash_page_total == n && plan.hash_chunk_count == (n + cap - 1) / cap &&
+                  plan.hash_chunks[plan.hash_chunk_count - 1]->count == (n - 1) % cap + 1, "exact chunk fill");
+            uint32_t slot, epoch;
+            ++neighbors[16];
+            ++neighbors[128];
+            check(plan.write({small, 16}, error) &&
+                  cache.stage(plan, {small + 16, 32}, "ubo", cb, &f, error) &&
+                  cache.stage_padded_ubo(plan, {small + 128, 64}, "ubo", cb, &f, slot, epoch, error) &&
+                  plan.uploads.empty() && plan.padded_uploads.empty(), "mix subpage and padded checks");
+            check(cache.finalize_stage(plan, error) && plan.uploads.size() == 1 && plan.padded_uploads.size() == 1 &&
+                  !std::memcmp(plan.uploads[0].source.mapped, neighbors.data() + 16, 32) &&
+                  !std::memcmp(plan.padded_uploads[0].source.mapped, neighbors.data() + 128, 64),
+                  "parallel finalization preserves small spans");
+            size_t digest_index = 0, upload_index = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                const auto& item = plan.hash_chunks[i / cap]->pages[i % cap];
+                const auto address = base + i * page;
+                const auto* host = bytes.data() + i * page;
+                const auto digest = asagiri_mem::hash_bytes_128(host, page);
+                check(item.gva == address && item.host == host && item.computed == digest && item.changed == dirty(i),
+                      "page order, digest and dirty bit match the scalar reference");
+                if (!dirty(i)) { continue; }
+                check(plan.digests.at(digest_index++) == std::pair{address, digest}, "commit order");
+                if (i && i != split && dirty(i - 1)) { continue; }
+                auto end = i + 1;
+                while (end < n && end != split && dirty(end)) { ++end; }
+                const auto& u = plan.deferred_uploads.at(upload_index++);
+                check(u.address == address && u.source.size == (end - i) * page &&
+                      !std::memcmp(u.source.mapped, host, u.source.size), "dirty run bounds and bytes");
+            }
+            check(digest_index == plan.digests.size() && upload_index == plan.deferred_uploads.size(),
+                  "no duplicate uploads or commits");
+            cache.commit_clean_digests(plan);
+            cache.commit_writes(plan);
+            cache.commit_padded_ubos(plan);
+            ring.discard_submission(serial);
+        }
+    }
+}
+
+void run() {
+    Fixture f;
+    check(f.init(), "fixture");
+    parity(f, 1);
+    parity(f, 4);
+}
+} // namespace wave16_chunks
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -357,4 +461,5 @@ int main() {
 #endif
     wave16_padded::run();
     wave16_stage::run();
+    wave16_chunks::run();
 }
