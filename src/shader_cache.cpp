@@ -407,13 +407,13 @@ bool ShaderCache::graphics_layout(const GraphicsShaders& shaders, VkPipelineLayo
     LayoutKey key;
     key.count = shaders[2] || shaders[3] || shaders[4] ? 5 : 2;
     for (uint32_t i = 0; i < key.count; ++i) {
-        const auto& shader = shaders[i];
+        const auto* shader = shaders[i];
         auto& set = key.sets[kSets[i]];
         if (!shader) {
             if (!get_set_layout(nullptr, set, error)) { return false; }
         } else {
             if (shader->key.stage != i) { return fail(error, "Mismatched graphics shader stage"); }
-            if (!materialize(shader, error)) { return false; }
+            if (!shader->module || !shader->set_layout) { return fail(error, "Missing graphics shader module"); }
             set = shader->set_layout;
         }
     }

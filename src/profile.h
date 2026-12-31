@@ -40,7 +40,7 @@ struct Profile {
     alignas(64) Counter record{};
     Counter memo_hit{}, memo_miss{}, rec_set_hit{}, rec_set_miss{}, hash_bytes{}, upload_bytes{}, vk_updates{}, rec_passes{};
 
-    Counter rec_upload{}, rec_access{}, rec_sets{}, rec_pipe_draw{};
+    Counter rec_upload{}, rec_access{}, rec_sets{}, rec_pipe_draw{}, rec_ops{}, rec_targets{}, rec_shader{};
     Counter miss_first_use{}, miss_no_id{}, miss_layout{}, miss_dyn_backing{}, miss_other{}, dyn_back_range{};
 
     alignas(64) Counter rb_wait{};
@@ -49,6 +49,9 @@ struct Profile {
     alignas(64) Clock::time_point start = Clock::now();
     uint64_t start_fast = fast_now();
     uint64_t frames = 0;
+    // Only the completion thread formats reports. Keep the growing diagnostic
+    // line off its Win64 stack, allocated only when profiling is enabled.
+    char line[4096];
 
     static bool invariant_tsc() {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -107,7 +110,6 @@ struct Profile {
         // them. Subtract only the exact buffer time nested in prepare_stage.
         const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
         const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us - external_buffer_us);
-        char line[2560];
         std::snprintf(line, sizeof(line),
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
                       "record_us=%.1f rb_wait_us=%.1f rb_copy_us=%.1f rb_calls=%.1f rb_entries=%.1f rb_kb=%.1f rb_inline=%.1f "
@@ -119,6 +121,7 @@ struct Profile {
                       "stage_hit_us=%.1f stage_miss_us=%.1f stage_handle_us=%.1f stage_indexed_us=%.1f "
                       "prep_validate_us=%.1f prep_other_us=%.1f subpage_uploads=%.1f decode_reallocs=%.1f "
                       "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
+                      "rec_ops_us=%.1f rec_targets_us=%.1f rec_shader_us=%.1f "
                       "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f dyn_back_range=%.1f "
                       "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                       "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
@@ -139,6 +142,7 @@ struct Profile {
                       micros(stage_hit), micros(stage_miss), micros(stage_handle), micros(stage_indexed),
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
                       micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
+                      micros(rec_ops), micros(rec_targets), micros(rec_shader),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
                       average(miss_other), average(dyn_back_range), micros(prep_state), micros(prep_write), micros(prep_draw),
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
@@ -162,6 +166,14 @@ class BatchTimer {
 public:
     BatchTimer(bool enabled, uint64_t& accum) : accum_(enabled ? &accum : nullptr) {
         if (enabled) { start_ = Profile::fast_now(); }
+    }
+    // End one exclusive slice and start the next at the same timestamp.
+    void split(uint64_t& next) {
+        if (!accum_) { return; }
+        const auto now = Profile::fast_now();
+        *accum_ += now - start_;
+        start_ = now;
+        accum_ = &next;
     }
     uint64_t finish(uint64_t nested = 0) {
         if (!accum_) { return 0; }

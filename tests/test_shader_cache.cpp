@@ -191,19 +191,20 @@ void malformed() {
 void pin_and_layout() {
     Fixture f;
     f.prepare(0, {kArray, kShared, kCb});
-    GraphicsShaders stages{f.capture(0)};
+    auto vertex = f.capture(0);
+    GraphicsShaders stages{vertex.get()};
     f.pins.clear();
-    check(f.capture(0) == stages[0] && f.queries == 1 && !f.modules, "cache hit and lazy module");
+    check(f.capture(0) == vertex && f.queries == 1 && !f.modules, "cache hit and lazy module");
     f.prepare(0, {kCb, kArray, kShared});
     auto reordered = f.capture(0, 1);
-    check(reordered != stages[0] && f.queries == 2, "set_ns participates in lookup");
+    check(reordered != vertex && f.queries == 2, "set_ns participates in lookup");
     f.words[3] = 0;
     f.wire.entries[1].source_offset = 0;
     check(stages[0]->bindings.entries.size() == 3 && stages[0]->bindings.indexed_tables.size() == 2 &&
               stages[0]->bindings.indexed_tables[0].source_offset == 8 &&
               stages[0]->bindings.indexed_tables[1].source_offset == 24, "preserved table metadata");
     std::thread worker([&] {
-        check(f.cache.materialize(stages[0], f.error), "materialize vertex shader");
+        check(f.cache.materialize(vertex, f.error), "materialize vertex shader");
         check(f.bindings.size() == 2 && f.bindings[0].binding == 3 && f.bindings[1].binding == 117 &&
                   f.bindings[1].descriptorCount == 256 && f.bindings[1].stageFlags == VK_SHADER_STAGE_VERTEX_BIT,
               "sorted shared layout");
@@ -218,7 +219,7 @@ void pin_and_layout() {
     });
     worker.join();
     f.cache.notify({0, 0, ASAGIRI_OBJECT_TEXTURE, 42, 7});
-    check(f.capture(0) == stages[0] && f.queries == 2, "unrelated invalidation");
+    check(f.capture(0) == vertex && f.queries == 2, "unrelated invalidation");
     f.cache.notify({0, 0, ASAGIRI_OBJECT_PROGRAM, 42, 8});
     f.cache.collect();
     check(f.modules == 2, "in-flight shaders preserved across invalidation");
@@ -228,19 +229,22 @@ void pin_and_layout() {
     check(f.modules == 1, "last snapshot retirement");
     f.words[3] = 7;
     const auto fresh = f.capture(0);
-    check(stages[0]->uid && fresh->uid > stages[0]->uid && fresh != stages[0] && f.queries == 3,
+    check(stages[0]->uid && fresh->uid > stages[0]->uid && fresh != vertex && f.queries == 3,
           "recapture after change assigns a new shader identity");
     stages = {};
+    vertex.reset();
     f.cache.collect();
     check(!f.modules, "deferred module destruction");
 }
 
 void all_stages() {
     Fixture f;
-    GraphicsShaders stages;
+    GraphicsShaders stages{};
     for (uint32_t i = 0; i < stages.size(); ++i) {
         f.prepare(i);
-        stages[i] = f.capture(i);
+        const auto shader = f.capture(i);
+        check(f.cache.materialize(shader, f.error), "materialize graphics stage");
+        stages[i] = shader.get(); // Pinned by the fixture snapshot.
     }
     VkPipelineLayout layout{};
     check(f.cache.graphics_layout(stages, layout, f.error) && f.pipeline_sets.size() == 5 && f.sets == 5,
@@ -248,8 +252,7 @@ void all_stages() {
     for (uint32_t i = 0; i < stages.size(); ++i) {
         check(f.pipeline_sets[kSets[i]] == stages[i]->set_layout, "NVN stage mapping");
     }
-    stages[3].reset();
-    stages[4].reset();
+    stages[3] = stages[4] = nullptr;
     check(f.cache.graphics_layout(stages, layout, f.error) && f.pipeline_sets[2] == f.pipeline_sets[3] &&
               f.pipeline_sets[2] && f.pipeline_sets[4] == stages[2]->set_layout, "tessellation set holes");
 
@@ -272,14 +275,18 @@ void all_stages() {
 
 void retry_and_push() {
     Fixture f;
-    GraphicsShaders stages{f.capture(0)};
+    const auto vertex = f.capture(0);
+    GraphicsShaders stages{vertex.get()};
     VkPipelineLayout layout{};
+    auto create = [&] {
+        return f.cache.materialize(vertex, f.error) && f.cache.graphics_layout(stages, layout, f.error);
+    };
     for (auto fail : {Fixture::Set, Fixture::Module, Fixture::Layout}) {
         f.fail = fail;
-        check(!f.cache.graphics_layout(stages, layout, f.error) && !layout, "Vulkan failure");
+        check(!create() && !layout, "Vulkan failure");
     }
     f.fail = Fixture::None;
-    check(f.cache.graphics_layout(stages, layout, f.error) && f.modules == 1, "retry after failure");
+    check(create() && f.modules == 1, "retry after failure");
     PipelineKey key{};
     asagiri_op::Draw draw{};
     draw.base_instance = 7;

@@ -10,9 +10,6 @@
 namespace asagiri_res {
 namespace {
 
-// The translated program shares one compact texture array among all indexed tables in its stage.
-constexpr uint32_t kTableSize = 256;
-constexpr uint32_t kMaxTables = 10;
 constexpr uint32_t kShadow = 1u << 19;
 
 VkImageViewType indexed_type(uint32_t flags) {
@@ -46,7 +43,7 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     BatchTimer timer(batch.plan.profile != nullptr, batch.prof_stage_indexed_ticks);
     const auto& tables = stage.shader->bindings.indexed_tables;
     if (tables.empty()) { return true; }
-    if (tables.size() > kMaxTables) {
+    if (tables.size() > IndexedScratch::kMaxTables) {
         error = "too many indexed texture tables";
         return false;
     }
@@ -75,7 +72,11 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     const auto flags = tables.front().aux_flags;
     const bool shadow = flags & kShadow;
     const auto type = indexed_type(flags);
-    std::array<uint32_t, kMaxTables * kTableSize> map{};
+    // All indexed tables in the stage share one compact texture array.
+    constexpr uint32_t kTableSize = IndexedScratch::kTableSize;
+    if (!indexed_scratch_) { indexed_scratch_ = std::make_unique<IndexedScratch>(); }
+    auto& map = indexed_scratch_->map;
+    map.fill(0);
     std::array<uint32_t, kTableSize> funcs;
     funcs.fill(VK_COMPARE_OP_LESS_OR_EQUAL | 8u);
     indexed.table.append(batch.indexed_samples, kTableSize);
@@ -88,8 +89,8 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
 
     // Index zero can name a real descriptor. Reserve a separate null entry only for out-of-range reads.
     constexpr uint64_t empty = UINT64_MAX - 1;
-    struct Slot { uint64_t key = empty; uint32_t id = 0; };
-    Slot slots[512];
+    auto& slots = indexed_scratch_->slots;
+    slots.fill({empty, 0});
     uint32_t used = 0;
     constexpr uint64_t missing = UINT64_MAX;
     for (size_t table = 0; table < tables.size(); ++table) {
@@ -122,7 +123,7 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
                 handle = value;
             }
             size_t pos = (handle * 0x9e3779b185ebca87ull) >> 55;
-            while (slots[pos].key != empty && slots[pos].key != handle) { pos = (pos + 1) & 511; }
+            while (slots[pos].key != empty && slots[pos].key != handle) { pos = (pos + 1) & (slots.size() - 1); }
             const bool inserted = slots[pos].key == empty;
             if (inserted) { slots[pos] = {handle, used++}; }
             const auto id = slots[pos].id;

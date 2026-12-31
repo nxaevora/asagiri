@@ -131,15 +131,22 @@ private:
 // begin() or clear_*(). End before barriers, transfers, or vkEndCommandBuffer.
 class RenderPassController {
 public:
+    // ClearTexture supplies a rectangle directly. Framebuffer clears use the
+    // current scissor, or the full attachment when it is disabled.
+    struct ClearScissor {
+        const VkRect2D* rect;
+        ClearScissor(const VkRecordState& state) : rect(state.has_scissor[0] ? state.scissors : nullptr) {}
+        ClearScissor(const VkRect2D& value) : rect(&value) {}
+    };
     uint64_t starts = 0;
     bool matches(const RenderTargets& targets) const;
     void end(const VulkanLoader& loader, VkCommandBuffer cb);
     bool begin(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, std::string& error);
     bool clear_color(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
-                     const VkRecordState& state, const asagiri_op::ClearColor& clear, GraphicsPipelineCache& pipelines,
+                     ClearScissor bounds, const asagiri_op::ClearColor& clear, GraphicsPipelineCache& pipelines,
                      std::string& error);
     bool clear_depth_stencil(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
-                             const VkRecordState& state, const asagiri_op::ClearDepthStencil& clear,
+                             ClearScissor bounds, const asagiri_op::ClearDepthStencil& clear,
                              GraphicsPipelineCache& pipelines, std::string& error);
 
     bool open() const { return open_; }
@@ -153,7 +160,7 @@ private:
 
     bool start(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
                const VkClearAttachment* clear, std::string& error);
-    bool clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state,
+    bool clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets, ClearScissor bounds,
                VkClearAttachment attachment, uint32_t mask, GraphicsPipelineCache& pipelines, std::string& error);
 };
 

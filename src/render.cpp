@@ -389,6 +389,7 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
 }
 
 bool Backend::record_targets(Batch& batch, const State& state, bool discard, std::string& error) {
+    BatchTimer timer(batch.plan.profile != nullptr, record_.targets_ticks);
     auto& m = record_.memo;
     if (!m.valid || m.discard != discard || m.tex_gen != textures_.generation() ||
         !same_framebuffer(m.key, state.framebuffer)) {
@@ -490,12 +491,14 @@ bool Backend::render_dispatch(Batch& batch, Work& work, VkCommandBuffer cb, Stat
     record_.barrier(*vk_, cb);
     record_.shadow.invalidate_graphics();
     record_.access(batch, work, state, nullptr, *vk_, cb);
+    BatchTimer shader_timer(batch.plan.profile != nullptr, record_.shader_ticks);
     VkPipeline pipeline{};
     auto& stage = work.stages.view(batch.stages).front();
     ShaderRef shader = batch.shaders.at(stage.shader->key);
     if (!shaders_.specialize(shader, stage.interface_key, error) ||
         !shaders_.compute_pipeline(shader, layout, pipeline, error)) { return false; }
     stage.shader = shader.get();
+    shader_timer.finish();
     bool read_only = false;
     uint8_t unused = 0;
     if (!bind_sets(batch, work, cb, layout, true, {}, read_only, {}, unused, error)) { return false; }
@@ -521,15 +524,18 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     const bool discard = draw && state.pipeline.raster.discard;
     if (!record_targets(batch, state, discard, error)) { return false; }
     auto& memo = record_.memo;
-    auto targets = memo.targets;
+    // Only these two layout flags vary per operation. The active pass owns
+    // its own snapshot, so reset the flags even for clears and reuse the views.
+    auto& targets = memo.targets;
     targets.depth_read_only = false;
     targets.color_general_mask = 0;
     const auto& images = memo.images;
     const auto& views = memo.views;
 
-    GraphicsShaders shaders;
+    GraphicsShaders shaders{};
     if (draw) {
         record_.access(batch, work, state, draw, *vk_, cb);
+        BatchTimer shader_timer(batch.plan.profile != nullptr, record_.shader_ticks);
         // shader_get has no draw state. Match the interface to the consumed
         // attributes and the actual attachment slots, including holes in the MRT.
         for (auto& stage : work.stages.view(batch.stages)) {
@@ -564,18 +570,14 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                 }
             }
             auto& variant = memo.variants[st];
-            if (variant.base == base && variant.key == key) {
-                shaders[st] = variant.shader;
-            } else {
+            if (variant.base != base || variant.key != key) {
                 ShaderRef shader = batch.shaders.at(base->key);
-                if (!shaders_.specialize(shader, key, error)) { return false; }
-                variant = {base, key, shader};
-                shaders[st] = std::move(shader);
+                if (!shaders_.specialize(shader, key, error) || !shaders_.materialize(shader, error)) { return false; }
+                variant = {base, key, std::move(shader)};
             }
-            stage.shader = shaders[st].get();
+            stage.shader = variant.shader.get();
+            shaders[st] = stage.shader;
         }
-        // Resolve descriptors first. Each image transition or scratch copy closes an
-        // open scope before recording commands. This also establishes depth_read_only.
         if (memo.layout && work.stages.count == 2 && shaders[0] && shaders[1] &&
             memo.uids[0] == shaders[0]->uid && memo.uids[1] == shaders[1]->uid &&
             !memo.uids[2] && !memo.uids[3] && !memo.uids[4]) {
@@ -591,6 +593,9 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             }
             layout = memo.layout;
         }
+        shader_timer.finish();
+        // Resolve descriptors first. Each image transition or scratch copy closes an
+        // open scope before recording commands. This also establishes depth_read_only.
         if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only,
                        {images.data(), targets.color_count}, targets.color_general_mask, error)) { return false; }
     }
@@ -603,6 +608,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         state.dynamic_dirty_mask = 0;
         if (bindings.has_scaled) { pass.end(*vk_, cb); }
     }
+    pipe_timer.split(record_.targets_ticks);
     const bool continuing = pass.matches(targets);
     if (!continuing) { pass.end(*vk_, cb); }
     for (uint32_t i = 0; i < targets.color_count; ++i) {
@@ -621,6 +627,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                                                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     if (!continuing && images[8] && !move(batch, cb, images[8], views[8], depth_layout, error)) { return false; }
 
+    pipe_timer.split(record_.pipe_draw_ticks);
     bool ok;
     if (draw) {
         uint32_t changed = 0;

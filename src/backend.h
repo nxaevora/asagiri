@@ -449,6 +449,7 @@ struct RecordContext {
     DescriptorTemplateSlot slots[asagiri_vk::kTemplateSlots];
     VkDescriptorType types[asagiri_vk::kTemplateSlots];
     uint64_t upload_ticks = 0, access_ticks = 0, sets_ticks = 0, pipe_draw_ticks = 0;
+    uint64_t targets_ticks = 0, shader_ticks = 0;
     uint64_t miss_first_use = 0, miss_no_id = 0, miss_layout = 0, miss_dyn_backing = 0, miss_other = 0;
 
     uint64_t dyn_back_range = 0;
@@ -729,6 +730,10 @@ private:
     void fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op);
     std::mutex target_mutex_;
     std::vector<NamedTargetEntry> target_table_;
+    // Recorder-only snapshot, independent of registry changes during the callback.
+    using EffectName = std::array<char, asagiri_op::kMaxSyntheticNameBytes + 1>;
+    std::vector<EffectName> effect_names_;
+    std::vector<asagiri_target> effect_targets_;
     NamedTargetEntry* find_target(std::string_view name);
     std::mutex present_mutex_;
     std::list<Present> presents_;
@@ -747,6 +752,15 @@ private:
                       VkBuffer& vertex, VkDeviceSize& offset, std::string& error);
     bool prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage, const asagiri_op::Draw* draw,
                        std::string& error);
+    // Only the submitter builds indexed texture tables. Each completed stage
+    // has its own staging slice before this scratch is reused.
+    struct IndexedScratch {
+        static constexpr uint32_t kTableSize = 256, kMaxTables = 10;
+        struct Slot { uint64_t key; uint32_t id; };
+        std::array<Slot, 2 * kTableSize> slots;
+        std::array<uint32_t, kTableSize * kMaxTables> map;
+    };
+    std::unique_ptr<IndexedScratch> indexed_scratch_;
     bool prepare_indexed(Batch&, Stage&, const State&, const std::function<uint32_t(uint32_t, uint64_t)>& word,
                          std::string& error);
     bool bind_indexed(Batch&, Stage&, VkCommandBuffer, const Image& depth, bool& read_only,

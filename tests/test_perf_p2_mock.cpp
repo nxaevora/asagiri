@@ -9,11 +9,11 @@ int main() {
     vk.has_vk13_dynamic_state = true;
     GraphicsPipelineCache cache;
     cache.init(vk, device);
-    GraphicsShaders shaders;
-    shaders[0] = std::make_shared<CachedShader>();
-    shaders[0]->stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaders[0]->module = reinterpret_cast<VkShaderModule>(8);
-    shaders[0]->uid = 1;
+    auto vs = std::make_unique<CachedShader>();
+    GraphicsShaders shaders{vs.get()};
+    vs->stage = VK_SHADER_STAGE_VERTEX_BIT;
+    vs->module = reinterpret_cast<VkShaderModule>(8);
+    vs->uid = 1;
     VkRecordState state;
     asagiri_op::Draw draw{};
     draw.mode = 4;

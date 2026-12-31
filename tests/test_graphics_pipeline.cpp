@@ -134,11 +134,11 @@ void pipelines(bool dynamic) {
     std::string error;
     VkRecordState state;
     auto t = targets();
-    GraphicsShaders shaders;
-    shaders[0] = std::make_shared<CachedShader>();
-    shaders[0]->stage = VK_SHADER_STAGE_VERTEX_BIT;
-    shaders[0]->module = reinterpret_cast<VkShaderModule>(8);
-    shaders[0]->bindings.header.in_mask = 0b1101;
+    auto vs = std::make_unique<CachedShader>();
+    GraphicsShaders shaders{vs.get()};
+    vs->stage = VK_SHADER_STAGE_VERTEX_BIT;
+    vs->module = reinterpret_cast<VkShaderModule>(8);
+    vs->bindings.header.in_mask = 0b1101;
     auto& p = state.pipeline;
     auto& input = p.vertex_layout;
     input.stream_count = 3;
@@ -217,8 +217,9 @@ void pipelines(bool dynamic) {
     auto before = capture.create;
     draw.mode = 1;
     check(bind() && capture.create == ++before, "topology class switch");
-    shaders[0] = std::make_shared<CachedShader>(*shaders[0]);
-    ++shaders[0]->uid;
+    vs = std::make_unique<CachedShader>(*vs);
+    shaders[0] = vs.get();
+    ++vs->uid;
     check(bind() && capture.create == ++before, "recycled shader module handle");
     input.attribs[0].stream_index = 16;
     check(!bind() && capture.create == before, "refuse invalid stream");

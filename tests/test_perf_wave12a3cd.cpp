@@ -20,8 +20,8 @@ void hot_pipelines() {
     vk.has_vk13_dynamic_state = true;
     GraphicsPipelineCache cache;
     cache.init(vk, device);
-    GraphicsShaders shaders;
-    auto& vs = shaders[0] = std::make_shared<CachedShader>();
+    auto vs = std::make_unique<CachedShader>();
+    GraphicsShaders shaders{vs.get()};
     vs->uid = 7;
     vs->module = reinterpret_cast<VkShaderModule>(8);
     vs->stage = VK_SHADER_STAGE_VERTEX_BIT;

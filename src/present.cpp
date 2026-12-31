@@ -161,24 +161,14 @@ void Backend::warn_acquired() {
 void Backend::fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op) {
     record_.barrier(*vk_, cb);
     refresh_targets(batch);
-    constexpr unsigned kMaxEffectTargets = 32;
-    using Name = std::array<char, asagiri_op::kMaxSyntheticNameBytes + 1>;
-    std::array<asagiri_target, kMaxEffectTargets> local;
-    std::array<Name, kMaxEffectTargets> names;
-    std::vector<asagiri_target> overflow;
-    std::vector<Name> extra_names;
-    auto* targets = local.data();
-    auto* labels = names.data();
+    auto& targets = effect_targets_;
+    auto& labels = effect_names_;
     uint32_t count = 0;
     {
         std::lock_guard lock(target_mutex_);
         count = uint32_t(target_table_.size());
-        if (count > kMaxEffectTargets) {
-            overflow.resize(count);
-            extra_names.resize(count);
-            targets = overflow.data();
-            labels = extra_names.data();
-        }
+        targets.resize(count);
+        labels.resize(count);
         for (uint32_t i = 0; i < count; ++i) {
             auto& e = target_table_[i];
             if (e.owned_image) { batch.pin(e.owned_image); }
@@ -187,10 +177,10 @@ void Backend::fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_
                           e.image, e.semaphore, e.layout, e.width, e.height};
         }
     }
-    Name point;
+    EffectName point;
     std::memcpy(point.data(), op.point_name, op.name_bytes);
     point[op.name_bytes] = 0;
-    callbacks_.effect_point(user_, point.data(), reinterpret_cast<uintptr_t>(cb), count ? targets : nullptr, count);
+    callbacks_.effect_point(user_, point.data(), reinterpret_cast<uintptr_t>(cb), count ? targets.data() : nullptr, count);
     // A reentrant engine callback can return a borrowed image here.
     import_target_layouts();
     record_.shadow.invalidate_graphics();

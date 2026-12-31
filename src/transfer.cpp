@@ -118,9 +118,7 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
     if (!handle) { return false; }
     const asagiri_vk::RenderAttachment attachment{handle, image.format.vk_format, {r.mip.width, r.mip.height},
                                                   view.layer_count, image.samples, true};
-    State state;
-    state.has_scissor[0] = true;
-    state.scissors[0] = {{r.offset.x, r.offset.y}, {r.extent.width, r.extent.height}};
+    const VkRect2D bounds{{r.offset.x, r.offset.y}, {r.extent.width, r.extent.height}};
     asagiri_vk::RenderPassController pass;
     asagiri_vk::RenderTargets targets;
     bool ok;
@@ -130,7 +128,7 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
         asagiri_op::ClearColor color{};
         color.mask = clear.mask & 15;
         std::memcpy(color.color, clear.color, sizeof(color.color));
-        ok = pass.clear_color(vk, cb, targets, state, color, pipelines, error);
+        ok = pass.clear_color(vk, cb, targets, bounds, color, pipelines, error);
     } else {
         targets.depth = attachment;
         asagiri_op::ClearDepthStencil ds{};
@@ -138,7 +136,7 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
         ds.stencil_mask = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? 0xffu : 0u;
         ds.depth_bits = clear.color[0];
         ds.stencil = clear.color[1];
-        ok = pass.clear_depth_stencil(vk, cb, targets, state, ds, pipelines, error);
+        ok = pass.clear_depth_stencil(vk, cb, targets, bounds, ds, pipelines, error);
     }
     pass.end(vk, cb);
     return ok;
@@ -218,11 +216,10 @@ bool Backend::validate_transfer(Batch& batch, const Op& op, std::string& error) 
             asagiri_vk::RenderTargets targets;
             targets.color_count = 1;
             targets.color[0] = {(VkImageView)1, dst->format.vk_format, {to.mip.width, to.mip.height}};
-            Op color;
-            asagiri_op::ClearColor value{};
-            value.mask = clear->mask & 15;
-            color.value = value;
-            if (!asagiri_vk::validate_graphics(targets, {}, color, 0, error)) { return false; }
+            asagiri_op::ClearColor color{};
+            color.mask = clear->mask & 15;
+            // A color clear validates only the attachment format and mask.
+            if (!asagiri_vk::validate_graphics(targets, batch.initial, color, 0, error)) { return false; }
         }
         submit_tex_init_.define(dst, to.view);
         return true;

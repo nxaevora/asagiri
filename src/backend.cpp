@@ -727,6 +727,7 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.index_batch_writes(batch);
     record_.pass.starts = 0;
     record_.upload_ticks = record_.access_ticks = record_.sets_ticks = record_.pipe_draw_ticks = 0;
+    record_.targets_ticks = record_.shader_ticks = 0;
     record_.miss_first_use = record_.miss_no_id = record_.miss_layout = 0;
     record_.miss_dyn_backing = record_.dyn_back_range = record_.miss_other = 0;
     batch.initial.state_epoch = ++record_.state_epoch;
@@ -782,8 +783,22 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
         RecordContext& ctx;
         const VulkanLoader& vk;
         VkCommandBuffer cb;
-        ~Close() { ctx.barrier(vk, cb); }
-    } close{record_, *vk_, cb};
+        Profile* profile;
+        // Time the replay loop once, excluding all nested draw/dispatch slices.
+        // State-only recordings skip begin()/finish(), so take deltas here.
+        uint64_t nested() const {
+            return ctx.access_ticks + ctx.sets_ticks + ctx.pipe_draw_ticks + ctx.targets_ticks + ctx.shader_ticks;
+        }
+        uint64_t before = profile ? nested() : 0, ops = 0;
+        BatchTimer timer{profile != nullptr, ops};
+        ~Close() {
+            if (profile) {
+                timer.finish(nested() - before);
+                profile->rec_ops.fetch_add(ops, std::memory_order_relaxed);
+            }
+            ctx.barrier(vk, cb);
+        }
+    } close{record_, *vk_, cb, batch.plan.profile};
     const VkRecordContext context{cb, vk_->commands};
     const InlineUpdate update{state, nullptr, error};
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
@@ -939,6 +954,8 @@ void Backend::finish(Batch& batch, bool submitted) {
         p->rec_access.fetch_add(record_.access_ticks, std::memory_order_relaxed);
         p->rec_sets.fetch_add(record_.sets_ticks, std::memory_order_relaxed);
         p->rec_pipe_draw.fetch_add(record_.pipe_draw_ticks, std::memory_order_relaxed);
+        p->rec_targets.fetch_add(record_.targets_ticks, std::memory_order_relaxed);
+        p->rec_shader.fetch_add(record_.shader_ticks, std::memory_order_relaxed);
         p->miss_first_use.fetch_add(record_.miss_first_use, std::memory_order_relaxed);
         p->miss_no_id.fetch_add(record_.miss_no_id, std::memory_order_relaxed);
         p->miss_layout.fetch_add(record_.miss_layout, std::memory_order_relaxed);

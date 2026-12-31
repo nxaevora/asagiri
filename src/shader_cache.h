@@ -103,7 +103,9 @@ struct CachedShader {
 
 using ShaderRef = std::shared_ptr<CachedShader>;
 using ShaderSnapshot = std::map<ShaderKey, ShaderRef>;
-using GraphicsShaders = std::array<ShaderRef, 5>; // NVN stage order.
+// A single graphics operation borrows materialized shaders in NVN stage order.
+// The batch pins the bases and the worker's variant memo owns each selected shader.
+using GraphicsShaders = std::array<const CachedShader*, 5>;
 
 inline constexpr VkShaderStageFlags kGraphicsPushStages =
     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |

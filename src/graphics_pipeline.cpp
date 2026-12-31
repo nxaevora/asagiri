@@ -100,9 +100,9 @@ bool describe(const RenderTargets& targets, Formats& formats, Area& area, std::s
     return true;
 }
 
-VkRect2D scissor(const VkRecordState& state, VkExtent2D extent) {
-    if (!state.has_scissor[0]) { return {{0, 0}, extent}; }
-    const auto& s = state.scissors[0];
+VkRect2D scissor(const VkRect2D* rect, VkExtent2D extent) {
+    if (!rect) { return {{0, 0}, extent}; }
+    const auto& s = *rect;
     auto clip = [](int64_t x, uint32_t limit) { return std::clamp<int64_t>(x, 0, limit); };
     const auto x = clip(s.offset.x, extent.width);
     const auto y = clip(s.offset.y, extent.height);
@@ -532,7 +532,7 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
     const auto& cmd = vk.commands;
     if (groups & kDynViewportScissor) {
         const auto& vp = state.viewports[0];
-        auto rect = scissor(state, extent);
+        auto rect = scissor(state.has_scissor[0] ? state.scissors : nullptr, extent);
         auto viewport = upper_left_viewport(vp);
         if (!vp.has_viewport || !vp.width || !vp.height) {
             if (vp.has_viewport) { rect.extent = {}; }
@@ -897,7 +897,7 @@ bool RenderPassController::begin(const VulkanLoader& loader, VkCommandBuffer cb,
 }
 
 bool RenderPassController::clear_color(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
-                                       const VkRecordState& state, const asagiri_op::ClearColor& clear,
+                                       ClearScissor bounds, const asagiri_op::ClearColor& clear,
                                        GraphicsPipelineCache& pipelines, std::string& error) {
     if (clear.index >= 8 || clear.mask > 15) { return fail(error, "invalid color clear slot or mask"); }
     if (!clear.mask || clear.index >= targets.color_count || !targets.color[clear.index].view) { return true; }
@@ -905,11 +905,11 @@ bool RenderPassController::clear_color(const VulkanLoader& loader, VkCommandBuff
     attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     attachment.colorAttachment = clear.index;
     std::memcpy(attachment.clearValue.color.uint32, clear.color, sizeof(clear.color));
-    return this->clear(loader, cb, targets, state, attachment, clear.mask, pipelines, error);
+    return this->clear(loader, cb, targets, bounds, attachment, clear.mask, pipelines, error);
 }
 
 bool RenderPassController::clear_depth_stencil(const VulkanLoader& loader, VkCommandBuffer cb,
-                                               const RenderTargets& targets, const VkRecordState& state,
+                                               const RenderTargets& targets, ClearScissor bounds,
                                                const asagiri_op::ClearDepthStencil& clear,
                                                GraphicsPipelineCache& pipelines, std::string& error) {
     if (!targets.depth.view) { return true; }
@@ -922,16 +922,16 @@ bool RenderPassController::clear_depth_stencil(const VulkanLoader& loader, VkCom
     if (targets.depth_read_only) { return fail(error, "clear of read-only depth/stencil attachment"); }
     const float depth = std::bit_cast<float>(clear.depth_bits);
     attachment.clearValue.depthStencil = {std::isnan(depth) ? 0.0f : std::clamp(depth, 0.0f, 1.0f), clear.stencil & 0xffu};
-    return this->clear(loader, cb, targets, state, attachment, mask, pipelines, error);
+    return this->clear(loader, cb, targets, bounds, attachment, mask, pipelines, error);
 }
 
 bool RenderPassController::clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
-                                 const VkRecordState& state, VkClearAttachment attachment, uint32_t mask,
+                                 ClearScissor bounds, VkClearAttachment attachment, uint32_t mask,
                                  GraphicsPipelineCache&, std::string& error) {
     Formats formats;
     Area area;
     if (!describe(targets, formats, area, error)) { return false; }
-    const VkClearRect rect{scissor(state, area.extent), 0, area.layers};
+    const VkClearRect rect{scissor(bounds.rect, area.extent), 0, area.layers};
     if (!rect.rect.extent.width || !rect.rect.extent.height) { return true; }
     uint32_t required = 0;
     if (attachment.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
