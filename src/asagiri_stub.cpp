@@ -1505,6 +1505,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             ~PrepareDigestGuard() { if (active) { buffers.end_prepare(); } }
         } guard(backend.buffers);
         batch->initial = candidate.state;
+        batch->plan.defer_subpages = true;
         const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
         if (result != ASAGIRI_RESULT_OK) { return result; }
         snapshot.writes.reserve(batch->plan.writes.size());

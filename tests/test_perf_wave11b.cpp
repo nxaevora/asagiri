@@ -184,16 +184,17 @@ void rollback() {
     copy(list, kSource, kResult, kBytes);
     check(!f.submit(list) && staging_allocations == 1 && BufferCacheTest::workers(cache) == 3,
           "T5 staging failure after parallel hashing");
-    // A partial page allocates immediately. Reject the following list before finalization.
+    // Partial pages now join the whole pages at finalization. A malformed
+    // second list must reject both before allocating any more staging.
     f.memory[0x200000].assign(32, 0x78);
     copy(list, 0x200000, kResult + kBytes, 32);
     const uint32_t bad[] = {UINT32_MAX, 0, 0, 0};
     const asagiri_command_list extra{sizeof(extra), ASAGIRI_INTERFACE_VERSION, bad, sizeof(bad)};
-    check(!f.submit(list, 0, {extra}) && staging_allocations == 2 && f.written.empty(),
+    check(!f.submit(list, 0, {extra}) && staging_allocations == 1 && f.written.empty(),
           "T5 rejected list never publishes writes");
     asagiri_mem::Digest128 stale;
     check(!BufferCacheTest::digest(cache, kSource, stale), "T5 rejected digest discarded");
-    check(f.submit(list) && staging_allocations == 2, "T5 retry reuses discarded staging");
+    check(f.submit(list) && staging_allocations == 2, "T5 retry stages whole pages and partial spans in one allocation");
     asagiri_test_wait_retired(f.instance);
     read(f, kBytes + 32);
     const auto& result = f.memory[kResult];

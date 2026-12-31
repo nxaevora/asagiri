@@ -444,6 +444,255 @@ void run() {
 }
 } // namespace wave15_ubo
 
+namespace wave15_pages {
+using namespace asagiri_res;
+constexpr uint64_t page = 4096, region = 65536;
+
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave15 T7/T8: %s\n", why); std::abort(); }
+}
+
+struct Frames {
+    render_test::Fixture f;
+    DeviceMemoryAllocator memory;
+    StagingRing ring;
+    BufferCache cache;
+    Profile profile;
+    BufferPlan plan;
+    asagiri_callbacks callbacks{};
+    std::string error;
+    uint64_t serial = 0, sparse = 0;
+    unsigned finds = 0;
+
+    Frames() {
+        check(f.init(), "fixture");
+        auto& vk = f.ctx.vk.loader;
+        memory.init(f.ctx.device, &vk, f.host_type, false);
+        ring.init(f.ctx.device, &vk, &memory);
+        cache.init(f.ctx.device, &vk, &memory, &ring);
+        cache.set_trust_write_notify(false);
+        callbacks.memory_find = [](void* user, uint64_t address, uint64_t length) -> void* {
+            auto& self = *static_cast<Frames*>(user);
+            ++self.finds;
+            if (self.sparse && address == self.sparse && length == page) { return nullptr; }
+            return render_test::Fixture::find(&self.f, address, length);
+        };
+    }
+
+    void begin() {
+        plan.reset();
+        check(!plan.defer_subpages && plan.deferred_subpages.empty() && plan.staged_pages.empty() &&
+              plan.written_pages_min == UINT64_MAX && !plan.written_pages_max, "reset");
+        plan.serial = ++serial;
+        plan.defer_subpages = true;
+        plan.profile = &profile;
+        finds = 0;
+        cache.begin_prepare();
+    }
+    void stage(uint64_t address, uint64_t length) {
+        check(cache.stage(plan, {address, length}, "ubo", callbacks, this, error), "stage");
+    }
+    void finalize() {
+        check(plan.uploads.empty() && plan.deferred_uploads.empty() && plan.subpage_digests.empty() &&
+              !plan.upload_bytes && !plan.hash_bytes && !plan.prof_subpage_uploads, "work deferred until finalize");
+        check(cache.finalize_stage(plan, error), "finalize");
+    }
+    void submit() {
+        auto& ctx = f.ctx;
+        auto& vk = ctx.vk.loader;
+        VkCommandPoolCreateInfo pool_info{};
+        pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool_info.queueFamilyIndex = ctx.queueFamily;
+        VkCommandPool pool{};
+        check(vk.createCommandPool(ctx.device, &pool_info, nullptr, &pool) == VK_SUCCESS, "command pool");
+        VkCommandBufferAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        alloc.commandPool = pool;
+        alloc.commandBufferCount = 1;
+        VkCommandBuffer cb{};
+        check(vk.allocateCommandBuffers(ctx.device, &alloc, &cb) == VK_SUCCESS, "command buffer");
+        VkCommandBufferBeginInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        check(vk.beginCommandBuffer(cb, &info) == VK_SUCCESS && ring.flush_submission(serial, error) &&
+              cache.upload(plan, cb, error), "upload");
+        for (const auto& w : plan.writes) {
+            const auto* dst = cache.resolve_raw(w.span);
+            check(dst != nullptr, "counter backing");
+            memory_barrier(vk, cb);
+            vk.cmdFillBuffer(cb, dst->buffer, w.span.address - dst->start, w.span.size, 0x12345678);
+        }
+        VkSubmitInfo submit{};
+        submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &cb;
+        check(vk.endCommandBuffer(cb) == VK_SUCCESS &&
+              ctx.vk.queueSubmit(ctx.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+              ctx.vk.deviceWaitIdle(ctx.device) == VK_SUCCESS, "submit");
+        vk.destroyCommandPool(ctx.device, pool, nullptr);
+        cache.finish(plan, true);
+        cache.commit_clean_digests(plan);
+        cache.commit_writes(plan);
+        ring.reclaim(serial);
+    }
+};
+
+void runs(Frames& x) {
+    PageRunSet top;
+    constexpr auto last = UINT64_MAX - (page - 1);
+    check(top.insert(last) && top.insert(last - page) && top.contains(last) &&
+          !top.erase_range_and_check(last, last) && !top.erase_range_and_check(last + 1, last) &&
+          top.erase_range_and_check(last + 17, UINT64_MAX) && !top.contains(last) && top.contains(last - page),
+          "G4 saturate the last page and reject empty or reversed ranges");
+    auto& p = x.plan;
+    constexpr auto base = 8 * region, mid = base + 32 * page, end = base + 64 * page;
+    x.f.memory[base].assign(64 * page, 0x5a);
+    x.begin();
+    x.stage(base, end - base);
+    auto& pages = p.staged_pages;
+    check(p.hash_page_total == 64 && pages.next_start_after(base - 1) == base &&
+          pages.next_start_after(base) == UINT64_MAX, "one contiguous 256 KiB run");
+    for (auto at = base; at < end; at += page) {
+        check(pages.contains_range(at + 1, end - 1) && pages.contains(at), "covered subrange");
+    }
+    x.stage(base + 3, 5 * page);
+    x.stage(base + 2 * page, 60 * page);
+    check(x.finds == 1 && p.hash_page_total == 64, "same and cross-region multi-page hits");
+    check(p.write({mid + 16, 16}, x.error) && p.restaged_pages.contains(mid) && !pages.contains(mid) &&
+          pages.contains_range(base, mid) && pages.contains_range(mid + page, end) &&
+          !pages.contains_range(mid - page, mid + page) && pages.next_start_after(base) == mid + page &&
+          pages.next_start_after(mid) == mid + page && pages.next_start_after(mid + page) == UINT64_MAX,
+          "T7 a partial write removes exactly one whole page");
+    x.stage(mid + 256, 32);
+    x.finalize();
+    check(p.deferred_uploads.size() == 1 && p.uploads.size() == 1 && p.uploads[0].address == mid + 256 &&
+          !p.deferred_subpages[0].check_cache && p.has_fallback, "whole page precedes overlapping subpage");
+    x.submit();
+
+    // Start with two genuinely separate device buffers in different submissions.
+    x.f.memory[region].assign(2 * region, 0x47);
+    for (auto address : {region, 2 * region}) {
+        x.begin();
+        x.stage(address, region);
+        x.finalize();
+        x.submit();
+    }
+    constexpr Span cross{2 * region - page, 2 * page};
+    check(!x.cache.resolve_raw(cross), "separate backing before migration");
+    x.begin();
+    x.stage(region, region);
+    x.stage(2 * region, region);
+    // request() already coalesces adjacent intervals. Move its last-request
+    // hint away to observe that the cross-region hit still calls request().
+    check(pages.contains_range(region, 3 * region) && p.request({base, 4}, x.error) &&
+          p.last_req_start == base, "adjacent staged ranges");
+    x.stage(cross.address, cross.size);
+    check(x.finds == 2 && p.last_req_start == region && p.last_req_end == 3 * region, "G2 cross-region request");
+    x.finalize();
+    x.submit();
+    const auto* merged = x.cache.resolve_raw(cross);
+    check(merged && merged->start == region && merged->end == 3 * region, "one backing across the boundary");
+
+    // A failed page lookup enters written_pages even without a GPU write.
+    // A later wide request must stop at that page and at the next staged run.
+    x.begin();
+    x.sparse = base + 4 * page;
+    x.stage(x.sparse + 16, 32);
+    x.sparse = 0;
+    x.stage(base + 8 * page, 2 * page);
+    x.stage(base, 12 * page);
+    check(p.written_pages_min == base + 4 * page && p.written_pages_max == base + 5 * page &&
+          p.hash_page_total == 11 && p.deferred_runs.size() == 4 && p.deferred_runs[1].page_count == 4 &&
+          p.deferred_runs[2].page_count == 3 && p.deferred_runs[3].page_count == 2 &&
+          !pages.contains(base + 4 * page), "widening stops at written and staged boundaries");
+    x.finalize();
+    x.submit();
+}
+
+void subpages(Frames& x) {
+    constexpr uint64_t base = 16 * region, a = base + 64, b = base + 256, c = base + 512, hole = base + 3072;
+    auto& bytes = x.f.memory[base];
+    bytes.assign(page / 2, 0x41);
+    auto& p = x.plan;
+    auto counter = [&] { check(p.write({base, 16}, x.error), "GPU counter"); };
+    auto begin = [&] { x.begin(); counter(); };
+    auto upload = [&](size_t i, uint64_t at) {
+        const std::array<uint8_t, 64> zeros{};
+        check(i < p.uploads.size() && p.uploads[i].address == at && p.uploads[i].source.size == 64 &&
+              !std::memcmp(p.uploads[i].source.mapped, at == hole ? zeros.data() : &bytes[at - base], 64),
+              "T8 exact upload bytes and capture order");
+    };
+    begin();
+    for (auto at : {a, b, c}) { x.stage(at, 64); }
+    x.finalize();
+    check(p.uploads.size() == 3 && p.subpage_digests.size() == 3, "seed three exact subpage digests");
+    x.submit();
+    ++bytes[b - base];
+    ++bytes[c - base];
+    begin();
+    for (auto at : {b, a, hole, c, b}) { x.stage(at, 64); }
+    x.stage(a + 8, 32);
+    check(x.finds == 4 && p.deferred_subpages.size() == 4, "defer each exact gap once");
+    x.finalize();
+    check(p.hash_bytes == 256 && p.clean_skip_bytes == 64 && p.prof_subpage_uploads == 3 &&
+          p.upload_bytes == 192 && p.uploads.size() == 3, "hits, misses and sparse zeros");
+    upload(0, b);
+    upload(1, hole);
+    upload(2, c);
+    x.submit();
+
+    begin();
+    x.stage(b, 64);
+    x.stage(hole, 64);
+    check(p.write({b + 8, 4}, x.error), "interleaved overwrite");
+    x.finalize();
+    check(p.clean_skip_bytes == 128 && p.uploads.empty(), "cache valid for reads preceding the write");
+    x.submit();
+    begin();
+    x.stage(b, 64);
+    x.finalize();
+    upload(0, b); // Same guest bytes after the GPU overwrote the old contents.
+    x.submit();
+
+    begin();
+    x.stage(a, 64);
+    x.cache.invalidate(a + 2, 1);
+    x.finalize();
+    upload(0, a); // Digest lookup must see invalidations after stage().
+    x.submit();
+    begin();
+    x.stage(a, 64);
+    x.finalize();
+    upload(0, a); // Invalidation also disqualified publication of the new digest.
+    x.submit();
+
+    bytes.resize(page, 0x5e);
+    ++bytes[a - base];
+    x.begin();
+    x.stage(base, page);
+    counter();
+    x.stage(b, 64);
+    x.finalize();
+    check(p.deferred_uploads.size() == 1 && !p.deferred_subpages[0].check_cache && p.clean_skip_bytes == 0,
+          "interleaved whole-page replacement forbids a stale subpage hit");
+    upload(0, b);
+    x.submit();
+    --bytes[a - base];
+    begin();
+    x.stage(a, 64);
+    x.stage(b, 64);
+    x.finalize();
+    check(p.clean_skip_bytes == 64 && p.uploads.size() == 1, "erase old overlaps and retain the final subpage");
+    upload(0, a);
+    x.submit();
+}
+
+void run() {
+    Frames frames;
+    runs(frames);
+    subpages(frames);
+}
+} // namespace wave15_pages
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -451,4 +700,5 @@ int main() {
     setenv("ASAGIRI_PROFILE", "1", 1);
 #endif
     wave15_ubo::run();
+    wave15_pages::run();
 }

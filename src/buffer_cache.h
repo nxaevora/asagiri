@@ -133,7 +133,8 @@ public:
     bool erase_range(uint64_t address, uint64_t size);
     void clear() noexcept { entries_.clear(); last_hit_ = 0; }
     void copy_gpu_written(const RangeTable& table);
-    bool contains_entire(uint64_t address, uint64_t size) const;
+    const Interval* covering(uint64_t address, uint64_t size) const;
+    bool contains_entire(uint64_t address, uint64_t size) const { return covering(address, size) != nullptr; }
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     bool mark_gpu_written(uint64_t address, uint64_t size);
     void mark_gap(size_t pos, uint64_t start, uint64_t end);
@@ -141,8 +142,38 @@ public:
     bool empty() const { return entries_.empty(); }
 private:
     friend struct BufferCacheTest;
-    size_t last_hit_ = 0;
+    mutable size_t last_hit_ = 0;
     std::vector<Interval> entries_;
+};
+
+// Whole pages only. Adjacent staged ranges can coalesce across device
+// regions, so coverage alone does not guarantee a single backing buffer.
+class PageRunSet {
+    static constexpr uint64_t kPage = asagiri_mem::kGuestPageBytes;
+    OwnedSpans spans_;
+public:
+    static constexpr uint64_t page_end(uint64_t end) noexcept {
+        return end > UINT64_MAX - (kPage - 1) ? UINT64_MAX : (end + (kPage - 1)) & ~(kPage - 1);
+    }
+    bool empty() const noexcept { return spans_.empty(); }
+    void clear() noexcept { spans_.clear(); }
+    bool contains(uint64_t page) const { return spans_.contains_entire(page, kPage); }
+    bool insert(uint64_t page) { return spans_.mark_gpu_written(page, kPage); }
+    bool erase_and_check(uint64_t page) { return spans_.erase_range(page, kPage); }
+    bool erase_range_and_check(uint64_t lo, uint64_t hi) {
+        if (hi <= lo) { return false; }
+        lo &= ~(kPage - 1);
+        return spans_.erase_range(lo, page_end(hi) - lo);
+    }
+    void insert_run(uint64_t address, uint64_t length) { spans_.mark_gpu_written(address, length); }
+    bool contains_range(uint64_t lo, uint64_t hi) const {
+        return hi > lo && spans_.contains_entire(lo, hi - lo);
+    }
+    uint64_t run_end(uint64_t page) const {
+        const auto* run = spans_.covering(page, kPage);
+        return run ? run->end : 0;
+    }
+    uint64_t next_start_after(uint64_t address) const;
 };
 
 inline constexpr uint32_t kPaddedSlotBytes = 65536, kPaddedSlotsPerSlab = 256;
@@ -200,6 +231,14 @@ struct BufferPlan {
         const uint8_t* host;
         uint32_t page_count;
     };
+    struct DeferredSubpage {
+        uint64_t address;
+        const uint8_t* host;
+        uint32_t length;
+        bool reusable, check_cache;
+        asagiri_mem::Digest128 computed{};
+        bool hit = false;
+    };
     struct HashPageWork {
         uint64_t gva;
         const uint8_t* host;
@@ -227,8 +266,11 @@ struct BufferPlan {
     uint64_t last_req_start = 0, last_req_end = 0;
     std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
     std::vector<SubpageDigest> subpage_digests;
-    PageSet written_pages;
-    PageSet staged_pages, restaged_pages;
+    PageSet written_pages, restaged_pages;
+    uint64_t written_pages_min = UINT64_MAX, written_pages_max = 0;
+    PageRunSet staged_pages;
+    bool defer_subpages = false;
+    std::vector<DeferredSubpage> deferred_subpages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
     std::vector<std::unique_ptr<HashChunk>> hash_chunks;
@@ -274,6 +316,10 @@ struct BufferPlan {
         subpage_digests.clear();
         restaged_pages.clear();
         written_pages.clear();
+        written_pages_min = UINT64_MAX;
+        written_pages_max = 0;
+        defer_subpages = false;
+        deferred_subpages.clear();
         staged_pages.clear();
         uploads.clear();
         deferred_runs.clear();
@@ -289,6 +335,12 @@ struct BufferPlan {
         if (serial && buffer->pinned_serial == serial) { return; }
         pins.push_back(buffer);
         buffer->pinned_serial = serial;
+    }
+    bool mark_written_page(uint64_t page) {
+        if (!written_pages.insert(page)) { return false; }
+        written_pages_min = std::min(written_pages_min, page);
+        written_pages_max = std::max(written_pages_max, page + asagiri_mem::kGuestPageBytes);
+        return true;
     }
     bool request(Span span, std::string& error);
     bool write(Span span, std::string& error);
