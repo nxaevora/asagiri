@@ -67,7 +67,7 @@ struct GraphicsOp {
 bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const GraphicsOp& op,
                        uint32_t mask, std::string& error, uint16_t* used_streams = nullptr, bool input_cached = false);
 
-// Binding 16 is the constant stream in the zero buffer at byte 65504.
+// Binding 16 is the constant stream in the constants buffer at kConstVertexOffset.
 struct VertexBindings {
     bool used[17] = {};
     uint32_t source[16] = {};

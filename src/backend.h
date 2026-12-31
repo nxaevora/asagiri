@@ -53,7 +53,16 @@ struct UploadLevel {
 };
 
 inline constexpr uint32_t kMaxPersistSamples = 8192;
-inline constexpr uint32_t kMaxPersistMemoIds = 4096;
+inline constexpr uint32_t kMaxPersistMemoIds = 8192;
+
+// Immutable, 256-byte aligned ranges in Backend::constants_.
+inline constexpr VkDeviceSize kConstZeroOffset = 0;
+inline constexpr VkDeviceSize kConstVertexOffset = 65536;
+inline constexpr VkDeviceSize kConstRsOffset = 65792;
+inline constexpr VkDeviceSize kConstSmapOffset = 66048;
+inline constexpr VkDeviceSize kConstScaleUnsignedOffset = 66304;
+inline constexpr VkDeviceSize kConstScaleSignedOffset = 66560;
+inline constexpr VkDeviceSize kConstTotalBytes = 67584;
 
 struct Sample {
     uint64_t persist_stamp = 0;
@@ -328,6 +337,8 @@ struct Batch {
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
+    uint64_t prof_m_new = 0, prof_m_stale = 0, prof_m_short_bytes = 0;
+    uint64_t prof_m_np_host = 0, prof_m_np_slice = 0, prof_m_np_tex = 0;
     uint64_t render_rev = 0;
     // Copy sources and named targets can change layout without defining new contents.
     void mark_layout_mutated(uint64_t address) {
@@ -539,6 +550,7 @@ struct SlotStageSetCache {
 class Backend {
     friend struct PrepareTest;
     friend struct Wave13Test;
+    friend struct Wave14Test;
     // Like memory_, this outlives all device resources, including slot and readback leases.
     std::atomic<uint64_t> resource_destroy_gen_{1};
     DeviceMemoryAllocator memory_;
@@ -551,7 +563,7 @@ public:
     void apply_invalidations(const Batch& batch);
     void commit_textures() noexcept { submit_tex_init_.finish(true); pending_invalid_.clear(); }
     void begin_prepare(Batch& batch) noexcept;
-    void rollback_textures() noexcept;
+    void rollback_textures(Profile* profile = nullptr) noexcept;
     bool validate_present(Batch& batch, asagiri_objects::Identity id, std::string& error);
     void notify(const asagiri_object_event& event) {
         if (event.kind == ASAGIRI_OBJECT_TEXTURE || event.kind == ASAGIRI_OBJECT_POOL) {
@@ -633,15 +645,29 @@ private:
     };
     PreparedSampleCache persist_samples_;
     std::vector<StageMemo> persist_stage_memo_[2];
-    uint8_t stage_memo_rr_[2][2048]{};
+    uint8_t stage_memo_rr_[2][1024]{};
     std::vector<Descriptor> persist_memo_descs_;
     std::vector<SampleRef> persist_memo_sample_refs_;
     uint64_t persist_memo_gen_ = 1, next_sample_stamp_ = 0;
     uint32_t next_persist_memo_id_ = 0;
     std::atomic<uint64_t> object_notify_gen_{1};
-    void clear_memo() noexcept;
+    void clear_memo(Profile*) noexcept;
     bool validate_persist_sample(Batch&, const State&, uint32_t slot_id, uint32_t& index, std::string& error);
 
+    // Submit thread only. Once published, a slot is never rewritten or recycled.
+    struct DriverCbPool {
+        static constexpr uint16_t kMaxSlots = 256;
+        static constexpr VkDeviceSize kSlotBytes = 2048;
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        uint8_t* mapped = nullptr;
+        uint16_t used_slots = 0;
+        uint16_t lookup[2 * kMaxSlots]{}; // slot + 1, zero is empty
+        uint64_t keys[kMaxSlots]{};
+    } driver_cb_pool_;
+    bool driver_uniform(uint32_t base_v, uint32_t base_i, uint32_t bytes, VkDescriptorBufferInfo&, std::string&);
+    bool map_constants(VkDeviceSize, VkBufferUsageFlags, VkBuffer&, VkDeviceMemory&, uint8_t*&, std::string&);
+    bool flush_constants(VkDeviceMemory) const;
     std::atomic<VkBuffer> constants_{VK_NULL_HANDLE};
     std::mutex constants_mutex_;
     VkBuffer constants_buffer() const noexcept { return constants_.load(std::memory_order_acquire); }

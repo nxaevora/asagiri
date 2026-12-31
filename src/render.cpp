@@ -568,7 +568,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             if (!bindings.used[slot]) { continue; }
             used |= 1u << slot;
             VkBuffer vertex = constants_buffer();
-            VkDeviceSize offset = 65504;
+            VkDeviceSize offset = kConstVertexOffset;
             if (slot != 16) {
                 const auto source = bindings.source[slot];
                 const auto scale = bindings.scale[slot];

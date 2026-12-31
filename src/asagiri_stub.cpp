@@ -1466,8 +1466,9 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     struct Rollback {
         asagiri_res::Backend& backend;
         uint64_t serial;
-        ~Rollback() { if (serial) { backend.rollback_textures(); backend.staging.discard_submission(serial); } }
-    } rollback{backend, serial};
+        Profile* profile;
+        ~Rollback() { if (serial) { backend.rollback_textures(profile); backend.staging.discard_submission(serial); } }
+    } rollback{backend, serial, instance->profile.get()};
     try {
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();

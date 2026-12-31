@@ -81,7 +81,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
     vk_->cmdCopyBuffer(cb, vertex, scratch->buffer, 1, &copy);
     memory_barrier(*vk_, cb);
     vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-    const VkDeviceSize mode = scale == VertexScale::Signed ? 66304 : 66048;
+    const VkDeviceSize mode = scale == VertexScale::Signed ? kConstScaleSignedOffset : kConstScaleUnsignedOffset;
     for (VkDeviceSize base = 0; base < size; base += kScaleChunk) {
         const VkDeviceSize bytes = std::min(kScaleChunk, size - base);
         VkDescriptorSet set{};

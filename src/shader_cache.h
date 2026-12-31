@@ -29,14 +29,14 @@ inline constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0
 
 inline constexpr uint32_t kMaxDynamicCb = 4;
 inline constexpr uint32_t kEntryLimit = 128;
-inline constexpr size_t kMaxMemoTex = 16;
+inline constexpr size_t kMaxMemoTex = 32;
 struct StageBindingMeta {
     struct MemoTexSource {
         uint32_t bank = 0, offset = 0, aux_bank = 0, aux_off = 0;
         bool combined = false;
         int8_t bank_slot = -1, aux_bank_slot = -1;
     };
-    static constexpr size_t kMaxMemoTexBanks = 4;
+    static constexpr size_t kMaxMemoTexBanks = 8;
     struct MemoTexBank {
         uint8_t bank = 0;
         uint32_t min_word = 0, max_word = 0;

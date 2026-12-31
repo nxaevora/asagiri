@@ -29,6 +29,7 @@ struct Profile {
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
+    Counter m_new{}, m_stale{}, m_np_host{}, m_np_slice{}, m_np_tex{}, m_short_bytes{}, m_clears{};
 
     Counter stage_hit{}, stage_miss{}, stage_handle{}, stage_indexed{}, prep_validate{}, subpage_uploads{}, decode_reallocs{};
 
@@ -115,7 +116,9 @@ struct Profile {
                       "prep_validate_us=%.1f prep_other_us=%.1f subpage_uploads=%.1f decode_reallocs=%.1f "
                       "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
                       "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f "
-                      "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f",
+                      "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
+                      "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
+                      "m_short_kb=%.1f m_clears=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -129,7 +132,9 @@ struct Profile {
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
                       micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
-                      average(miss_other), micros(prep_state), micros(prep_write), micros(prep_draw));
+                      average(miss_other), micros(prep_state), micros(prep_write), micros(prep_draw),
+                      average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
+                      average(m_short_bytes) / 1024, average(m_clears));
         frames = 0;
         start = now;
         start_fast = now_fast;

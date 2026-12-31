@@ -251,6 +251,25 @@ Span binding(const State& state, uint32_t stage, uint32_t kind, uint32_t slot) {
     return {};
 }
 
+bool no_gfx_ssbos(const asagiri_vk::BindingTable& b) {
+    return !(b.ssbo_mask[0] | b.ssbo_mask[1] | b.ssbo_mask[2] | b.ssbo_mask[3] | b.ssbo_mask[4]);
+}
+
+// Check the same offsets as driver_constants. CB lengths are rounded to 16 bytes.
+bool driver_zero_in_range(const State& state, const asagiri_op::Draw* draw, uint32_t bytes) {
+    const auto& b = state.bindings;
+    auto outside = [bytes](uint32_t mask, uint32_t start) {
+        return !mask || start + 16u * std::countr_zero(mask) >= bytes;
+    };
+    if (!draw) { return outside(b.ssbo_mask[5], kStorageBase[5]) && outside(b.ubo_mask[5], 0x210); }
+    if (bytes > 0x640 && draw->kind >= asagiri_vk::kDrawKindBaseVertex && draw->base_vertex) { return false; }
+    if (bytes > 0x644 && asagiri_vk::instanced(*draw) && draw->base_instance) { return false; }
+    for (unsigned i = 0; i < 5; ++i) {
+        if (!outside(b.ssbo_mask[i], kStorageBase[i])) { return false; }
+    }
+    return true;
+}
+
 void driver_constants(const State& state, const asagiri_op::Draw* draw, void* base, uint32_t size) {
     auto write = [&](uint32_t offset, uint32_t value) {
         if (offset + 4 <= size) { std::memcpy(static_cast<uint8_t*>(base) + offset, &value, 4); }
@@ -367,9 +386,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         return true;
     };
     auto zero = [&](uint32_t bytes, VkDescriptorBufferInfo& out) {
-        if (bytes <= 65504 && vk_->createBuffer) {
+        if (bytes <= kConstVertexOffset - kConstZeroOffset && vk_->createBuffer) {
             if (!ensure_constants(error)) { return false; }
-            out = {constants_buffer(), 0, bytes};
+            out = {constants_buffer(), kConstZeroOffset, bytes};
             return true;
         }
         if (batch.zero_cb.size < bytes && !allocate(std::max(2048u, bytes), batch.zero_cb)) { return false; }
@@ -378,13 +397,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     const auto base_v = draw && draw->kind >= asagiri_vk::kDrawKindBaseVertex ? draw->base_vertex : 0u;
     const auto base_i = draw && asagiri_vk::instanced(*draw) ? draw->base_instance : 0u;
-    auto zero_driver = [&] {
-        const auto& b = state.bindings;
-        if (!draw) { return !b.ssbo_mask[5] && !b.ubo_mask[5]; }
-        if (base_v || base_i) { return false; }
-        for (unsigned i = 0; i < 5; ++i) { if (b.ssbo_mask[i]) { return false; } }
-        return true;
-    };
     auto bank_span = [&](uint32_t bank) -> Span {
         if (bank == 1 && program.stage_cb_offset[stage] &&
             program.shader_base <= UINT64_MAX - program.stage_cb_offset[stage]) {
@@ -447,7 +459,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         append_key(dynamic_mask);
         if (meta.uses_bank0) {
             append_key((uint64_t(base_v) << 32) | base_i);
-            append_key(batch.ssbo_bind_rev);
+            append_key(no_gfx_ssbos(b) ? 0ull : batch.ssbo_bind_rev + 1ull);
         }
         if (meta.uses_bank2) { append_key(b.cb2_rev[stage]); }
         if (meta.memo_tex_handles) {
@@ -506,15 +518,20 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         pack(meta.ssbo_mask, b.ssbo[stage]);
         auto& table = persist_stage_memo_[stage];
         if (table.empty()) { table.resize(4096); }
-        const size_t set_idx = hash >> 53;
-        auto* ways = &table[set_idx * 2];
+        const size_t set_idx = hash >> 54;
+        auto* ways = &table[set_idx * 4];
         const auto serial = batch.plan.serial;
         auto live = [serial](const StageMemo& way) {
             return way.id && (way.persist_ok || way.validated_serial == serial);
         };
-        for (unsigned w = 0; w < 2; ++w) {
+        StageMemo* available = nullptr;
+        for (unsigned w = 0; w < 4; ++w) {
             auto& way = ways[w];
-            if (!live(way) || way.hash != hash || way.key_words != words) { continue; }
+            if (!live(way)) {
+                if (!available) { available = &way; }
+                continue;
+            }
+            if (way.hash != hash || way.key_words != words) { continue; }
             const auto& arena = way.persist_ok ? persist_keys_ : transient_keys_;
             if (std::equal(key.begin(), key.begin() + words, arena.keys.begin() + way.key_begin)) {
                 cached = &way;
@@ -523,18 +540,18 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         bool hit = cached != nullptr;
         if (!cached) {
-            if (!live(ways[0])) { cached = &ways[0]; }
-            else if (!live(ways[1])) { cached = &ways[1]; }
-            else {
+            if (batch.plan.profile) { ++batch.prof_m_new; }
+            cached = available;
+            if (!cached) {
                 auto& rr = stage_memo_rr_[stage][set_idx];
                 cached = &ways[rr];
-                rr ^= 1;
+                rr = (rr + 1) & 3;
             }
         } else if (cached->validated_serial != serial) {
-            // SSBO revisions are batch-local. Recheck the zero driver and the program's bank 1.
+            // SSBO revisions are batch-local. Only immutable driver data can cross submissions.
             hit = cached->tex_gen == submit_tex_init_.generation() &&
                   cached->object_notify_gen == batch.object_notify_gen && cached->samples_gen == persist_samples_.gen() &&
-                  cached->bank1 == bank_span(1).address && (!meta.uses_bank0 || zero_driver());
+                  cached->bank1 == bank_span(1).address && (!meta.uses_bank0 || no_gfx_ssbos(state.bindings));
             const auto tpl = cached->template_descriptors.view(persist_memo_descs_);
             const auto refs = std::span(persist_memo_sample_refs_).subspan(cached->sample_begin, cached->sample_count);
             for (const auto& ref : refs) {
@@ -569,6 +586,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 cached->batch_descriptors = pass.descriptors;
                 cached->writes = batch.plan.batch_writes_rev;
             } else {
+                if (batch.plan.profile) { ++batch.prof_m_stale; }
                 cached->persist_ok = false;
                 cached->validated_serial = 0;
                 cached->id = 0;
@@ -649,6 +667,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                     !batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
                     StagingSlice slice;
                     has_host_ubo = true;
+                    if (batch.plan.profile) { batch.prof_m_short_bytes += bytes; }
                     if (!allocate_raw(bytes, slice)) { return false; }
                     bool mapped;
                     if (!asagiri_mem::copy_from_guest(callbacks_, user_, span.address, slice.mapped, span.size, &mapped)) {
@@ -663,13 +682,19 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 }
             } else {
                 StagingSlice slice;
-                if (!bank && zero_driver()) {
+                if (bank != 2 && (bank || driver_zero_in_range(state, draw, bytes))) {
                     if (!zero(bytes, dst.host)) { return false; }
                     continue;
                 }
-                if (!bank && draw && driver_matches(bytes)) {
-                    dst.host = host_info(driver.slice, bytes);
-                    continue;
+                if (!bank && draw) {
+                    if (no_gfx_ssbos(state.bindings) && bytes <= DriverCbPool::kSlotBytes && vk_->createBuffer) {
+                        if (!driver_uniform(base_v, base_i, bytes, dst.host, error)) { return false; }
+                        if (dst.host.buffer) { continue; }
+                    }
+                    if (driver_matches(bytes)) {
+                        dst.host = host_info(driver.slice, bytes);
+                        continue;
+                    }
                 }
                 auto& cb2 = batch.prep_cache.cb2[stage];
                 if (bank == 2 && cb2.slice.valid() && cb2.rev == state.bindings.cb2_rev[stage] &&
@@ -792,26 +817,39 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
         if (dst.device.size && !stage_device(i, dst.device)) { return false; }
     }
-    bool persist = cached && !has_host_ubo && (!meta.uses_tex || meta.memo_tex_handles) &&
-                   next_persist_memo_id_ < kMaxPersistMemoIds;
+    // Count one admission failure per miss. A host copy takes precedence over
+    // the generic staging slice and sample failures below.
+    const bool no_handles = meta.uses_tex && !meta.memo_tex_handles;
+    if (batch.plan.profile) {
+        if (has_host_ubo) { ++batch.prof_m_np_host; }
+        else if (no_handles) { ++batch.prof_m_np_tex; }
+    }
+    // Profiling also classifies transient uploads and private writable fallbacks
+    // that were excluded from the table before this pass.
+    const bool candidate = cached && next_persist_memo_id_ < kMaxPersistMemoIds;
+    bool immutable = !has_host_ubo && !no_handles && (candidate || batch.plan.profile);
     pass.static_dev_overflow = meta.entries.size() > 64;
     // All input descriptors on this stage see bytes from before the draw/dispatch.
     for (size_t i = 0; i < meta.entries.size(); ++i) {
         const auto& entry = meta.entries[i];
         auto span = descs[i].device;
         if (span.valid() && !dynamic(i) && i < 64) { pass.static_dev_mask |= uint64_t{1} << i; }
-        if (persist) {
-            if (entry.kind == ASAGIRI_BINDING_TEX) {
+        if (immutable) {
+            if (entry.kind == ASAGIRI_BINDING_TEX && entry.binding != kArray && !(entry.aux_flags & kSharedBinding)) {
                 const auto& sample = batch.desc_samples[descs[i].sample_index];
                 const auto slot = sample.persist_slot_id;
-                persist = slot < persist_samples_.size() && persist_samples_.at(slot).cross_frame_ok &&
-                          persist_samples_.at(slot).value.persist_stamp == sample.persist_stamp;
-            } else if (descs[i].host.buffer && descs[i].host.buffer != constants_buffer()) {
-                persist = false;
+                immutable = slot < persist_samples_.size() && persist_samples_.at(slot).cross_frame_ok &&
+                            persist_samples_.at(slot).value.persist_stamp == sample.persist_stamp;
+                if (!immutable && batch.plan.profile) { ++batch.prof_m_np_tex; }
+            } else if (descs[i].host.buffer && descs[i].host.buffer != constants_buffer() &&
+                       descs[i].host.buffer != driver_cb_pool_.buffer) {
+                if (batch.plan.profile) { ++batch.prof_m_np_slice; }
+                immutable = false;
             } else if (entry.kind == ASAGIRI_BINDING_CB && span.valid() &&
                        ((span.address & 255) || span.size < entry.source_offset)) {
                 // An owned short/unaligned UBO can become a host copy in the next batch.
-                persist = false;
+                if (batch.plan.profile) { ++batch.prof_m_np_host; }
+                immutable = false;
             }
         }
         if (entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
@@ -829,6 +867,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (!batch.plan.write(span, error)) { return false; }
         }
     }
+    const bool persist = candidate && immutable;
     auto& arena = persist ? persist_keys_ : transient_keys_;
     const auto span_count = rollback.spans.size() - rollback.begin;
     if (cached && batch.transient_memo_id != UINT32_MAX && arena.keys.size() <= UINT32_MAX - words &&
@@ -994,8 +1033,8 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
             auto& info = tmpl ? slots[n].buffer : local_bufs[n];
             info = binding.host;
             if (e.kind == ASAGIRI_BINDING_AUX) {
-                if (e.binding == kRs) { info = {constants_buffer(), 65536, 32}; }
-                if (e.binding == kSmap) { info = {constants_buffer(), 65792, 256}; }
+                if (e.binding == kRs) { info = {constants_buffer(), kConstRsOffset, 32}; }
+                if (e.binding == kSmap) { info = {constants_buffer(), kConstSmapOffset, 256}; }
             }
             const auto ds = meta.dynamic_cb_slot[i];
             const bool resolved = ds != UINT8_MAX && stage.dyn_cb[ds].valid();

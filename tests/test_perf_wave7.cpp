@@ -19,7 +19,7 @@ void check(bool ok, const char* why) {
 #version 450
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 color;
-layout(set=1,binding=3) uniform A { vec4 a; };
+layout(set=1,binding=7) uniform A { vec4 a; };
 layout(set=1,binding=5) uniform B { vec4 b; };
 void main() {
     color = b.z == 0.75 && uv.x < 100 ? a : vec4(0,0,1,1);
@@ -33,7 +33,7 @@ constexpr uint32_t kDual[] = {
     0x00000002, 0x00050048, 0x0000000b, 0x00000000, 0x00000023, 0x00000000, 0x00040047, 0x0000000d,
     0x00000021, 0x00000005, 0x00040047, 0x0000000d, 0x00000022, 0x00000001, 0x00040047, 0x0000001b,
     0x0000001e, 0x00000000, 0x00030047, 0x00000027, 0x00000002, 0x00050048, 0x00000027, 0x00000000,
-    0x00000023, 0x00000000, 0x00040047, 0x00000029, 0x00000021, 0x00000003, 0x00040047, 0x00000029,
+    0x00000023, 0x00000000, 0x00040047, 0x00000029, 0x00000021, 0x00000007, 0x00040047, 0x00000029,
     0x00000022, 0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016,
     0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006, 0x00000004, 0x00040020, 0x00000008,
     0x00000003, 0x00000007, 0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00020014, 0x0000000a,
@@ -261,7 +261,7 @@ void dynamic_ubo(bool templates) {
     list.resize(list.size() - 14);
     list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 1, 2, 0, sentinel, 0, 16, 0});
     for (auto address : {red, green}) {
-        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 1, 0, 0, address, 0, 16, 0});
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 1, 4, 0, address, 0, 16, 0});
         list.insert(list.end(), {kNvnOpSetScissor, 24, 24, 0, 0, address == red ? 0u : kSide / 2, 0, kSide / 2, kSide, 0});
         list.insert(list.end(), indexed.begin(), indexed.end());
     }
@@ -291,6 +291,8 @@ struct PrepareTest {
         Batch b;
         b.plan.serial = 1;
         State state{};
+        // Keep this test on the staging path, including the transient memo arena.
+        state.bindings.set_buffer(1, 0, 0, 0x1000, 256);
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
@@ -324,11 +326,11 @@ struct PrepareTest {
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         // Find two draw bases in one set without assuming a particular hash value.
         auto& table = backend.persist_stage_memo_[0];
-        check(table.size() == 4096, "two ways per set");
+        check(table.size() == 4096, "four ways per set");
         bool collided = false;
         for (uint32_t base = 10; base < 2059 && !collided; ++base) {
             const auto fresh = issue(base);
-            for (size_t i = 0; i < table.size(); i += 2) {
+            for (size_t i = 0; i < table.size(); i += 4) {
                 const auto& a = table[i];
                 const auto& other = table[i + 1];
                 if (!a.id || other.id != fresh) { continue; }

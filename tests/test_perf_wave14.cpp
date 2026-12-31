@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright 2026 the NXAevora contributors
+#include "backend.h"
+#include "record_counts.h"
+#include "textured_fixture.h"
+
+#include <cstdlib>
+
+const asagiri_res::Backend& asagiri_test_backend(asagiri*);
+const asagiri_res::Profile* asagiri_test_profile(asagiri*);
+
+namespace asagiri_res {
+namespace {
+// Synthetic FS. Generate with glslangValidator -V -Os -g0 and validate with spirv-val.
+#if 0
+#version 450
+layout(set=1, binding=0) uniform CB0 {
+    layout(offset=1296) uvec3 storage;
+    layout(offset=1600) uvec2 bases;
+};
+layout(location=0) in vec2 uv;
+layout(location=0) out vec4 color;
+void main() {
+    if (uv.x > 10.0) discard;
+    color = vec4(bases, storage.z, 255.0) / 255.0;
+}
+#endif
+constexpr uint32_t kDriverFragment[] = {
+    0x07230203, 0x00010000, 0x0008000b, 0x00000032, 0x00000000, 0x00020011, 0x00000001, 0x0006000b, 0x00000001,
+    0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0007000f, 0x00000004,
+    0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x00000017, 0x00030010, 0x00000004, 0x00000007, 0x00040047,
+    0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x00000017, 0x0000001e, 0x00000000, 0x00030047, 0x0000001a,
+    0x00000002, 0x00050048, 0x0000001a, 0x00000000, 0x00000023, 0x00000510, 0x00050048, 0x0000001a, 0x00000001,
+    0x00000023, 0x00000640, 0x00040047, 0x0000001c, 0x00000021, 0x00000000, 0x00040047, 0x0000001c, 0x00000022,
+    0x00000001, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002, 0x00030016, 0x00000006, 0x00000020,
+    0x00040017, 0x00000007, 0x00000006, 0x00000002, 0x00040020, 0x00000008, 0x00000001, 0x00000007, 0x0004003b,
+    0x00000008, 0x00000009, 0x00000001, 0x00040015, 0x0000000a, 0x00000020, 0x00000000, 0x0004002b, 0x0000000a,
+    0x0000000b, 0x00000000, 0x00040020, 0x0000000c, 0x00000001, 0x00000006, 0x0004002b, 0x00000006, 0x0000000f,
+    0x41200000, 0x00020014, 0x00000010, 0x00040017, 0x00000015, 0x00000006, 0x00000004, 0x00040020, 0x00000016,
+    0x00000003, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000003, 0x00040017, 0x00000018, 0x0000000a,
+    0x00000003, 0x00040017, 0x00000019, 0x0000000a, 0x00000002, 0x0004001e, 0x0000001a, 0x00000018, 0x00000019,
+    0x00040020, 0x0000001b, 0x00000002, 0x0000001a, 0x0004003b, 0x0000001b, 0x0000001c, 0x00000002, 0x00040015,
+    0x0000001d, 0x00000020, 0x00000001, 0x0004002b, 0x0000001d, 0x0000001e, 0x00000001, 0x00040020, 0x0000001f,
+    0x00000002, 0x00000019, 0x0004002b, 0x0000001d, 0x00000023, 0x00000000, 0x0004002b, 0x0000000a, 0x00000024,
+    0x00000002, 0x00040020, 0x00000025, 0x00000002, 0x0000000a, 0x0004002b, 0x00000006, 0x00000029, 0x437f0000,
+    0x0004002b, 0x00000006, 0x00000030, 0x3b808081, 0x0007002c, 0x00000015, 0x00000031, 0x00000030, 0x00000030,
+    0x00000030, 0x00000030, 0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
+    0x00050041, 0x0000000c, 0x0000000d, 0x00000009, 0x0000000b, 0x0004003d, 0x00000006, 0x0000000e, 0x0000000d,
+    0x000500ba, 0x00000010, 0x00000011, 0x0000000e, 0x0000000f, 0x000300f7, 0x00000013, 0x00000000, 0x000400fa,
+    0x00000011, 0x00000012, 0x00000013, 0x000200f8, 0x00000012, 0x000100fc, 0x000200f8, 0x00000013, 0x00050041,
+    0x0000001f, 0x00000020, 0x0000001c, 0x0000001e, 0x0004003d, 0x00000019, 0x00000021, 0x00000020, 0x00040070,
+    0x00000007, 0x00000022, 0x00000021, 0x00060041, 0x00000025, 0x00000026, 0x0000001c, 0x00000023, 0x00000024,
+    0x0004003d, 0x0000000a, 0x00000027, 0x00000026, 0x00040070, 0x00000006, 0x00000028, 0x00000027, 0x00050051,
+    0x00000006, 0x0000002a, 0x00000022, 0x00000000, 0x00050051, 0x00000006, 0x0000002b, 0x00000022, 0x00000001,
+    0x00070050, 0x00000015, 0x0000002c, 0x0000002a, 0x0000002b, 0x00000028, 0x00000029, 0x00050085, 0x00000015,
+    0x0000002e, 0x0000002c, 0x00000031, 0x0003003e, 0x00000017, 0x0000002e, 0x000100fd, 0x00010038,
+};
+
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave14: %s\n", why); std::abort(); }
+}
+
+void init(Fixture& f) {
+    check(f.init(), "fixture");
+    setup(f);
+    observe(f.instance);
+    for (auto addr : {kVertices, kIndices, kUniform, kStorage}) { f.memory[addr].resize(4096); }
+    std::memcpy(f.memory[kUniform].data() + 256, f.memory.at(kUniform + 256).data(), 16);
+    f.memory.erase(kUniform + 256);
+}
+
+void submit(Fixture& f, const Words& list) {
+    counts = {};
+    check(f.submit(list, kTarget), "submit");
+    asagiri_test_wait_retired(f.instance);
+}
+
+void warm(Fixture& f, const Words& list) {
+    for (unsigned i = 0; i < 3; ++i) { submit(f, list); }
+}
+
+void hits(Fixture& f, const Words& list, unsigned draws = 1) {
+    const auto& p = *asagiri_test_profile(f.instance);
+    const auto miss = p.memo_miss.load(), hit = p.memo_hit.load(), sets = p.rec_set_hit.load();
+    const auto first = p.miss_first_use.load(), updates = p.vk_updates.load();
+    submit(f, list);
+    check(p.memo_hit == hit + 2 * draws && p.memo_miss == miss, "both stages hit persistent memo");
+    check(p.rec_set_hit == sets + 2 * draws && p.miss_first_use == first, "both stages hit warmed slot");
+    check(p.vk_updates == updates && !counts.update, "no descriptor updates");
+}
+
+asagiri_vk::StageBindingMeta metadata(Fixture& f, uint32_t stage) {
+    asagiri_vk::ShaderCache cache;
+    asagiri_vk::ShaderSnapshot snapshot;
+    asagiri_callbacks cb{};
+    cb.shader_get = [](void* data, uint64_t, uint64_t, uint32_t s, asagiri_shader* out) {
+        *out = static_cast<Fixture*>(data)->shaders.at(s);
+        return ASAGIRI_RESULT_OK;
+    };
+    std::string error;
+    auto shader = cache.capture({kProgram, 1, stage, 1}, cb, &f, snapshot, error);
+    check(bool(shader), "capture");
+    return shader->bindings;
+}
+
+void move_binding(Words& code, uint32_t from, uint32_t to) {
+    for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+        if (code[i] == ((4u << 16) | 71) && code[i + 2] == 33 && code[i + 3] == from) {
+            code[i + 3] = to; // OpDecorate Binding
+            return;
+        }
+    }
+    check(false, "fixture binding");
+}
+} // namespace
+
+struct Wave14Test {
+    static const StageMemo& current(const Backend& b, unsigned stage) {
+        const auto& table = b.persist_stage_memo_[stage];
+        auto it = std::find_if(table.begin(), table.end(), [&](const StageMemo& m) {
+            return m.persist_ok && m.validated_serial == b.serial;
+        });
+        check(it != table.end(), "persistent stage");
+        return *it;
+    }
+
+    static void uniforms() {
+        Fixture f;
+        init(f);
+        Bindings<6> layout{};
+        layout.header = kVs.header;
+        layout.header.entry_count = 6;
+        constexpr uint32_t banks[] = {7, 4, 9, 3, 6, 5};
+        for (unsigned i = 0; i < 6; ++i) {
+            auto& e = layout.entries[i];
+            e = kVs.entries[0];
+            e.binding = e.source_bank = banks[i];
+        }
+        Words code(std::begin(kQuadVertex), std::end(kQuadVertex));
+        move_binding(code, 3, 9);
+        f.shaders[0] = {sizeof(asagiri_shader), kVersion, code.data(), code.size(), &layout, sizeof(layout)};
+        const auto meta = metadata(f, 0);
+        check(meta.dyn_cb_count == 4 && meta.static_ubo_mask == 3, "T1 only CB3 and CB4 are static");
+        constexpr uint32_t expected[] = {5, 6, 7, 9};
+        for (unsigned i = 0; i < 4; ++i) {
+            check(meta.entries[meta.dyn_cb_entries[i]].binding == expected[i], "T1 dynamic offset order");
+        }
+
+        auto commands = [](uint32_t mode, uint32_t cb3 = kUniform) {
+            auto list = draw(mode, kFloat);
+            for (size_t i = 0; i < list.size(); i += 4 + list[i + 1] / 4) {
+                if (list[i] == kNvnOpBindBuffer && !list[i + 4]) { list[i + 6] = 6; } // CB9
+            }
+            for (uint32_t slot = 0; slot < 5; ++slot) {
+                list.insert(list.begin(), {kNvnOpBindBuffer, 32, 32, 0, 0, 0, slot, 0, slot ? kUniform : cb3, 0, 16, 0});
+            }
+            return list;
+        };
+        const auto a = commands(0), b = commands(1);
+        warm(f, a);
+        auto pair = a;
+        pair.insert(pair.end(), b.begin(), b.end());
+        hits(f, pair, 2);
+        check(verify(f, 1), "T1 CB9 rotates within frame");
+        hits(f, a);
+        check(verify(f, 0), "T1 CB9 rotates across frames");
+        hits(f, b);
+        check(verify(f, 1), "T1 CB9 returns to second offset");
+
+        // T4. Collide in the top 11 bits so a 2048-set two-way table would also thrash.
+        const auto& backend = asagiri_test_backend(f.instance);
+        const auto& memo = current(backend, 0);
+        const auto* key = backend.persist_keys_.keys.data() + memo.key_begin;
+        check(memo.key_words == 6 && key[2] == kUniform, "T4 static CB3 key");
+        std::vector<uint32_t> ring{kUniform};
+        for (uint32_t addr = 0x800000; ring.size() < 3 && addr < 0x40000000; addr += 4096) {
+            uint64_t hash = 0;
+            for (unsigned i = 0; i < memo.key_words; ++i) {
+                hash = (hash ^ (i == 2 ? addr : key[i])) * 0x9e3779b185ebca87ull;
+            }
+            if ((hash >> 53) != (memo.hash >> 53)) { continue; }
+            f.memory[addr] = f.memory[kUniform];
+            ring.push_back(addr);
+        }
+        check(ring.size() == 3, "T4 find three colliding keys");
+        for (auto addr : ring) { submit(f, commands(0, addr)); }
+        for (auto addr : ring) {
+            hits(f, commands(0, addr));
+            check(verify(f, 0), "T4 rotating static ring");
+        }
+    }
+
+    static void textures() {
+        Fixture f;
+        init(f);
+        Bindings<27> layout{};
+        layout.header = kFs.header;
+        layout.header.entry_count = 27;
+        layout.entries[0] = kFs.entries[0];
+        for (unsigned i = 0; i < 24; ++i) {
+            auto& e = layout.entries[i + 1];
+            e = kFs.entries[1];
+            e.binding += i;
+            e.source_offset += 2 * i;
+        }
+        layout.entries[25] = kFs.entries[2];
+        layout.entries[26] = kFs.entries[3];
+        Words code(std::begin(kQuadFragment), std::end(kQuadFragment));
+        move_binding(code, 34, 57); // Sample the 24th texture.
+        f.shaders[1] = {sizeof(asagiri_shader), kVersion, code.data(), code.size(), &layout, sizeof(layout)};
+        const auto meta = metadata(f, 1);
+        check(meta.memo_tex_handles && meta.memo_tex_count == 24 && !meta.uses_bank2, "T2 memoize all 24 handles");
+
+        auto& table = f.memory[kTexTable];
+        f.pools[kTexPool].entry_count = 3;
+        f.pools[kTexPool].byte_size = 96;
+        table.resize(96);
+        std::memcpy(table.data() + 64, table.data() + 32, 32);
+        constexpr uint32_t alt = kTexture + 4096;
+        constexpr Pixel gold{241, 204, 27, 255};
+        f.memory[alt] = f.memory[kTexture];
+        std::memcpy(f.memory[alt].data(), gold.data(), 4);
+        std::memcpy(table.data() + 68, &alt, 4);
+        auto commands = [](unsigned changed) {
+            auto list = draw(0, kFloat);
+            for (unsigned i = 1; i < 24; ++i) {
+                const auto handle = (1u << 20) | (i == changed ? 2u : 1u);
+                list.insert(list.begin(), {kNvnOpBindTexture, 24, 24, 0, 1, i, handle, 0, 0, 0});
+            }
+            return list;
+        };
+        const auto list = commands(0);
+        warm(f, list);
+        hits(f, list);
+        check(verify(f, 0), "T2 original texture");
+        const auto& p = *asagiri_test_profile(f.instance);
+        for (unsigned i = 16; i < 24; ++i) {
+            const auto miss = p.memo_miss.load();
+            submit(f, commands(i));
+            check(p.memo_miss == miss + 1, "T2 high handle invalidates only FS");
+        }
+        check(!std::memcmp(f.pixels.data(), gold.data(), 4), "T2 changed texture 24");
+        const auto miss = p.memo_miss.load();
+        const auto stale = p.m_stale.load();
+        std::memcpy(table.data() + 68, &kTexture, 4); // silent TIC write
+        submit(f, commands(23));
+        check(p.memo_miss == miss + 1 && p.m_stale == stale + 1 && verify(f, 0), "T2 revalidate high TIC bytes");
+    }
+
+    static void driver() {
+        Fixture f;
+        init(f);
+        // Keep the fixture quad but permit any base instance (make base == 7 compare base to itself).
+        Words code(std::begin(kQuadVertex), std::end(kQuadVertex));
+        for (size_t i = 5; i < code.size(); i += code[i] >> 16) {
+            if (code[i] == ((5u << 16) | 170) && code[i + 4] == 0x3d) { code[i + 4] = code[i + 3]; }
+        }
+        f.shaders[0].spirv_words = code.data();
+        auto* vertices = f.memory[kVertices].data();
+        std::memcpy(vertices + 7 * 8, vertices + 8, 4 * 8);
+        Bindings<1> fs{kFs.header, {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 1616, 0, 0}}};
+        fs.header.entry_count = 1;
+        f.shaders[1] = {sizeof(asagiri_shader), kVersion, kDriverFragment, std::size(kDriverFragment), &fs, sizeof(fs)};
+        auto commands = [](unsigned base, bool ssbo) {
+            auto list = draw(0, kFloat);
+            for (size_t i = 0; i < list.size(); i += 4 + list[i + 1] / 4) {
+                if (list[i] != kNvnOpBindBuffer) { continue; }
+                if (list[i + 4] == 1 && !ssbo) { list[i + 8] = list[i + 10] = 0; }
+                if (list[i + 4] == 2) { list[i + 10] = 11 * 8; }
+            }
+            list[list.size() - 3] = 7;
+            list[list.size() - 2] = base;
+            return list;
+        };
+        auto pixels = [&](Pixel expected) {
+            check(f.pixels.size() == kSide * kSide * 4, "T3 readback");
+            for (size_t i = 0; i < f.pixels.size(); i += 4) {
+                check(!std::memcmp(f.pixels.data() + i, expected.data(), 4), "T3 shader CB0 bases and SSBO size");
+            }
+        };
+        const auto list = commands(3, false);
+        warm(f, list);
+        pixels({7, 3, 0, 255});
+        const auto& backend = asagiri_test_backend(f.instance);
+        const auto& pool = backend.driver_cb_pool_;
+        const auto info = backend.persist_memo_descs_[current(backend, 1).template_descriptors.begin].host;
+        check(pool.buffer && pool.used_slots == 1 && info.buffer == pool.buffer && !info.offset, "T3 immutable slot");
+        hits(f, list);
+        auto churn = list;
+        churn.insert(churn.begin(), {kNvnOpBindBuffer, 32, 32, 0, 1, 1, 0, 0, kStorage, 0, 16, 0});
+        hits(f, churn); // commands() unbinds the previous SSBO before drawing
+        pixels({7, 3, 0, 255});
+        const auto& p = *asagiri_test_profile(f.instance);
+        const auto slices = p.m_np_slice.load();
+        submit(f, commands(3, true));
+        pixels({7, 3, 16, 255});
+        check(pool.used_slots == 1 && p.m_np_slice == slices + 1, "T3 SSBO requires staging");
+
+        // Pairs [10,264] fill the 255 remaining slots. Instance 4 must fall back.
+        auto fill = commands(10, false);
+        Words op(fill.end() - 14, fill.end());
+        for (unsigned i = 11; i <= 265; ++i) {
+            op[op.size() - 2] = i == 265 ? 4 : i;
+            fill.insert(fill.end(), op.begin(), op.end());
+        }
+        submit(f, fill);
+        pixels({7, 4, 0, 255});
+        check(pool.used_slots == 256 && p.m_np_slice == slices + 2, "T3 overflow requires staging");
+        submit(f, list);
+        pixels({7, 3, 0, 255});
+        check(pool.used_slots == 256 && p.m_np_slice == slices + 2, "T3 first pair survives overflow");
+    }
+
+    static void flushes() {
+        Fixture f;
+        check(f.init(), "T3 flush fixture");
+        auto& vk = f.ctx.vk.loader;
+        static PFN_vkFlushMappedMemoryRanges flush;
+        static unsigned calls;
+        flush = vk.flushMappedMemoryRanges;
+        calls = 0;
+        vk.flushMappedMemoryRanges = [](VkDevice device, uint32_t count, const VkMappedMemoryRange* ranges) {
+            check(count == 1 && !ranges->offset && ranges->size == VK_WHOLE_SIZE, "T3 flush entire mapping");
+            ++calls;
+            return flush(device, count, ranges);
+        };
+        asagiri_objects::Cache objects;
+        Backend b;
+        asagiri_create_info info{};
+        info.host_memory_type_index = f.host_type;
+        info.host_memory_coherent = false;
+        b.init(f.ctx.device, vk, info, objects);
+        std::string error;
+        VkDescriptorBufferInfo first{}, next{};
+        check(b.driver_uniform(7, 3, 1616, first, error) && calls == 2, "T3 zero pool and publish first slot");
+        check(b.driver_uniform(8, 3, 1616, next, error) && calls == 3 && next.offset == 2048, "T3 publish next slot");
+        check(b.driver_uniform(7, 3, 2048, next, error) && calls == 3 && next.offset == first.offset &&
+              next.buffer == first.buffer && next.range == 2048, "T3 immutable slot needs no flush on hit");
+        vk.flushMappedMemoryRanges = flush;
+    }
+
+    static void zeros() {
+        Fixture f;
+        init(f);
+        auto vs = kVs;
+        vs.entries[0].source_offset = 65536; // Short, bound CB3 still needs its original bytes plus padding.
+        f.shaders[0].binding_layout = &vs;
+        Bindings<7> fs{};
+        fs.header = kFs.header;
+        fs.header.entry_count = 7;
+        // All SSBO and draw constants are outside this short CB0. CB1 and CB3 are unbound.
+        fs.entries[0] = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 16, 0, 0};
+        fs.entries[1] = {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 1, 65536, 0, 0};
+        fs.entries[2] = {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 65536, 0, 0};
+        std::copy_n(kFs.entries, 4, fs.entries + 3);
+        f.shaders[1].binding_layout = &fs;
+        f.shaders[1].binding_layout_size = sizeof(fs);
+        warm(f, draw(0, kFloat));
+        check(verify(f, 0), "T3 short CB0 with real SSBO");
+        const auto& profile = *asagiri_test_profile(f.instance);
+        check(profile.m_np_host == 3 && profile.m_short_bytes == 3 * 65536 && profile.m_new >= 3,
+              "T3 short CBs use private padded copies");
+        const auto& backend = asagiri_test_backend(f.instance);
+        const auto first = current(backend, 1).template_descriptors.begin;
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto info = backend.persist_memo_descs_[first + i].host;
+            check(info.buffer && info.buffer == backend.constants_buffer() && !info.offset &&
+                  info.range == (i ? 65536 : 16), "T3 full immutable zero range");
+        }
+    }
+};
+} // namespace asagiri_res
+
+int main() {
+#ifdef _WIN32
+    _putenv_s("ASAGIRI_PROFILE", "1");
+#else
+    setenv("ASAGIRI_PROFILE", "1", 1);
+#endif
+    asagiri_res::Wave14Test::uniforms();
+    asagiri_res::Wave14Test::textures();
+    asagiri_res::Wave14Test::driver();
+    asagiri_res::Wave14Test::zeros();
+    asagiri_res::Wave14Test::flushes();
+}

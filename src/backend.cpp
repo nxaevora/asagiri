@@ -29,6 +29,11 @@ bool fail(std::string& error, const char* reason) {
 } // namespace
 
 Backend::~Backend() {
+    if (driver_cb_pool_.buffer) {
+        vk_->unmapMemory(device_, driver_cb_pool_.memory);
+        vk_->destroyBuffer(device_, driver_cb_pool_.buffer, nullptr);
+        memory_.free_host_dedicated(driver_cb_pool_.memory);
+    }
     if (auto buffer = constants_.load(std::memory_order_relaxed)) { vk_->destroyBuffer(device_, buffer, nullptr); }
     if (constants_memory_) { memory_.free_host_dedicated(constants_memory_); }
     pipelines_.reset();
@@ -452,52 +457,109 @@ bool Backend::prepare_draw(Batch& batch, QueueState& candidate, Work& work, cons
     return true;
 }
 
-// All offsets satisfy the maximum Vulkan uniform buffer alignment. No submission rewrites this storage.
+bool Backend::map_constants(VkDeviceSize size, VkBufferUsageFlags usage, VkBuffer& buffer,
+                            VkDeviceMemory& memory, uint8_t*& bytes, std::string& error) {
+    VkBufferCreateInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    info.size = size;
+    info.usage = usage;
+    VkBuffer handle{};
+    if (vk_->createBuffer(device_, &info, nullptr, &handle) != VK_SUCCESS) {
+        return fail(error, "constant buffer creation failed");
+    }
+    VkMemoryRequirements req{};
+    vk_->getBufferMemoryRequirements(device_, handle, &req);
+    VkDeviceMemory allocation{};
+    void* ptr = nullptr;
+    if (!memory_.allocate_host_dedicated(req, allocation, error) ||
+        vk_->bindBufferMemory(device_, handle, allocation, 0) != VK_SUCCESS ||
+        vk_->mapMemory(device_, allocation, 0, VK_WHOLE_SIZE, 0, &ptr) != VK_SUCCESS) {
+        vk_->destroyBuffer(device_, handle, nullptr);
+        if (allocation) { memory_.free_host_dedicated(allocation); }
+        return fail(error, "constant buffer initialization failed");
+    }
+    buffer = handle;
+    memory = allocation;
+    bytes = static_cast<uint8_t*>(ptr);
+    std::memset(bytes, 0, size);
+    return true;
+}
+
+bool Backend::flush_constants(VkDeviceMemory memory) const {
+    if (memory_.host_coherent()) { return true; }
+    // The whole dedicated mapping is valid regardless of nonCoherentAtomSize.
+    VkMappedMemoryRange range{};
+    range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+    range.memory = memory;
+    range.size = VK_WHOLE_SIZE;
+    return vk_->flushMappedMemoryRanges(device_, 1, &range) == VK_SUCCESS;
+}
+
 bool Backend::init_constants(std::string& error) {
     if (constants_buffer()) { return true; }
     std::lock_guard lock(constants_mutex_);
     if (constants_.load(std::memory_order_relaxed)) { return true; }
-    VkBufferCreateInfo info{};
-    info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    info.size = 66560;
-    info.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
     VkBuffer buffer{};
-    if (vk_->createBuffer(device_, &info, nullptr, &buffer) != VK_SUCCESS) {
-        return fail(error, "constant buffer creation failed");
-    }
-    VkMemoryRequirements req{};
-    vk_->getBufferMemoryRequirements(device_, buffer, &req);
     VkDeviceMemory memory{};
-    void* ptr = nullptr;
-    bool ok = memory_.allocate_host_dedicated(req, memory, error) &&
-              vk_->bindBufferMemory(device_, buffer, memory, 0) == VK_SUCCESS &&
-              vk_->mapMemory(device_, memory, 0, VK_WHOLE_SIZE, 0, &ptr) == VK_SUCCESS;
-    if (ok) {
-        auto* bytes = static_cast<uint8_t*>(ptr);
-        std::memset(bytes, 0, info.size);
-        constexpr uint32_t vertex[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
-        constexpr float rs[] = {1.f, 1.f, 1.f, 0.f};
-        std::memcpy(bytes + 65504, vertex, sizeof(vertex));
-        std::memcpy(bytes + 65536, rs, sizeof(rs));
-        std::memset(bytes + 65792, 0xff, 64);
-        bytes[66304] = 1;
-        if (!memory_.host_coherent()) {
-            VkMappedMemoryRange range{};
-            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.memory = memory;
-            range.size = VK_WHOLE_SIZE;
-            ok = vk_->flushMappedMemoryRanges(device_, 1, &range) == VK_SUCCESS;
-        }
-        vk_->unmapMemory(device_, memory);
-    }
+    uint8_t* bytes;
+    constexpr auto usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (!map_constants(kConstTotalBytes, usage, buffer, memory, bytes, error)) { return false; }
+    constexpr uint32_t vertex[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
+    constexpr float rs[] = {1.f, 1.f, 1.f, 0.f};
+    std::memcpy(bytes + kConstVertexOffset, vertex, sizeof(vertex));
+    std::memcpy(bytes + kConstRsOffset, rs, sizeof(rs));
+    std::memset(bytes + kConstSmapOffset, 0xff, 64);
+    bytes[kConstScaleSignedOffset] = 1;
+    const bool ok = flush_constants(memory);
+    vk_->unmapMemory(device_, memory);
     if (!ok) {
         vk_->destroyBuffer(device_, buffer, nullptr);
-        if (memory) { memory_.free_host_dedicated(memory); }
+        memory_.free_host_dedicated(memory);
         return fail(error, "constant buffer initialization failed");
     }
     constants_memory_ = memory;
     constants_.store(buffer, std::memory_order_release);
+    return true;
+}
+
+bool Backend::driver_uniform(uint32_t base_v, uint32_t base_i, uint32_t bytes,
+                             VkDescriptorBufferInfo& out, std::string& error) {
+    auto& pool = driver_cb_pool_;
+    if (!pool.buffer) {
+        if (!map_constants(pool.kMaxSlots * pool.kSlotBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                           pool.buffer, pool.memory, pool.mapped, error)) { return false; }
+        if (!flush_constants(pool.memory)) {
+            vk_->unmapMemory(device_, pool.memory);
+            vk_->destroyBuffer(device_, pool.buffer, nullptr);
+            memory_.free_host_dedicated(pool.memory);
+            pool.buffer = VK_NULL_HANDLE;
+            pool.memory = VK_NULL_HANDLE;
+            pool.mapped = nullptr;
+            return fail(error, "driver buffer initialization failed");
+        }
+    }
+    const auto key = (uint64_t(base_v) << 32) | base_i;
+    size_t i = (key * 0x9e3779b185ebca87ull) >> 55;
+    while (pool.lookup[i]) {
+        const auto slot = pool.lookup[i] - 1;
+        if (pool.keys[slot] == key) {
+            out = {pool.buffer, slot * pool.kSlotBytes, bytes};
+            return true;
+        }
+        i = (i + 1) % std::size(pool.lookup);
+    }
+    if (pool.used_slots == pool.kMaxSlots) {
+        out = {}; // The caller can still use ordinary per-batch staging.
+        return true;
+    }
+    const auto offset = pool.used_slots * pool.kSlotBytes;
+    std::memcpy(pool.mapped + offset + 0x640, &base_v, sizeof(base_v));
+    std::memcpy(pool.mapped + offset + 0x644, &base_i, sizeof(base_i));
+    if (!flush_constants(pool.memory)) { return fail(error, "driver buffer flush failed"); }
+    pool.keys[pool.used_slots] = key;
+    pool.lookup[i] = ++pool.used_slots;
+    out = {pool.buffer, offset, bytes};
     return true;
 }
 
@@ -521,6 +583,12 @@ Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDevic
 void Batch::flush_profile_ticks() const {
     auto& p = *plan.profile;
     p.decode.fetch_add(prof_decode_ticks, std::memory_order_relaxed);
+    p.m_new.fetch_add(prof_m_new, std::memory_order_relaxed);
+    p.m_stale.fetch_add(prof_m_stale, std::memory_order_relaxed);
+    p.m_np_host.fetch_add(prof_m_np_host, std::memory_order_relaxed);
+    p.m_np_slice.fetch_add(prof_m_np_slice, std::memory_order_relaxed);
+    p.m_np_tex.fetch_add(prof_m_np_tex, std::memory_order_relaxed);
+    p.m_short_bytes.fetch_add(prof_m_short_bytes, std::memory_order_relaxed);
     p.prep_stage.fetch_add(prof_prep_stage_ticks, std::memory_order_relaxed);
     p.stage_hit.fetch_add(prof_stage_hit_ticks, std::memory_order_relaxed);
     p.stage_miss.fetch_add(prof_prep_stage_ticks - prof_stage_hit_ticks, std::memory_order_relaxed);
@@ -542,7 +610,8 @@ void Batch::flush_profile_ticks() const {
     p.hash_wait.fetch_add(plan.prof_hash_wait_ticks, std::memory_order_relaxed);
 }
 
-void Backend::clear_memo() noexcept {
+void Backend::clear_memo(Profile* profile) noexcept {
+    if (profile) { profile->m_clears.fetch_add(1, std::memory_order_relaxed); }
     for (auto& table : persist_stage_memo_) { table.clear(); }
     std::memset(stage_memo_rr_, 0, sizeof(stage_memo_rr_));
     persist_keys_.clear();
@@ -555,16 +624,16 @@ void Backend::clear_memo() noexcept {
 
 void Backend::begin_prepare(Batch& batch) noexcept {
     // Never recycle an ID in a batch. Use transient IDs until the next submission boundary.
-    if (next_persist_memo_id_ >= kMaxPersistMemoIds) { clear_memo(); }
+    if (next_persist_memo_id_ >= kMaxPersistMemoIds) { clear_memo(batch.plan.profile); }
     transient_keys_.clear();
     batch.persist_memo_gen = persist_memo_gen_;
     batch.object_notify_gen = object_notify_gen_.load(std::memory_order_acquire);
 }
 
-void Backend::rollback_textures() noexcept {
+void Backend::rollback_textures(Profile* profile) noexcept {
     submit_tex_init_.finish(false);
     persist_samples_.clear();
-    clear_memo();
+    clear_memo(profile);
 }
 
 void Batch::reset() noexcept {
@@ -622,6 +691,8 @@ void Batch::reset() noexcept {
     prof_draws = prof_xfb_draws = 0;
     prof_set_hit = prof_set_miss = 0;
     prof_memo_hit = prof_memo_miss = 0;
+    prof_m_new = prof_m_stale = prof_m_short_bytes = 0;
+    prof_m_np_host = prof_m_np_slice = prof_m_np_tex = 0;
     ++render_rev;
     error.clear();
 }

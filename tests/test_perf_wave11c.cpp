@@ -88,12 +88,13 @@ struct PrepareTest {
             meta.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0}};
         };
         setup_driver();
+        state.bindings.set_buffer(1, 0, 0, kBank, 256);
         d.kind = asagiri_vk::kDrawKindBaseVertex;
         // Cancel the packed draw base with the next word. Distinct keys then have identical full hashes.
         constexpr uint64_t factor = 0x9e3779b185ebca87ull;
         auto collide = [&](uint32_t base) {
             d.base_vertex = base;
-            b.ssbo_bind_rev = (kProgram * factor * factor ^ (uint64_t(base) << 32)) * factor;
+            b.ssbo_bind_rev = (kProgram * factor * factor ^ (uint64_t(base) << 32)) * factor - 1;
             return issue().memo_id;
         };
         const auto first = collide(1);
@@ -105,10 +106,14 @@ struct PrepareTest {
               table[0].key_words == 4 && table[1].key_begin == 4 && backend.transient_keys_.keys.size() == 8,
               "T7 compact arena");
         const auto third = collide(3);
-        check(third != first && third != second && collide(2) == second && collide(1) != first &&
-              collide(3) == third, "T7 round-robin eviction");
+        const auto fourth = collide(4);
+        check(third != first && third != second && fourth != third && collide(1) == first &&
+              collide(2) == second && collide(3) == third && collide(4) == fourth, "T7 all four ways resident");
+        const auto fifth = collide(5);
+        check(collide(2) == second && collide(1) != first && collide(3) == third && collide(5) == fifth,
+              "T7 round-robin eviction");
         --table[0].key_words;
-        check(collide(3) != third, "T7 key length mismatch");
+        check(collide(5) != fifth, "T7 key length mismatch");
         const auto cap = backend.transient_keys_.keys.capacity();
         const auto epoch = b.stage_memo_epoch;
         backend.staging.discard_submission(1);

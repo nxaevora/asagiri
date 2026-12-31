@@ -268,15 +268,19 @@ struct PrepareTest {
         check(issue()[0].host.offset == offset, "reuse across draws");
         draw.kind = asagiri_vk::kDrawKindBaseVertex;
         draw.base_vertex = 1;
-        const auto private_offset = issue()[0].host.offset;
-        check(private_offset != offset && issue()[0].host.offset == private_offset, "reuse private constants");
+        const auto bases = issue()[0].host;
+        const auto reused = issue()[0].host;
+        check(bases.buffer && bases.buffer != backend.constants_buffer() && reused.buffer == bases.buffer &&
+              reused.offset == bases.offset, "reuse immutable driver constants");
         draw.kind = asagiri_vk::kDrawKindArrays;
         draw.base_instance = 9;
         check(issue()[0].host.offset == offset, "ignore unused draw fields");
         draw.base_vertex = 0;
         state.bindings.ssbo_mask[3] = 1;
-        const auto other = issue()[0].host.offset;
-        check(other != offset && other != private_offset, "other stage storage binding requires constants");
+        const auto storage = issue()[0].host;
+        const auto other = storage.offset;
+        check(storage.buffer && storage.buffer != backend.constants_buffer() && storage.buffer != bases.buffer,
+              "other stage storage binding requires private constants");
         state.bindings.ssbo[3][0].addr += 256;
         check(issue()[0].host.offset != other, "active storage address changes driver constants");
         shader->bindings.entries[0].source_bank = 2;

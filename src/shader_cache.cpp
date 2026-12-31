@@ -180,10 +180,17 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
                 indices[count++] = uint8_t(i);
             }
         }
-        std::sort(indices, indices + count, [&](auto a, auto b) {
+        meta.dyn_cb_count = uint8_t(std::min(count, kMaxDynamicCb));
+        if (count > kMaxDynamicCb) {
+            // Favor rotating per-draw banks over scene globals. CB bindings are unique.
+            constexpr uint8_t rank[] = {14, 13, 2, 1, 3, 4, 0, 5, 6, 7, 8, 9, 10, 11, 12}; // CB3..17
+            std::nth_element(indices, indices + kMaxDynamicCb, indices + count, [&](auto a, auto b) {
+                return rank[meta.entries[a].source_bank - 3] < rank[meta.entries[b].source_bank - 3];
+            });
+        }
+        std::sort(indices, indices + meta.dyn_cb_count, [&](auto a, auto b) {
             return meta.entries[a].binding < meta.entries[b].binding;
         });
-        meta.dyn_cb_count = uint8_t(std::min(count, kMaxDynamicCb));
         for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
             const auto i = indices[d];
             meta.dyn_cb_entries[d] = i;
