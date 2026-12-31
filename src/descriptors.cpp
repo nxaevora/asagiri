@@ -471,14 +471,21 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         hash = (hash ^ value) * 0x9e3779b185ebca87ull;
     };
     StageMemo* cached = nullptr;
-    auto stage_ubo = [&](Span span) {
-        BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ubo_ticks);
-        return buffers.stage(batch.plan, span, "UBO", callbacks_, user_, error);
+    // Attribute the existing stage timer to the descriptor without a second clock pair.
+    auto stage_ubo = [&](Span span, uint8_t d) {
+        const auto before = batch.plan.prof_buffer_stage_ticks;
+        const bool ok = d != UINT8_MAX && pass.dyn_cb[d].valid() ?
+            buffers.stage_binding(batch.plan, batch.staged_ubo[stage][d], span, "UBO", callbacks_, user_, error) :
+            buffers.stage(batch.plan, span, "UBO", callbacks_, user_, error);
+        if (batch.plan.profile) { batch.prof_stage_ubo_ticks += batch.plan.prof_buffer_stage_ticks - before; }
+        return ok;
     };
     auto stage_device = [&](size_t i, Span span) {
-        if (meta.entries[i].kind == ASAGIRI_BINDING_CB) { return stage_ubo(span); }
-        BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ssbo_ticks);
-        return buffers.stage(batch.plan, span, "SSBO", callbacks_, user_, error);
+        if (meta.entries[i].kind == ASAGIRI_BINDING_CB) { return stage_ubo(span, meta.dynamic_cb_slot[i]); }
+        const auto before = batch.plan.prof_buffer_stage_ticks;
+        const bool ok = buffers.stage(batch.plan, span, "SSBO", callbacks_, user_, error);
+        if (batch.plan.profile) { batch.prof_stage_ssbo_ticks += batch.plan.prof_buffer_stage_ticks - before; }
+        return ok;
     };
     auto dynamic = [&](size_t i) {
         return pass.dynamic(meta.dynamic_cb_slot[i]);
@@ -549,7 +556,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         };
         auto reuse = [&](const StageMemo& entry) {
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
-                if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d])) { return false; }
+                if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d], d)) { return false; }
             }
             pass.descriptors = entry.batch_descriptors;
             pass.interface_key = entry.interface_key;

@@ -11,7 +11,7 @@
 
 namespace asagiri_res {
 namespace {
-constexpr uint64_t kRegionSize = 65536;
+constexpr uint64_t kRegionSize = BufferPlan::kRegionBytes;
 constexpr uint64_t kPage = asagiri_mem::kGuestPageBytes;
 constexpr uint64_t kMask = kRegionSize - 1;
 constexpr uint64_t kEmpty = UINT64_MAX;
@@ -375,6 +375,14 @@ const OwnedSpans::Interval* OwnedSpans::covering(uint64_t address, uint64_t size
     return &*it;
 }
 
+size_t PageRunSet::locate(uint64_t page) const {
+    const auto& runs = spans_.entries();
+    if (runs.empty() || page >= runs.back().end) { return runs.size(); }
+    if (page < runs.front().end) { return 0; }
+    return size_t(std::lower_bound(runs.begin(), runs.end(), page,
+                                   [](auto e, uint64_t at) { return e.end <= at; }) - runs.begin());
+}
+
 uint64_t PageRunSet::next_start_after(uint64_t address) const {
     const auto& runs = spans_.entries();
     if (runs.empty() || address >= runs.back().start) { return UINT64_MAX; }
@@ -563,9 +571,14 @@ static bool finish_subpage(StagingRing* staging, BufferPlan& plan, const BufferP
     return true;
 }
 
-bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
-                        std::string& error) {
-    BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+template<class T>
+void BufferCache::defer_check(DeferredChecks<T>& checks, std::type_identity_t<T> item) {
+    auto* full = checks.append(item);
+    if (full && max_threads_ > 1) { queue_job({full, DeferredChecks<T>::kCap}); }
+}
+
+bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
+                             void* user, std::string& error) {
     if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
         error = "invalid device buffer span";
         return false;
@@ -573,20 +586,16 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     const auto end = span.address + span.size;
     const auto page = span.address / kPage;
     const bool single = !plan.has_large_write && span.size <= kPage && page == (end - 1) / kPage;
-    auto& cached = plan.last_staged_page[(page ^ (page >> 6)) & (BufferPlan::kLastStagedPages - 1)];
-    if (single && cached.page == page && cached.write_rev == plan.writes.size()) {
-        if (plan.profile) { ++plan.span_hits; }
-        return true;
-    }
-    const auto hash = (span.address * 0x9e3779b185ebca87ull) ^ (span.size * 0xbf58476d1ce4e5b9ull);
-    const size_t span_idx = hash >> (64 - std::countr_zero(BufferPlan::kStagedSpanSets));
+    const auto span_idx = BufferPlan::span_index(span);
     auto& ways = plan.staged_spans[span_idx];
     auto& victim = plan.staged_spans_rr[span_idx];
-    for (uint8_t i = 0; i < 2; ++i) {
+    // The inline lookup exhausted both ways unless a write intervened.
+    for (uint8_t i = 0; i < 2 && !plan.writes.empty(); ++i) {
         auto& way = ways[i];
         if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
         if (way.writes == plan.batch_writes_rev || !plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
             way.writes = plan.batch_writes_rev;
+            way.write_rev = plan.writes.size();
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
@@ -597,19 +606,19 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     const auto page_end = PageRunSet::page_end(end);
     auto remember = [&](bool covered) {
         // Only a whole CPU page implies a valid backing for every contained span.
-        if (single && (covered || plan.staged_pages.contains_range(page_start, page_end)) &&
-            !plan.owned.overlaps_gpu_written(page_start, kPage)) {
-            cached = {page, plan.writes.size()};
+        if (single && covered) {
+            plan.page_slot(page) = {plan.batch_writes_rev, page, plan.writes.size()};
         }
-        ways[victim] = {span.address, span.size, plan.batch_writes_rev, plan.staged_spans_epoch};
+        ways[victim] = {span.address, span.size, plan.batch_writes_rev, plan.staged_spans_epoch, plan.writes.size()};
         victim ^= 1;
     };
     // Coalesced staged pages can straddle independently allocated buffers.
     // Request a common backing before accepting such a hit.
     const bool same_region = (span.address & ~kMask) == ((end - 1) & ~kMask);
     if (!same_region && !plan.request(span, error)) { return false; }
-    if (!plan.staged_pages.empty() && plan.staged_pages.contains_range(page_start, page_end)) {
-        remember(true);
+    auto pos = plan.staged_pages.locate(page_start);
+    if (plan.staged_pages.run_end(pos, page_start) >= page_end) {
+        remember(single && !plan.owned.overlaps_gpu_written(page_start, kPage));
         return true;
     }
     if (same_region && !plan.request(span, error)) { return false; }
@@ -617,8 +626,12 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     // Keep the interval bordering each gap. Even a disjoint request can
     // share its first or last page with bytes already owned by the GPU.
     const auto& entries = owned.entries();
-    auto next = std::lower_bound(entries.begin(), entries.end(), span.address,
-                                 [](auto e, uint64_t at) { return e.end <= at; });
+    auto next = entries.end();
+    if (!entries.empty() && span.address < entries.back().end) {
+        next = end <= entries.front().start ? entries.begin() :
+            std::lower_bound(entries.begin(), entries.end(), span.address,
+                             [](auto e, uint64_t at) { return e.end <= at; });
+    }
     if (next != entries.end() && next->start <= span.address && next->end >= end) {
         remember(false);
         return true;
@@ -627,15 +640,17 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     // Capture the old digests while testing the clean bits. The guest
     // mapping callback runs without the lock and may return just one page.
     auto* tracked = trust_write_notify_cached_ ? &tracked_scratch_ : nullptr;
-    auto mark_pages = [&](uint64_t address, uint64_t length) {
+    bool whole_page = false;
+    auto mark_pages = [&](uint64_t address, uint64_t length, const uint8_t* deferred = nullptr) {
         BatchTimer defer(plan.profile != nullptr, plan.prof_buf_defer_ticks);
-        plan.staged_pages.insert_run(address, length);
+        plan.staged_pages.insert_gap(pos, address, length);
+        whole_page = true;
+        if (deferred) { defer_pages(plan, address, deferred, length); }
     };
     auto mapped_pages = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         has_data = true;
         if (!tracked) {
-            BatchTimer defer(plan.profile != nullptr, plan.prof_buf_defer_ticks);
-            defer_pages(plan, address, bytes, length);
+            mark_pages(address, length, bytes);
             return true;
         }
         const auto& snapshot = *tracked;
@@ -704,13 +719,10 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         while (cursor < end) {
             const auto page = cursor & ~(kPage - 1);
             const auto n = std::min(end - cursor, kPage - (cursor - page));
-            const bool staged = !plan.staged_pages.empty();
-            if (staged) {
-                if (const auto run_end = plan.staged_pages.run_end(page)) {
-                    has_data = true;
-                    cursor = std::min(end, run_end);
-                    continue;
-                }
+            if (const auto run_end = plan.staged_pages.run_end(pos, page)) {
+                has_data = true;
+                cursor = std::min(end, run_end);
+                continue;
             }
             if (!callbacks.memory_find) {
                 error = "invalid guest buffer read at " + std::to_string(cursor);
@@ -723,8 +735,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 const auto cap = std::min<uint64_t>(cursor < fail_end ? kRegionSize : kUploadBatch, end - cursor);
                 if (cap >= 2 * kPage) {
                     BatchTimer scan(plan.profile != nullptr, plan.prof_buf_defer_ticks);
-                    auto max_end = cursor + cap;
-                    if (staged) { max_end = std::min(max_end, plan.staged_pages.next_start_after(cursor)); }
+                    const auto max_end = std::min(cursor + cap, plan.staged_pages.next_start(pos));
                     if (!written || max_end <= plan.written_pages_min || cursor >= plan.written_pages_max) {
                         length = (max_end - cursor) & ~(kPage - 1);
                     } else {
@@ -808,7 +819,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 // subpage copies execute. Capture that decision at stage time.
                 const bool check_cache = reusable && !plan.restaged_pages.contains(page);
                 if (plan.defer_subpages) {
-                    plan.deferred_subpages.push_back({cursor, bytes, uint32_t(len), reusable, check_cache});
+                    defer_check(plan.deferred_subpages, {cursor, bytes, uint32_t(len), reusable, check_cache});
                 } else {
                     BufferPlan::DeferredSubpage s{cursor, bytes, uint32_t(len), reusable, check_cache};
                     if (reusable) { s.computed = asagiri_mem::hash_bytes_128(bytes, len); }
@@ -834,13 +845,12 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     }
     if (!copy_until(end)) { return false; }
     if (!has_data) { warn_unmapped(span, role, callbacks, user); }
-    remember(false);
+    remember(whole_page);
     return true;
 }
 
 void BufferCache::defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length) {
     plan.deferred_runs.push_back({address, bytes, uint32_t(length / kPage)});
-    plan.staged_pages.insert_run(address, length);
     auto remaining = uint32_t(length / kPage);
     while (remaining) {
         if (!plan.hash_chunk_count || plan.hash_chunks[plan.hash_chunk_count - 1]->count == HashChunk::kCap) {
@@ -861,7 +871,7 @@ void BufferCache::defer_pages(BufferPlan& plan, uint64_t address, const uint8_t*
         chunk.count += take;
         plan.hash_page_total += take;
         remaining -= take;
-        if (chunk.count == HashChunk::kCap && max_threads_ > 1) { queue_job({HashJob::Kind::Pages, &chunk}); }
+        if (chunk.count == HashChunk::kCap && max_threads_ > 1) { queue_job(&chunk); }
     }
 }
 
@@ -902,14 +912,14 @@ void BufferCache::compare_page(HashChunk& chunk, size_t i) const {
 void BufferCache::hash_job(HashJob job) {
     switch (job.kind) {
     case HashJob::Kind::PaddedRange:
-        for (size_t i = job.begin; i < job.end; ++i) {
-            auto& p = job.plan->deferred_padded[i];
+        for (size_t i = 0; i < job.count; ++i) {
+            auto& p = job.padded[i];
             p.computed = asagiri_mem::hash_bytes_128(p.host, p.size);
         }
         break;
     case HashJob::Kind::SubpageRange:
-        for (size_t i = job.begin; i < job.end; ++i) {
-            auto& s = job.plan->deferred_subpages[i];
+        for (size_t i = 0; i < job.count; ++i) {
+            auto& s = job.subpages[i];
             if (s.reusable) { s.computed = asagiri_mem::hash_bytes_128(s.host, s.length); }
         }
         break;
@@ -989,11 +999,11 @@ static void merge_invalidations(std::vector<OwnedSpans::Interval>& dirty) {
     }
 }
 
-static bool invalidated(const std::vector<OwnedSpans::Interval>& dirty, uint64_t page) {
+static bool invalidated(const std::vector<OwnedSpans::Interval>& dirty, uint64_t address, uint64_t length = kPage) {
     if (dirty.empty()) { return false; }
-    const auto it = std::lower_bound(dirty.begin(), dirty.end(), page,
+    const auto it = std::lower_bound(dirty.begin(), dirty.end(), address,
                                      [](auto e, uint64_t at) { return e.end <= at; });
-    return it != dirty.end() && it->start < page + kPage;
+    return it != dirty.end() && it->start < address + length;
 }
 
 bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
@@ -1008,45 +1018,42 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         ~DiscardOnFailure() { if (cache) { cache->drain_hash_workers(true); } }
     } pending{this};
 
-    using Kind = HashJob::Kind;
     const bool profile = plan.profile != nullptr;
     // Full chunks were already published by defer_pages.
     constexpr uint32_t kMinTail = 16;
     if (max_threads_ > 1 && plan.hash_chunk_count) {
         auto& tail = *plan.hash_chunks[plan.hash_chunk_count - 1];
-        if (tail.count >= kMinTail && tail.count < HashChunk::kCap) { queue_job({Kind::Pages, &tail}); }
+        if (tail.count >= kMinTail && tail.count < HashChunk::kCap) { queue_job(&tail); }
     }
 
     // Measure submitter time only. Charge scheduling or inline hashing
     // to each range type and all stolen work to the drain below.
-    auto ranges = [&](Kind kind, size_t count, uint64_t& ticks) {
-        if (!count) { return; }
+    auto ranges = [&]<class T>(DeferredChecks<T>& checks, uint64_t& ticks) {
+        constexpr auto cap = DeferredChecks<T>::kCap;
+        const auto count = checks.size();
+        // If the pool failed to start, no early work was accepted.
+        const auto first = max_threads_ > 1 ? count - count % cap : 0;
+        if (first == count) { return; }
         BatchTimer timer(profile, ticks);
-        constexpr size_t kRange = 128;
-        if (max_threads_ > 1 && count >= kRange) {
-            for (size_t i = 0; i < count; i += kRange) {
-                if (!queue_job({kind, nullptr, &plan, i, std::min(i + kRange, count)})) {
-                    hash_job({kind, nullptr, &plan, i, count});
-                    break;
-                }
-            }
-        } else {
-            hash_job({kind, nullptr, &plan, 0, count});
+        for (size_t i = first; i < count; i += cap) {
+            const auto length = std::min(cap, count - i);
+            HashJob job{&checks[i], length};
+            if (max_threads_ == 1 || length < kMinTail || !queue_job(job)) { hash_job(job); }
         }
     };
-    ranges(Kind::PaddedRange, plan.deferred_padded.size(), plan.prof_fin_pad_hash_ticks);
-    ranges(Kind::SubpageRange, plan.deferred_subpages.size(), plan.prof_fin_subpage_ticks);
+    ranges(plan.deferred_padded, plan.prof_fin_pad_hash_ticks);
+    ranges(plan.deferred_subpages, plan.prof_fin_subpage_ticks);
 
     const auto waited = plan.prof_fin_drain_wait_ticks;
     BatchTimer drain(profile && (plan.hash_chunk_count || !workers_.empty()), plan.prof_fin_drain_work_ticks);
     if (max_threads_ == 1) {
         for (size_t i = 0; i < plan.hash_chunk_count; ++i) {
-            hash_job({Kind::Pages, plan.hash_chunks[i].get()});
+            hash_job(plan.hash_chunks[i].get());
         }
     } else {
         if (plan.hash_chunk_count) {
             auto& tail = *plan.hash_chunks[plan.hash_chunk_count - 1];
-            if (tail.count < kMinTail) { hash_job({Kind::Pages, &tail}); }
+            if (tail.count < kMinTail) { hash_job(&tail); }
         }
         drain_hash_workers(false, profile ? &plan.prof_fin_drain_wait_ticks : nullptr);
     }
@@ -1054,9 +1061,27 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
 
     // Only the submitter touches logical slots or staging. Preserve upload
     // order and retain separate comparison and copy timings.
+    std::vector<OwnedSpans::Interval> dirty;
     if (!plan.deferred_padded.empty()) {
         BatchTimer timer(profile, plan.prof_fin_pad_hash_ticks);
-        for (auto& p : plan.deferred_padded) {
+        // A write may follow the early hash. Never hold the digest lock
+        // while reading guest bytes or allocating staging storage.
+        bool refresh_all;
+        {
+            std::shared_lock lock(digest_mutex_);
+            refresh_all = in_prepare_clear_all_;
+            dirty = in_prepare_invalidated_;
+        }
+        if (refresh_all || !dirty.empty()) {
+            merge_invalidations(dirty);
+            for (size_t i = 0; i < plan.deferred_padded.size(); ++i) {
+                auto& p = plan.deferred_padded[i];
+                if (refresh_all || invalidated(dirty, p.address, p.size)) { hash_job({&p, 1}); }
+            }
+            dirty.clear();
+        }
+        for (size_t i = 0; i < plan.deferred_padded.size(); ++i) {
+            auto& p = plan.deferred_padded[i];
             p.changed = padded_changed(padded_slots_[p.slot_id], p.size, p.computed);
             if (p.changed) {
                 timer.split(plan.prof_fin_pad_copy_ticks);
@@ -1068,15 +1093,24 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     pending.cache = nullptr;
     if (!plan.hash_page_total && plan.deferred_subpages.empty()) { return true; }
     BatchTimer lookup_copy(profile, plan.prof_fin_lookup_copy_ticks);
-    // Snapshot the log at the same point as the live subpage comparisons.
-    // Do not hold up writers while sorting ranges or hashing guest bytes.
+    // Refresh after padded allocation. Writes during that allocation
+    // must also invalidate any worker decisions on pages and subpages.
     bool clear_all;
-    std::vector<OwnedSpans::Interval> dirty;
     {
         std::shared_lock lock(digest_mutex_);
         clear_all = in_prepare_clear_all_;
-        if (plan.hash_chunk_count && !in_prepare_invalidated_.empty()) { dirty = in_prepare_invalidated_; }
-        for (auto& s : plan.deferred_subpages) {
+        if (clear_all || !in_prepare_invalidated_.empty()) {
+            dirty = in_prepare_invalidated_;
+            lock.unlock();
+            merge_invalidations(dirty);
+            for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
+                auto& s = plan.deferred_subpages[i];
+                if (clear_all || invalidated(dirty, s.address, s.length)) { hash_job({&s, 1}); }
+            }
+            lock.lock();
+        }
+        for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
+            auto& s = plan.deferred_subpages[i];
             if (!s.check_cache) {
                 if (profile) { ++plan.prof_digest_forced; }
                 continue;
@@ -1086,14 +1120,14 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
             if (profile && !s.hit) { ++(prev ? plan.prof_digest_changed : plan.prof_digest_absent); }
         }
     }
+
     // A notification may have arrived after the worker comparison.
     // Rehash affected bytes too, so commit describes the new upload.
     if (clear_all || !dirty.empty()) {
-        merge_invalidations(dirty);
         for (size_t c = 0; c < plan.hash_chunk_count; ++c) {
             auto& chunk = *plan.hash_chunks[c];
             if (clear_all) {
-                hash_job({Kind::Pages, &chunk});
+                hash_job(&chunk);
                 continue;
             }
             for (size_t i = 0; i < chunk.count; ++i) {
@@ -1137,8 +1171,8 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         }
     }
     // upload() emits whole-page runs first, then these spans in capture order.
-    for (const auto& s : plan.deferred_subpages) {
-        if (!finish_subpage(staging_, plan, s, error)) { return false; }
+    for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
+        if (!finish_subpage(staging_, plan, plan.deferred_subpages[i], error)) { return false; }
     }
     return true;
 }
@@ -1329,7 +1363,7 @@ bool BufferCache::stage_padded_ubo(BufferPlan& plan, Span span, const char* role
     if (assign || slot.staged_serial != plan.serial) {
         const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, span.address, size));
         if (bytes && plan.defer_subpages) {
-            plan.deferred_padded.push_back({id, span.address, bytes, size, false});
+            defer_check(plan.deferred_padded, {id, span.address, bytes, size, false});
         } else {
             // Sparse reads use shared scratch. Consume it before the next
             // lookup and report errors at the original draw.

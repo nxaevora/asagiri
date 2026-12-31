@@ -322,6 +322,8 @@ struct Batch {
     std::vector<Span> invalidations;
     State initial;
     BufferPlan plan;
+    BufferPlan::StagedBinding staged_ubo[asagiri_op::kMaxProgramStages][asagiri_vk::kMaxDynamicCb]{};
+    BufferPlan::StagedBinding staged_vb[asagiri_op::kMaxVertexStreams]{};
     struct PinCacheSlot {
         asagiri_objects::Identity id{};
         const asagiri_objects::Payload* payload = nullptr;

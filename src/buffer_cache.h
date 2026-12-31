@@ -8,11 +8,13 @@
 #include "staging_ring.h"
 
 #include <array>
+#include <bit>
 #include <condition_variable>
 #include <map>
 #include <memory>
 #include <shared_mutex>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace asagiri_res {
@@ -166,15 +168,28 @@ public:
         lo &= ~(kPage - 1);
         return spans_.erase_range(lo, page_end(hi) - lo);
     }
-    void insert_run(uint64_t address, uint64_t length) { spans_.mark_gpu_written(address, length); }
     bool contains_range(uint64_t lo, uint64_t hi) const {
         return hi > lo && spans_.contains_entire(lo, hi - lo);
     }
-    uint64_t run_end(uint64_t page) const {
-        const auto* run = spans_.covering(page, kPage);
-        return run ? run->end : 0;
-    }
     uint64_t next_start_after(uint64_t address) const;
+
+    // A monotone walk needs one search. Retain an index across insertions
+    // since an insertion can move or coalesce either neighbor.
+    size_t locate(uint64_t page) const;
+    uint64_t run_end(size_t& pos, uint64_t page) const {
+        const auto& runs = spans_.entries();
+        while (pos < runs.size() && runs[pos].end <= page) { ++pos; }
+        return pos < runs.size() && runs[pos].start <= page ? runs[pos].end : 0;
+    }
+    uint64_t next_start(size_t pos) const {
+        const auto& runs = spans_.entries();
+        return pos < runs.size() ? runs[pos].start : UINT64_MAX;
+    }
+    void insert_gap(size_t& pos, uint64_t address, uint64_t length) {
+        const bool left = pos && spans_.entries()[pos - 1].end == address;
+        spans_.mark_gap(pos, address, address + length);
+        if (left) { --pos; }
+    }
 };
 
 inline constexpr uint32_t kPaddedSlotBytes = 65536, kPaddedSlotsPerSlab = 1024;
@@ -189,7 +204,30 @@ struct PaddedSlot {
     bool committed_valid = false;
 };
 
+// A worker borrows only the sealed array, never the growing directory.
+// Recycle arrays after draining, replacing each item before publication.
+template<class T>
+class DeferredChecks {
+public:
+    static constexpr size_t kCap = 64;
+    size_t size() const { return size_; }
+    bool empty() const { return !size_; }
+    void clear() noexcept { size_ = 0; }
+    T& operator[](size_t i) { return (*chunks_[i / kCap])[i % kCap]; }
+    T* append(T item) {
+        if (size_ == chunks_.size() * kCap) { chunks_.push_back(std::make_unique<Chunk>()); }
+        auto& chunk = *chunks_[size_ / kCap];
+        chunk[size_++ % kCap] = item;
+        return size_ % kCap == 0 ? chunk.data() : nullptr;
+    }
+private:
+    using Chunk = std::array<T, kCap>;
+    std::vector<std::unique_ptr<Chunk>> chunks_;
+    size_t size_ = 0;
+};
+
 struct BufferPlan {
+    static constexpr uint64_t kRegionBytes = 65536;
     struct PaddedUpload {
         uint32_t slot_id;
         StagingSlice source;
@@ -214,7 +252,7 @@ struct BufferPlan {
         asagiri_mem::Digest128 computed{};
         bool changed = false;
     };
-    std::vector<DeferredPaddedCheck> deferred_padded;
+    DeferredChecks<DeferredPaddedCheck> deferred_padded;
     std::vector<PaddedUpload> padded_uploads;
     std::vector<PaddedCommit> padded_commits;
     std::vector<PaddedRollback> padded_rollbacks;
@@ -222,7 +260,13 @@ struct BufferPlan {
     uint64_t padded_upload_bytes = 0;
     uint32_t padded_slots = 0;
 
+    struct StagedBinding {
+        Span span;
+        uint64_t serial = 0;
+        size_t write_rev = 0;
+    };
     struct StagedPageCacheEntry {
+        uint32_t writes = 0;
         uint64_t page = UINT64_MAX;
         size_t write_rev = 0;
     };
@@ -234,8 +278,16 @@ struct BufferPlan {
         uint64_t size = 0;
         uint32_t writes = 0;
         uint32_t epoch = 0;
+        size_t write_rev = 0;
     };
     static constexpr size_t kStagedSpanSets = 2048;
+    static size_t span_index(Span span) {
+        const auto hash = (span.address * 0x9e3779b185ebca87ull) ^ (span.size * 0xbf58476d1ce4e5b9ull);
+        return hash >> (64 - std::countr_zero(kStagedSpanSets));
+    }
+    StagedPageCacheEntry& page_slot(uint64_t page) {
+        return last_staged_page[(page ^ (page >> 6)) & (kLastStagedPages - 1)];
+    }
     StagedSpanSlot staged_spans[kStagedSpanSets][2]{};
     uint8_t staged_spans_rr[kStagedSpanSets]{};
     uint32_t staged_spans_epoch = 1;
@@ -293,7 +345,7 @@ struct BufferPlan {
     uint64_t written_pages_min = UINT64_MAX, written_pages_max = 0;
     PageRunSet staged_pages;
     bool defer_subpages = false;
-    std::vector<DeferredSubpage> deferred_subpages;
+    DeferredChecks<DeferredSubpage> deferred_subpages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
     std::vector<std::unique_ptr<HashChunk>> hash_chunks;
@@ -376,6 +428,32 @@ struct BufferPlan {
     bool write_inline(Span span, const void* bytes, std::string& error, bool immediate = false);
 };
 
+// A changed write sequence always takes the slow path. Only there can we
+// revalidate a previously staged span against newly GPU-owned intervals.
+// stage() supplies its own inclusive timer around the probe and any fallback.
+inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
+    BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
+    if (plan.has_large_write || !span.valid() ||
+        span.address + span.size > UINT64_MAX - (BufferPlan::kRegionBytes - 1)) { return false; }
+    constexpr auto page_bytes = asagiri_mem::kGuestPageBytes;
+    const auto page = span.address / page_bytes;
+    if (page == (span.address + span.size - 1) / page_bytes) {
+        const auto& cached = plan.page_slot(page);
+        if (cached.page == page && cached.write_rev == plan.writes.size() && cached.writes == plan.batch_writes_rev) {
+            if (plan.profile) { ++plan.span_hits; }
+            return true;
+        }
+    }
+    for (const auto& way : plan.staged_spans[BufferPlan::span_index(span)]) {
+        if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size &&
+            way.write_rev == plan.writes.size() && way.writes == plan.batch_writes_rev) {
+            if (plan.profile) { ++plan.span_hits; }
+            return true;
+        }
+    }
+    return false;
+}
+
 void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
 
 // Submission snapshots own upload pages, old regions used for migration and every active device binding.
@@ -386,7 +464,22 @@ public:
     void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging,
               std::atomic<uint64_t>* destroy_gen = nullptr);
     bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
-               std::string& error);
+               std::string& error) {
+        BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+        return stage_fast_hit(plan, span, false) || stage_slow(plan, span, role, callbacks, user, error);
+    }
+    bool stage_binding(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span, const char* role,
+                       const asagiri_callbacks& callbacks, void* user, std::string& error) {
+        BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+        if (!plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
+            last.serial == plan.serial && last.write_rev == plan.writes.size()) {
+            if (plan.profile) { ++plan.span_hits; }
+            return true;
+        }
+        if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) { return false; }
+        last = {span, plan.serial, plan.writes.size()};
+        return true;
+    }
     bool stage_padded_ubo(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
                           void* user, uint32_t& out_slot, uint32_t& out_epoch, std::string& error);
     void commit_padded_ubos(const BufferPlan& plan) noexcept;
@@ -438,22 +531,29 @@ private:
     std::mutex hash_mutex_;
     std::condition_variable hash_ready_, hash_done_;
     using HashChunk = BufferPlan::HashChunk;
-    // Chunks have stable addresses during stage. Range jobs are published
-    // only in finalize, once both deferred vectors have stopped growing.
     struct HashJob {
         enum class Kind { Pages, PaddedRange, SubpageRange } kind;
-        HashChunk* chunk;
-        BufferPlan* plan = nullptr;
-        size_t begin = 0, end = 0;
+        union {
+            HashChunk* chunk;
+            BufferPlan::DeferredPaddedCheck* padded;
+            BufferPlan::DeferredSubpage* subpages;
+        };
+        size_t count = 0;
+        HashJob(HashChunk* c) : kind(Kind::Pages), chunk(c) {}
+        HashJob(BufferPlan::DeferredPaddedCheck* p, size_t n) : kind(Kind::PaddedRange), padded(p), count(n) {}
+        HashJob(BufferPlan::DeferredSubpage* s, size_t n) : kind(Kind::SubpageRange), subpages(s), count(n) {}
     };
     std::vector<HashJob> pending_jobs_;
     size_t next_job_ = 0, active_workers_ = 0;
     bool stopping_ = false;
+    bool stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
+                    std::string& error);
     void hash_worker();
     bool queue_job(HashJob job);
     void hash_job(HashJob job);
     void compare_page(HashChunk& chunk, size_t i) const;
     void drain_hash_workers(bool discard, uint64_t* wait_ticks = nullptr) noexcept;
+    template<class T> void defer_check(DeferredChecks<T>& checks, std::type_identity_t<T> item);
     void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
 
     // Single submitter. Only the write-watch path touches this scratch.

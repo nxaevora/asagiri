@@ -458,7 +458,8 @@ bool Backend::prepare_draw(Batch& batch, QueueState& candidate, Work& work, cons
     for (unsigned bits = work.used_streams; bits; bits &= bits - 1) {
         const uint32_t slot = std::countr_zero(bits);
         const auto& b = state.bindings.vb[slot];
-        if (!buffers.stage(batch.plan, {b.addr, b.size}, "vertex", callbacks_, user_, error)) { return false; }
+        if (!buffers.stage_binding(batch.plan, batch.staged_vb[slot], {b.addr, b.size}, "vertex",
+                                   callbacks_, user_, error)) { return false; }
     }
     if (candidate.capturing) {
         PrepTimer timer(batch, batch.prof_write_ticks);
@@ -696,6 +697,8 @@ void Batch::reset() noexcept {
     static const State empty;
     initial = empty;
     plan.reset();
+    for (auto& stage : staged_ubo) { for (auto& binding : stage) { binding = {}; } }
+    for (auto& binding : staged_vb) { binding = {}; }
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});
         pin_cache_epoch = 1;
