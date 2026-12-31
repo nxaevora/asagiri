@@ -204,6 +204,16 @@ struct BufferPlan {
         PaddedSlot previous;
         bool was_new_slot;
     };
+    struct DeferredPaddedCheck {
+        uint32_t slot_id;
+        uint64_t address;
+        const uint8_t* host;
+        uint32_t size;
+        bool needs_copy_guest;
+        asagiri_mem::Digest128 computed{};
+        bool changed = false;
+    };
+    std::vector<DeferredPaddedCheck> deferred_padded;
     std::vector<PaddedUpload> padded_uploads;
     std::vector<PaddedCommit> padded_commits;
     std::vector<PaddedRollback> padded_rollbacks;
@@ -291,6 +301,7 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
+        deferred_padded.clear();
         padded_uploads.clear();
         padded_commits.clear();
         padded_rollbacks.clear();

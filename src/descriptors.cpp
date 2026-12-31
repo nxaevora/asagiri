@@ -469,13 +469,96 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto dynamic = [&](size_t i) {
         return pass.dynamic(meta.dynamic_cb_slot[i]);
     };
+    const auto& b = state.bindings;
+    const uint64_t bank0_key = (uint64_t(base_v) << 32) | base_i;
+    const uint64_t ssbo_key = meta.uses_bank0 && !no_gfx_ssbos(b) ? batch.ssbo_bind_rev + 1 : 0;
+    const auto tex_gen = submit_tex_init_.generation();
+    auto remember = [&](const StageMemo& entry) {
+        auto& last = batch.last_stage_hit[stage];
+        last.epoch = batch.stage_memo_epoch;
+        last.memo_gen = persist_memo_gen_;
+        last.memo_index = uint32_t(&entry - persist_stage_memo_[stage].data());
+        last.memo_id = entry.id;
+        last.key_words = entry.key_words;
+        last.shader_uid = pass.shader->uid;
+        last.dynamic_mask = dynamic_mask;
+        last.bank0_key = bank0_key;
+        last.ssbo_key = ssbo_key;
+        last.ssbo_bind_rev = batch.ssbo_bind_rev;
+        last.batch_writes_rev = batch.plan.batch_writes_rev;
+        last.cb2_rev = b.cb2_rev[stage];
+        last.pool_rev = b.pool_rev;
+        last.tex_gen = tex_gen;
+        last.ubo_rev = b.ubo_rev[stage];
+        for (auto mask = static_mask; mask; mask &= mask - 1) {
+            const auto slot = std::countr_zero(mask);
+            last.static_ubos[slot] = b.ubo[stage][slot];
+        }
+        for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+            last.handle_ubos[i] = bank_span(meta.memo_tex_banks[i].bank);
+        }
+    };
     if (eligible) {
-        const auto& b = state.bindings;
+        auto& table = persist_stage_memo_[stage];
+        auto& last = batch.last_stage_hit[stage];
+        auto matches = [&] {
+            if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
+                last.shader_uid != pass.shader->uid || last.dynamic_mask != dynamic_mask ||
+                last.batch_writes_rev != batch.plan.batch_writes_rev || last.memo_index >= table.size()) {
+                return false;
+            }
+            const auto& entry = table[last.memo_index];
+            if (entry.id != last.memo_id || entry.validated_serial != batch.plan.serial ||
+                entry.key_words != last.key_words) { return false; }
+            if (meta.uses_bank0 && (last.bank0_key != bank0_key || last.ssbo_key != ssbo_key)) { return false; }
+            if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return false; }
+            // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
+            if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) { return false; }
+            if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return false; }
+            if (last.ubo_rev != b.ubo_rev[stage]) {
+                for (auto mask = static_mask; mask; mask &= mask - 1) {
+                    const auto slot = std::countr_zero(mask);
+                    const auto& old = last.static_ubos[slot];
+                    const auto& cur = b.ubo[stage][slot];
+                    if (old.addr != cur.addr || old.size != cur.size) { return false; }
+                }
+            }
+            // A dynamic UBO can also supply a handle. Its offset alone may
+            // change freely only if the shader reads no handles from it.
+            if (meta.memo_tex_bank_overflow) { return false; }
+            for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+                const auto cur = bank_span(meta.memo_tex_banks[i].bank);
+                const auto old = last.handle_ubos[i];
+                if (old.address != cur.address || old.size != cur.size) { return false; }
+            }
+            return true;
+        };
+        auto reuse = [&](const StageMemo& entry) {
+            for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+                if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d])) { return false; }
+            }
+            pass.descriptors = entry.batch_descriptors;
+            pass.interface_key = entry.interface_key;
+            pass.memo_id = entry.id;
+            pass.static_dev_mask = entry.static_dev_mask;
+            pass.static_dev_overflow = entry.static_dev_overflow;
+            if (entry.persist_ok) { batch.max_persist_memo_id = std::max(batch.max_persist_memo_id, entry.id); }
+            if (batch.plan.profile) {
+                ++batch.prof_memo_hit;
+                batch.prof_stage_hit_ticks += timer.finish();
+            }
+            return true;
+        };
+        if (matches()) {
+            last.ubo_rev = b.ubo_rev[stage];
+            if (batch.plan.profile) { ++batch.prof_last_stage_hits; }
+            return reuse(table[last.memo_index]);
+        }
         append_key(pass.shader->uid);
         append_key(dynamic_mask);
         if (meta.uses_bank0) {
-            append_key((uint64_t(base_v) << 32) | base_i);
-            append_key(no_gfx_ssbos(b) ? 0ull : batch.ssbo_bind_rev + 1ull);
+            append_key(bank0_key);
+            append_key(ssbo_key);
         }
         if (meta.uses_bank2) { append_key(b.cb2_rev[stage]); }
         if (meta.memo_tex_handles) {
@@ -518,7 +601,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
         }
         if (meta.uses_tex) {
-            append_key(submit_tex_init_.generation());
+            append_key(tex_gen);
             append_key(b.texture_pool.pool);
             append_key(b.sampler_pool.pool);
             append_key((uint64_t(b.texture_pool.generation) << 32) | b.sampler_pool.generation);
@@ -532,7 +615,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         };
         pack(static_mask, b.ubo[stage]);
         pack(meta.ssbo_mask, b.ssbo[stage]);
-        auto& table = persist_stage_memo_[stage];
         if (table.empty()) { table.resize(4096); }
         const size_t set_idx = hash >> 54;
         auto* ways = &table[set_idx * 4];
@@ -631,18 +713,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (hit) { cached->writes = batch.plan.batch_writes_rev; }
         }
         if (hit) {
-            for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
-                if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d])) { return false; }
-            }
-            if (batch.plan.profile) { ++batch.prof_memo_hit; }
-            pass.descriptors = cached->batch_descriptors;
-            pass.interface_key = cached->interface_key;
-            pass.memo_id = cached->id;
-            pass.static_dev_mask = cached->static_dev_mask;
-            pass.static_dev_overflow = cached->static_dev_overflow;
-            if (cached->persist_ok) { batch.max_persist_memo_id = std::max(batch.max_persist_memo_id, cached->id); }
-            if (batch.plan.profile) { batch.prof_stage_hit_ticks += timer.finish(); }
-            return true;
+            remember(*cached);
+            return reuse(*cached);
         }
     }
     if (batch.plan.profile) { ++batch.prof_memo_miss; }
@@ -961,6 +1033,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             cached->id = batch.transient_memo_id++;
         }
         pass.memo_id = cached->id;
+        remember(*cached);
     }
     return true;
 }

@@ -890,8 +890,23 @@ void BufferCache::drain_hash_workers(bool discard) noexcept {
     hash_done_.wait(lock, [&] { return active_workers_ == 0; });
 }
 
+static bool padded_changed(const PaddedSlot& slot, uint32_t size, asagiri_mem::Digest128 digest) {
+    return !slot.committed_valid || slot.committed_size != size || slot.committed_digest != digest;
+}
+
+static bool copy_padded(StagingRing& staging, BufferPlan& plan, uint32_t id, const uint8_t* bytes, uint32_t size,
+                        asagiri_mem::Digest128 digest, std::string& error) {
+    StagingSlice slice;
+    if (!staging.allocate(plan.serial, size, 4, slice, error)) { return false; }
+    std::memcpy(slice.mapped, bytes, size);
+    plan.padded_uploads.push_back({id, slice, size});
+    plan.padded_commits.push_back({id, digest, size});
+    if (plan.profile) { plan.padded_upload_bytes += size; }
+    return true;
+}
+
 bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
-    if (!plan.hash_page_total && plan.deferred_subpages.empty()) { return true; }
+    if (!plan.hash_page_total && plan.deferred_subpages.empty() && plan.deferred_padded.empty()) { return true; }
     BatchTimer stage_timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
     BatchTimer wait_timer(plan.profile != nullptr, plan.prof_hash_wait_ticks);
 
@@ -899,6 +914,10 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     // thread while workers finish the published whole-page chunks.
     for (auto& s : plan.deferred_subpages) {
         if (s.reusable) { s.computed = asagiri_mem::hash_bytes_128(s.host, s.length); }
+    }
+    for (auto& p : plan.deferred_padded) {
+        p.computed = asagiri_mem::hash_bytes_128(p.host, p.size);
+        p.changed = padded_changed(padded_slots_[p.slot_id], p.size, p.computed);
     }
     if (max_threads_ == 1) {
         for (size_t i = 0; i < plan.hash_chunk_count; ++i) {
@@ -910,6 +929,14 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         if (tail.count < HashChunk::kCap) { asagiri_mem::hash_pages_128(tail.pages.data(), tail.count); }
         drain_hash_workers(false);
     }
+    // Each deferred slot is pinned to this serial. Only the submitter
+    // accesses the logical table, and no digest changes until publication.
+    for (const auto& p : plan.deferred_padded) {
+        if (p.changed && !copy_padded(*staging_, plan, p.slot_id, p.host, p.size, p.computed, error)) {
+            return false;
+        }
+    }
+    if (!plan.hash_page_total && plan.deferred_subpages.empty()) { return true; }
     // Consult the live digest table after the workers finish, so invalidations
     // during preparation are visible even for the first published chunk.
     {
@@ -1159,40 +1186,41 @@ bool BufferCache::stage_padded_ubo(BufferPlan& plan, Span span, const char* role
     auto& slot = padded_slots_[id];
     if (assign || slot.staged_serial != plan.serial) {
         const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, span.address, size));
-        if (!bytes) {
-            bool mapped;
-            if (!asagiri_mem::copy_from_guest(callbacks, user, span.address, padded_copy_buf_, size, &mapped)) {
-                error = "invalid guest uniform buffer";
-                return false;
-            }
-            if (!mapped) { warn_unmapped(span, role, callbacks, user); }
-            bytes = padded_copy_buf_;
-        }
-        const auto digest = asagiri_mem::hash_bytes_128(bytes, size);
-        if (assign || !slot.committed_valid || slot.committed_size != size || slot.committed_digest != digest) {
-            // Finish all fallible work before publishing the slot or removing a victim.
-            StagingSlice slice;
-            if (!staging_->allocate(plan.serial, size, 4, slice, error)) { return false; }
-            std::memcpy(slice.mapped, bytes, size);
-            plan.padded_uploads.push_back({id, slice, size});
-            plan.padded_commits.push_back({id, digest, size});
-            plan.padded_rollbacks.push_back({id, padded_clock_, slot, id == padded_used_});
-            if (assign) {
-                if (id == padded_used_) {
-                    ++padded_used_;
-                    slot.epoch = 1;
-                } else {
-                    padded_erase(slot);
-                    index = padded_find(span.address, size);
-                    padded_clock_ = (id + 1) % kMaxPaddedSlots;
-                    if (++slot.epoch == 0) { ++slot.epoch; }
+        if (bytes && plan.defer_subpages) {
+            plan.deferred_padded.push_back({id, span.address, bytes, size, false});
+        } else {
+            // Sparse reads use shared scratch. Consume it before the next
+            // lookup and report errors at the original draw.
+            if (!bytes) {
+                bool mapped;
+                if (!asagiri_mem::copy_from_guest(callbacks, user, span.address, padded_copy_buf_, size, &mapped)) {
+                    error = "invalid guest uniform buffer";
+                    return false;
                 }
-                slot.address = span.address;
-                slot.size = size;
-                slot.committed_valid = false;
-                padded_lookup_[index] = id;
+                if (!mapped) { warn_unmapped(span, role, callbacks, user); }
+                bytes = padded_copy_buf_;
             }
-            if (plan.profile) { plan.padded_upload_bytes += size; }
+            const auto digest = asagiri_mem::hash_bytes_128(bytes, size);
+            if ((assign || padded_changed(slot, size, digest)) &&
+                !copy_padded(*staging_, plan, id, bytes, size, digest, error)) { return false; }
+        }
+        // Log only assignments. Existing keys retain their committed
+        // contents until commit, and a rejected serial is never reused.
+        if (assign) {
+            plan.padded_rollbacks.push_back({id, padded_clock_, slot, id == padded_used_});
+            if (id == padded_used_) {
+                ++padded_used_;
+                slot.epoch = 1;
+            } else {
+                padded_erase(slot);
+                index = padded_find(span.address, size);
+                padded_clock_ = (id + 1) % kMaxPaddedSlots;
+                if (++slot.epoch == 0) { ++slot.epoch; }
+            }
+            slot.address = span.address;
+            slot.size = size;
+            slot.committed_valid = false;
+            padded_lookup_[index] = id;
         }
         slot.staged_serial = plan.serial;
     }

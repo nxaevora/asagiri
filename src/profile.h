@@ -31,7 +31,7 @@ struct Profile {
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
     Counter m_new{}, m_stale{}, m_np_host{}, m_np_slice{}, m_np_tex{}, m_short_bytes{}, m_clears{};
-    Counter padded_upload_bytes{}, padded_slots{};
+    Counter padded_upload_bytes{}, padded_slots{}, last_stage_hits{};
 
     Counter stage_hit{}, stage_miss{}, stage_handle{}, stage_indexed{}, prep_validate{}, subpage_uploads{}, decode_reallocs{};
 
@@ -121,7 +121,7 @@ struct Profile {
                       "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                       "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
                       "m_short_kb=%.1f m_clears=%.1f padded_up_kb=%.1f padded_slots=%llu "
-                      "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f",
+                      "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f last_stage_hits=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -139,7 +139,7 @@ struct Profile {
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears), average(padded_upload_bytes) / 1024,
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),
-                      micros(buf_find), micros(buf_subpage), micros(buf_defer));
+                      micros(buf_find), micros(buf_subpage), micros(buf_defer), average(last_stage_hits));
         frames = 0;
         start = now;
         start_fast = now_fast;

@@ -43,7 +43,7 @@ struct StageBindingMeta {
     };
     uint8_t memo_tex_bank_count = 0;
     MemoTexBank memo_tex_banks[kMaxMemoTexBanks]{};
-    bool uses_cb2_ubo = false, memo_tex_handles = false;
+    bool uses_cb2_ubo = false, memo_tex_handles = false, memo_tex_bank_overflow = false;
     uint8_t memo_tex_count = 0;
     MemoTexSource memo_tex[kMaxMemoTex]{};
     uint8_t dyn_cb_count = 0;

@@ -244,6 +244,17 @@ struct PrepareCache {
     uint32_t gfx_vb_mask = 0, gfx_in_mask = 0, gfx_draw_mode = 0;
 };
 
+// Snapshot of the inputs to one validated memo entry. A new batch expires
+// both snapshots, and a table clear or replacement invalidates the index.
+struct LastStageHit {
+    uint32_t epoch = 0, memo_index = 0, memo_id = 0, key_words = 0;
+    uint64_t memo_gen = 0, shader_uid = 0;
+    uint64_t bank0_key = 0, ssbo_key = 0, ssbo_bind_rev = 0, tex_gen = 0;
+    uint32_t dynamic_mask = 0, batch_writes_rev = 0, cb2_rev = 0, pool_rev = 0, ubo_rev = 0;
+    Span handle_ubos[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks]{};
+    asagiri_vk::HotBufferSlot static_ubos[15]{};
+};
+
 struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
@@ -257,7 +268,7 @@ struct Batch {
     }
     uint64_t persist_memo_gen = 1, object_notify_gen = 1;
     uint32_t max_persist_memo_id = 0, transient_memo_id = kMaxPersistMemoIds + 1, next_sample_id = 0;
-    // Only the program and UBO page pointers expire at batch reset.
+    LastStageHit last_stage_hit[2];
     uint32_t stage_memo_epoch = 1;
     struct ProgramCacheSlot {
         asagiri_vk::ShaderKey key;
@@ -340,7 +351,7 @@ struct Batch {
     uint64_t prof_draws = 0, prof_xfb_draws = 0;
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
-    uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
+    uint64_t prof_memo_hit = 0, prof_memo_miss = 0, prof_last_stage_hits = 0;
     uint64_t prof_m_new = 0, prof_m_stale = 0, prof_m_short_bytes = 0;
     uint64_t prof_m_np_host = 0, prof_m_np_slice = 0, prof_m_np_tex = 0;
     uint64_t render_rev = 0;

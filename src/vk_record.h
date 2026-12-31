@@ -152,6 +152,7 @@ struct BindingTable {
     uint32_t image_bound_mask[asagiri_op::kMaxProgramStages]{};
     uint32_t image_bound_high[asagiri_op::kMaxProgramStages][3]{};
     ProgramBinding active_program[asagiri_op::kMaxProgramStages] = {};
+    uint32_t ubo_rev[asagiri_op::kMaxProgramStages]{}, pool_rev = 0;
     uint32_t cb2_rev[asagiri_op::kMaxProgramStages]{};
     uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
 
@@ -162,7 +163,13 @@ struct BindingTable {
             if (size) { mask |= 1u << slot; }
             else { mask &= ~(1u << slot); }
         };
-        if (kind == 0 && stage < asagiri_op::kMaxProgramStages) { bind(ubo[stage], ubo_mask[stage]); }
+        if (kind == 0 && stage < asagiri_op::kMaxProgramStages && slot < std::size(ubo[stage])) {
+            const auto& old = ubo[stage][slot];
+            if (old.addr != addr || old.size != size || bool(ubo_mask[stage] & (1u << slot)) != bool(size)) {
+                bind(ubo[stage], ubo_mask[stage]);
+                ++ubo_rev[stage];
+            }
+        }
         if (kind == 1 && stage < asagiri_op::kMaxProgramStages) { bind(ssbo[stage], ssbo_mask[stage]); }
         if (kind == 2) { bind(vb, vb_mask); }
         if (kind == 3 && !stage) { bind(xfb, xfb_mask); }

@@ -597,6 +597,7 @@ void Batch::flush_profile_ticks() const {
     }
     p.prep_stage.fetch_add(prof_prep_stage_ticks, std::memory_order_relaxed);
     p.stage_hit.fetch_add(prof_stage_hit_ticks, std::memory_order_relaxed);
+    p.last_stage_hits.fetch_add(prof_last_stage_hits, std::memory_order_relaxed);
     p.stage_miss.fetch_add(prof_prep_stage_ticks - prof_stage_hit_ticks, std::memory_order_relaxed);
     p.stage_handle.fetch_add(prof_stage_handle_ticks, std::memory_order_relaxed);
     p.stage_indexed.fetch_add(prof_stage_indexed_ticks, std::memory_order_relaxed);
@@ -651,6 +652,7 @@ void Batch::reset() noexcept {
     max_persist_memo_id = next_sample_id = 0;
     transient_memo_id = kMaxPersistMemoIds + 1;
     if (!++stage_memo_epoch) {
+        for (auto& last : last_stage_hit) { last.epoch = 0; }
         program_cache.fill({});
         ubo_page_cache.fill({});
         stage_memo_epoch = 1;
@@ -700,7 +702,7 @@ void Batch::reset() noexcept {
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
     prof_draws = prof_xfb_draws = 0;
     prof_set_hit = prof_set_miss = 0;
-    prof_memo_hit = prof_memo_miss = 0;
+    prof_memo_hit = prof_memo_miss = prof_last_stage_hits = 0;
     prof_m_new = prof_m_stale = prof_m_short_bytes = 0;
     prof_m_np_host = prof_m_np_slice = prof_m_np_tex = 0;
     ++render_rev;

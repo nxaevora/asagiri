@@ -455,13 +455,15 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             break;
 
         case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool: {
             state.dirty_mask |= kDirtyDescriptors;
-            state.bindings.texture_pool = std::get<Pool>(op.value);
+            auto& b = state.bindings;
+            auto& pool = op.code == kNvnOpSetTexturePool ? b.texture_pool : b.sampler_pool;
+            const auto& value = std::get<Pool>(op.value);
+            if (pool.pool != value.pool || pool.generation != value.generation) { ++b.pool_rev; }
+            pool = value;
             break;
-        case kNvnOpSetSamplerPool:
-            state.dirty_mask |= kDirtyDescriptors;
-            state.bindings.sampler_pool = std::get<Pool>(op.value);
-            break;
+        }
         case kNvnOpBindImage: {
             state.dirty_mask |= kDirtyDescriptors;
             const auto& value = std::get<BindImage>(op.value);

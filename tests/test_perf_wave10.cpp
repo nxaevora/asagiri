@@ -241,8 +241,11 @@ struct PrepareTest {
         lookups = 0;
         const auto id = issue(1);
         check(id && lookups == 1, "one bank mapping");
+        check(issue(1) == id && lookups == 1, "consecutive hit skips handle reads");
         sparse = true;
-        b.ubo_page_cache.fill({}); // Force a cold probe against the synthetic sparse mapping.
+        // Force both caches cold against the synthetic sparse mapping.
+        b.last_stage_hit[1].epoch = 0;
+        b.ubo_page_cache.fill({});
         lookups = 0;
         check(issue(1) == id && lookups == 10, "sparse words match");
         sparse = false;

@@ -158,7 +158,11 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
                 return int8_t(i);
             }
         }
-        if (meta.memo_tex_bank_count == meta.kMaxMemoTexBanks) { return -1; }
+        if (meta.memo_tex_bank_count == meta.kMaxMemoTexBanks) {
+            // The full key reads this bank word by word. A last-hit check cannot see its binding.
+            meta.memo_tex_bank_overflow = true;
+            return -1;
+        }
         const auto slot = meta.memo_tex_bank_count++;
         meta.memo_tex_banks[slot] = {uint8_t(bank), word, word};
         return int8_t(slot);
