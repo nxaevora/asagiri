@@ -609,6 +609,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
                 if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d], d)) { return false; }
             }
+            work.has_unaligned_ssbo |= entry.has_unaligned_ssbo;
             pass.descriptors = entry.batch_descriptors;
             pass.interface_key = entry.interface_key;
             pass.memo_id = entry.id;
@@ -826,7 +827,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         return word(bank, index);
     };
     uint8_t pre_tex_idx = 0;
-    bool has_host_ubo = false;
+    bool has_host_ubo = false, has_unaligned_ssbo = false;
     // CB1 and CB3..17 each have at most one descriptor in a shader.
     PaddedRef padded_refs[16];
     uint8_t padded_count = 0;
@@ -944,8 +945,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 } else if (!zero(256, dst.host)) { return false; }
                 dst.device = {};
             } else if (dst.device.address & 63u) {
-                error = "unaligned storage buffer";
-                return false;
+                work.has_unaligned_ssbo = has_unaligned_ssbo = true;
             }
         } else if (entry.kind == ASAGIRI_BINDING_AUX) {
             if (entry.binding == kRs || entry.binding == kSmap) { continue; }
@@ -1020,7 +1020,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     // Profiling also classifies transient uploads and private writable fallbacks
     // that were excluded from the table before this pass.
     const bool candidate = cached && next_persist_memo_id_ < kMaxPersistMemoIds;
-    bool immutable = !has_host_ubo && !no_handles && (candidate || batch.plan.profile);
+    bool immutable = !has_unaligned_ssbo && !has_host_ubo && !no_handles && (candidate || batch.plan.profile);
     pass.static_dev_overflow = meta.entries.size() > 64;
     // All input descriptors on this stage see bytes from before the draw/dispatch.
     for (size_t i = 0; i < meta.entries.size(); ++i) {
@@ -1072,6 +1072,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         cached->key_words = uint8_t(words);
         cached->writes = batch.plan.batch_writes_rev;
         cached->has_host_ubo = has_host_ubo;
+        cached->has_unaligned_ssbo = has_unaligned_ssbo;
         cached->validated_serial = batch.plan.serial;
         cached->batch_descriptors = pass.descriptors;
         cached->interface_key = pass.interface_key;
@@ -1271,6 +1272,14 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
                 }
                 info.offset = offset;
                 info.range = binding.padded_bytes;
+            } else if (e.kind == ASAGIRI_BINDING_SSBO && span.size && (span.address & 63u)) {
+                cached = nullptr;
+                const auto& pending = record_.pending_ssbo_bounces;
+                const auto it = std::find_if(pending.begin(), pending.end(), [&](const auto& b) {
+                    return span.address == b.span.address && span.size == b.span.size;
+                });
+                if (it == pending.end()) { error = "missing storage buffer bounce"; return false; }
+                info = {it->scratch_buffer, it->scratch_offset, span.size};
             } else if (span.size) {
                 auto buffer = buffers.resolve_raw(span);
                 if (!buffer) { error = "missing descriptor buffer"; return false; }
@@ -1364,11 +1373,84 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
     return true;
 }
 
+static bool visit_storage(Batch& batch, Work& work, auto visit) {
+    for (auto& stage : work.stages.view(batch.stages)) {
+        const auto& entries = stage.shader->bindings.entries;
+        const auto bindings = stage.descriptors.view(batch.descriptors);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& e = entries[i];
+            const bool texel = e.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            if (!texel && e.kind != ASAGIRI_BINDING_SSBO) { continue; }
+            const auto span = bindings[i].device;
+            if (span.valid() && !visit(span, texel || (e.aux_flags & 1), texel)) { return false; }
+        }
+    }
+    return true;
+}
+
+// Reject unsupported aliases before submission. The recorder runs asynchronously
+// and cannot return a refusal to the caller once the batch is published.
+bool Backend::validate_ssbo_aliases(Batch& batch, Work& work, std::string& error) {
+    return visit_storage(batch, work, [&](Span a, bool write, bool texel) {
+        if (texel || !(a.address & 63u)) { return true; }
+        return visit_storage(batch, work, [&](Span b, bool other_write, bool other_texel) {
+            if ((!write && !other_write) || a.address >= b.address + b.size || b.address >= a.address + a.size ||
+                (!other_texel && a.address == b.address && a.size == b.size)) { return true; }
+            error = "overlapping unaligned writable storage buffers";
+            return false;
+        });
+    });
+}
+
+bool Backend::bounce_ssbos(Batch& batch, Work& work, VkCommandBuffer cb, bool compute, std::string& error) {
+    if (!batch.scratch) { error = "missing device scratch ring"; return false; }
+    auto& pending = record_.pending_ssbo_bounces;
+    bool any_writable = false;
+    auto collect = [&](Span span, bool write, bool texel) {
+        if (texel || !(span.address & 63u)) { return true; }
+        any_writable |= write;
+        for (auto& b : pending) {
+            if (b.span.address == span.address && b.span.size == span.size) {
+                b.writable |= write;
+                return true;
+            }
+        }
+        const auto* src = buffers.resolve_raw(span);
+        if (!src) { error = "missing descriptor buffer"; return false; }
+        auto& b = pending.emplace_back();
+        b.span = span;
+        b.writable = write;
+        b.src_buffer = src->buffer;
+        b.src_offset = span.address - src->start;
+        auto aligned = batch.scratch->allocate(buffers, batch.plan, span.size, 64, b.scratch_offset, error);
+        if (!aligned) { return false; }
+        b.scratch_buffer = aligned->buffer;
+        return true;
+    };
+    if (!visit_storage(batch, work, collect)) { return false; }
+    if (pending.empty()) { return true; }
+    record_.pass.end(*vk_, cb);
+    for (const auto& b : pending) {
+        const VkBufferCopy copy{b.src_offset, b.scratch_offset, b.span.size};
+        vk_->cmdCopyBuffer(cb, b.src_buffer, b.scratch_buffer, 1, &copy);
+    }
+    VkMemoryBarrier ready{};
+    ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | (any_writable ? VK_ACCESS_SHADER_WRITE_BIT : 0);
+    const auto dst = compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, dst, 0, 1, &ready, 0, nullptr, 0, nullptr);
+    record_.sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    return true;
+}
+
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                         const Image& depth, bool& read_only, std::span<const Image> attachments,
                         uint8_t& color_general_mask, std::string& error) {
     auto& shadow = record_.shadow;
     BatchTimer timer(batch.plan.profile != nullptr, record_.sets_ticks);
+    record_.pending_ssbo_bounces.clear();
+    if (work.has_unaligned_ssbo && !bounce_ssbos(batch, work, cb, compute, error)) { return false; }
     uint32_t dirty = 0;
     auto bind = [&](uint32_t index, VkDescriptorSet set, const uint32_t* offsets, uint32_t count) {
         if (!compute) {

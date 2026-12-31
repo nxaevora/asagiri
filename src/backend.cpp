@@ -404,7 +404,9 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
         const auto& d = std::get<Dispatch>(op.value);
         if (!d.x || !d.y || !d.z) { return true; }
         if (d.x > 65535 || d.y > 65535 || d.z > 65535) { return fail(error, "oversized dispatch"); }
-        return prepare_stage(batch, add_work(batch, compact), state, 5, nullptr, error);
+        auto& work = add_work(batch, compact);
+        return prepare_stage(batch, work, state, 5, nullptr, error) &&
+               (!work.has_unaligned_ssbo || validate_ssbo_aliases(batch, work, error));
     }
     const auto check = validate_submission_op(vk_->commands, op);
     if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
@@ -480,6 +482,7 @@ bool Backend::prepare_draw(Batch& batch, QueueState& candidate, Work& work, cons
         if (i > 1) { return fail(error, "geometry and tessellation stages are unsupported"); }
         if (!prepare_stage(batch, work, state, i, &draw, error)) { return false; }
     }
+    if (work.has_unaligned_ssbo && !validate_ssbo_aliases(batch, work, error)) { return false; }
     const auto mask = work.stages.view(batch.stages).front().shader->bindings.header.in_mask;
     if (!validate_render(batch, work, state, draw, mask, error, true)) { return false; }
     for (unsigned bits = work.used_streams; bits; bits &= bits - 1) {
@@ -789,6 +792,7 @@ void Batch::reset() noexcept {
 }
 
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
+    record_.pending_ssbo_bounces.clear();
     record_.memo = {};
     record_.index_batch_writes(batch);
     record_.pass.starts = 0;

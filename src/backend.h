@@ -188,7 +188,7 @@ struct Work {
     StagingSlice indices;
     static_assert(asagiri_op::kMaxXfbStreams <= 16 && asagiri_op::kMaxVertexStreams <= 16);
     uint16_t feedback_mask = 0, used_streams = 0;
-    bool storage = false, buffer_writer = false;
+    bool storage = false, buffer_writer = false, has_unaligned_ssbo = false;
     bool target_resolved = false, is_effect_point = false;
 };
 
@@ -217,7 +217,7 @@ struct alignas(64) StageMemo {
     Slice<Descriptor> template_descriptors, batch_descriptors;
     asagiri_vk::InterfaceKey interface_key;
     uint8_t key_words = 0, sample_count = 0, padded_count = 0;
-    bool has_host_ubo = false, persist_ok = false, static_dev_overflow = false;
+    bool has_host_ubo = false, has_unaligned_ssbo = false, persist_ok = false, static_dev_overflow = false;
 };
 static_assert(sizeof(StageMemo) <= 128);
 
@@ -491,6 +491,18 @@ public:
 };
 
 struct RecordContext {
+    struct PendingSsboBounce {
+        Span span;
+        VkBuffer src_buffer{}, scratch_buffer{};
+        VkDeviceSize src_offset = 0, scratch_offset = 0;
+        bool writable = false;
+    };
+    std::vector<PendingSsboBounce> pending_ssbo_bounces;
+    struct BounceScope {
+        RecordContext& record;
+        ~BounceScope() { record.pending_ssbo_bounces.clear(); }
+    };
+
     // Shared by descriptor misses on the recording thread. Never referenced by a recorded command.
     VkDescriptorBufferInfo local_bufs[asagiri_vk::kEntryLimit];
     DescriptorTemplateSlot slots[asagiri_vk::kTemplateSlots];
@@ -830,6 +842,9 @@ private:
     struct StageSetBuild;
     bool build_stage_set(Batch&, Stage&, VkCommandBuffer, const Image& depth, std::span<const Image> attachments,
                          RecordContext::StageSetBucket*, StageSetBuild&, std::string&);
+    static bool validate_ssbo_aliases(Batch&, Work&, std::string&);
+    bool bounce_ssbos(Batch&, Work&, VkCommandBuffer, bool compute, std::string&);
+    void flush_ssbo_writebacks(VkCommandBuffer, bool compute);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::span<const Image> attachments,
                    uint8_t& color_general_mask, std::string& error);

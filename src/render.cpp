@@ -483,9 +483,31 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
     return true;
 }
 
+void Backend::flush_ssbo_writebacks(VkCommandBuffer cb, bool compute) {
+    const auto& pending = record_.pending_ssbo_bounces;
+    if (std::none_of(pending.begin(), pending.end(), [](const auto& b) { return b.writable; })) { return; }
+    if (!compute) { record_.pass.end(*vk_, cb); }
+    // The shader may leave part of the initial copy untouched.
+    VkMemoryBarrier ready{};
+    ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    const auto src = compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
+    vk_->cmdPipelineBarrier(cb, src | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                            0, 1, &ready, 0, nullptr, 0, nullptr);
+    for (const auto& b : pending) {
+        if (!b.writable) { continue; }
+        const VkBufferCopy copy{b.scratch_offset, b.src_offset, b.span.size};
+        vk_->cmdCopyBuffer(cb, b.scratch_buffer, b.src_buffer, 1, &copy);
+    }
+    record_.sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    record_.writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
+}
+
 bool Backend::render_dispatch(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                               const asagiri_op::Dispatch& d, std::string& error) {
     using namespace asagiri_vk;
+    RecordContext::BounceScope cleanup{record_};
     VkPipelineLayout layout{};
     if (!d.x || !d.y || !d.z) { return true; }
     record_.barrier(*vk_, cb);
@@ -505,12 +527,14 @@ bool Backend::render_dispatch(Batch& batch, Work& work, VkCommandBuffer cb, Stat
     if (work.storage) { batch.storage_images.clear(); }
     vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vk_->cmdDispatch(cb, d.x, d.y, d.z);
+    if (work.has_unaligned_ssbo) { flush_ssbo_writebacks(cb, true); }
     return true;
 }
 
 bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                      std::string& error) {
     using namespace asagiri_vk;
+    RecordContext::BounceScope cleanup{record_};
     auto& pass = record_.pass;
     auto& shadow = record_.shadow;
     const auto clears = pass.clear_serial();
@@ -702,6 +726,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             emit_draw(vk_->commands, cb, *draw);
             ok = true;
         }
+        if (ok && work.has_unaligned_ssbo) { flush_ssbo_writebacks(cb, false); }
     } else if (auto* color = op.color) {
         ok = pass.clear_color(*vk_, cb, targets, state, *color, pipelines_, error);
     } else {
