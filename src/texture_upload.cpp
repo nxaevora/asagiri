@@ -156,6 +156,22 @@ bool stage_image(const GuestImage& src, const asagiri_callbacks& cb, void* user,
 ImageViewKey sample_view(const Sample& sample, const Image& image, uint32_t base_layer, bool d24s8) {
     const auto& tic = sample.tic;
     ImageViewKey key = sampled_range(tic, base_layer, image->levels);
+    if (sample.shader_type != key.view_type) {
+        key.view_type = sample.shader_type;
+        switch (key.view_type) {
+            case VK_IMAGE_VIEW_TYPE_1D:
+            case VK_IMAGE_VIEW_TYPE_2D:
+            case VK_IMAGE_VIEW_TYPE_3D: key.layer_count = 1; break;
+            case VK_IMAGE_VIEW_TYPE_CUBE: key.layer_count = 6; break;
+            case VK_IMAGE_VIEW_TYPE_1D_ARRAY:
+            case VK_IMAGE_VIEW_TYPE_2D_ARRAY:
+                if (base_layer < image->array_layers) {
+                    key.layer_count = std::clamp(key.layer_count, 1u, image->array_layers - base_layer);
+                }
+                break;
+            default: break;
+        }
+    }
     key.aspect = image->format.aspect;
     if (image->format.kind == FormatKind::DepthStencil) {
         key.aspect = tic.reads_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -282,7 +298,7 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
         return true;
     };
     sample = {};
-    sample.type = shader_view_type(flags);
+    sample.shader_type = sample.type = shader_view_type(flags);
     sample.shadow = flags & (1u << 19);
     sample.raw = flags & (1u << 24);
     auto entry = [&](const asagiri_op::Pool& pool, uint32_t kind, uint32_t index, Words& words) {
@@ -325,8 +341,17 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     uint32_t layer = 0;
     auto image = submit_tex_init_.resolve(t, layer, error);
     if (!image) { return false; }
-    if (!storage && !submit_tex_init_.view(*image, sample_view(sample, image, layer, memory_.d24s8_supported()),
-                                           error)) { return false; }
+    if (!storage) {
+        const auto key = sample_view(sample, image, layer, memory_.d24s8_supported());
+        if (!submit_tex_init_.view(*image, key, error)) {
+            // Preserve validation of malformed native views. Only an incompatible
+            // shader dimension gets a typed null descriptor.
+            if (sample.shader_type == sample.type) { return false; }
+            error.clear();
+            sample.tic = {};
+            return remember();
+        }
+    }
     cached.image = {image->gva, image->storage_size};
     if (submit_tex_init_.initialized(t)) { return remember(); }
     if (auto it = batch.uploads.find(tic); it != batch.uploads.end()) {
@@ -424,11 +449,21 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
     return true;
 }
 
+static uint8_t color_attachment_mask(std::span<const Image> colors, const TextureImage* image) {
+    uint8_t mask = 0;
+    for (size_t i = 0; i < colors.size() && i < 8; ++i) {
+        if (colors[i].get() == image) { mask |= 1u << i; }
+    }
+    return mask;
+}
+
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
+                      std::span<const Image> attachments, uint8_t& color_general_mask,
                       VkDescriptorImageInfo& out, std::string& error) {
     auto* cached = sample.cache_id && !sample.upload && batch.storage_images.empty() &&
                    sample.cache_id < record_.resolved_samples.size() ? &record_.resolved_samples[sample.cache_id] : nullptr;
     if (cached && cached->valid && cached->layout_rev == record_.image_layout_rev &&
+        (!cached->raw_image || !color_attachment_mask(attachments, cached->raw_image)) &&
         (cached->is_fallback || (cached->raw_image == depth.get()) == cached->is_depth)) {
         out = cached->info;
         read_only |= cached->is_depth;
@@ -436,12 +471,12 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     }
     const auto& tic = sample.tic;
     if (!tic.gva || !tic.tic0) {
-        auto image = textures_.fallback(sample.shadow ? FormatKind::Depth : FormatKind::Unorm, sample.type, error);
+        auto image = textures_.fallback(sample.shadow ? FormatKind::Depth : FormatKind::Unorm, sample.shader_type, error);
         if (!image) { return false; }
         if (image->layout.state(0, 0)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             record_.pass.end(*vk_, cb);
         }
-        if (!textures_.null_sampled(cb, sample.type, sample.shadow, out, error)) { return false; }
+        if (!textures_.null_sampled(cb, sample.shader_type, sample.shadow, out, error)) { return false; }
         if (cached) { *cached = {record_.image_layout_rev, nullptr, out, false, true, true}; }
         return true;
     }
@@ -463,13 +498,15 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     if (!sampler) { return false; }
     batch.pin(sampler);
     // A sampled descriptor can share a resource with a storage descriptor in the same draw.
-    const auto layout = batch.storage_images.contains(image.get()) ? VK_IMAGE_LAYOUT_GENERAL :
+    const auto mask = color_attachment_mask(attachments, image.get());
+    color_general_mask |= mask;
+    const auto layout = mask || batch.storage_images.contains(image.get()) ? VK_IMAGE_LAYOUT_GENERAL :
                         image == depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL
                                        : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (image == depth) { read_only = true; }
     if (!move(batch, cb, image, key, layout, error)) { return false; }
     out = {sampler->sampler, view, layout};
-    if (cached) { *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true}; }
+    if (cached && !mask) { *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true}; }
     return true;
 }
 

@@ -191,6 +191,40 @@ struct PrepareTest {
         auto found = std::find_if(b.images.begin(), b.images.end(), [](auto& i) { return i->gva == kTexture; });
         check(found != b.images.end(), "sampled texture pinned");
         auto image = *found;
+        // Switch the color target without changing the fragment memo or layout revision.
+        auto& memo = r.memo;
+        const auto previous = memo.images[0];
+        const auto attachment = memo.targets.color[0];
+        const auto previous_view = memo.views[0];
+        ImageViewKey feedback{};
+        feedback.is_attachment = true;
+        feedback.format = image->format.vk_format;
+        memo.images[0] = image;
+        memo.views[0] = feedback;
+        auto& color = memo.targets.color[0];
+        color.view = backend.textures_.view(*image, feedback, error);
+        color.format = feedback.format;
+        color.extent = {image->width, image->height};
+        color.defined = true;
+        check(color.view && hit.layout_rev == r.image_layout_rev && hit.colors[0] == previous.get(),
+              "prime color key");
+        render(third);
+        check(image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_GENERAL, "feedback bypasses cached set");
+        auto starts = r.pass.starts;
+        render(third);
+        check(r.pass.starts == starts + 1, "feedback draws have an intervening barrier");
+        const Op clear{kNvnOpClearColor, ClearColor{0, 15}};
+        Work clear_work;
+        check(backend.render(b, clear_work, cb, recorded, clear, error) &&
+              image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+              "clear leaves the feedback pass");
+        memo.images[0] = previous;
+        memo.targets.color[0] = attachment;
+        memo.views[0] = previous_view;
+        render(third);
+        check(image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+              "detached feedback image returns to sampled layout");
+        r.pass.end(vk, cb);
         ImageViewKey view;
         check(backend.move(b, cb, image, view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error), "attachment layout");
         render(third);
@@ -198,9 +232,10 @@ struct PrepareTest {
         r.pass.end(vk, cb);
         auto depth = std::make_shared<TextureImage>();
         bool ro = false;
-        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, {}, ro, error) &&
+        uint8_t mask = 0;
+        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, {}, ro, {}, mask, error) &&
               hit.layout_rev == r.image_layout_rev && !hit.depth, "prime depth key");
-        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, depth, ro, error) &&
+        check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, depth, ro, {}, mask, error) &&
               hit.depth == depth.get(), "depth key");
         auto depth_desc = f.textures[kTarget];
         depth_desc.address = 0x900000;
@@ -217,9 +252,9 @@ struct PrepareTest {
         sampled_depth.tic.tic0 = 0x0d;
         sampled_depth.tic.width = sampled_depth.tic.height = 32;
         VkDescriptorImageInfo info_z{};
-        check(backend.sampled(b, cb, sampled_depth, {}, ro, info_z, error) && !ro &&
+        check(backend.sampled(b, cb, sampled_depth, {}, ro, {}, mask, info_z, error) && !ro &&
               r.resolved_samples.back().raw_image == z.get(), "sample detached depth");
-        check(backend.sampled(b, cb, sampled_depth, z, ro, info_z, error) && ro &&
+        check(backend.sampled(b, cb, sampled_depth, z, ro, {}, mask, info_z, error) && ro &&
               info_z.imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, "depth alias recheck");
         r.barrier(vk, cb);
         check(vk.endCommandBuffer(cb) == VK_SUCCESS, "end");

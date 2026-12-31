@@ -21,7 +21,10 @@ struct RenderTargets {
     RenderAttachment color[8];
     RenderAttachment depth;
     bool depth_read_only = false;
+    uint8_t color_general_mask = 0;
 };
+
+bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targets);
 
 // Binding 16 is the constant stream in the zero buffer at byte 65504.
 bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,

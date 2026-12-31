@@ -3,7 +3,32 @@
 #include "textured_fixture.h"
 #include "record_counts.h"
 
+static bool sample_dimension(uint32_t type) {
+    Fixture f;
+    if (!f.init()) { return false; }
+    setup(f);
+    auto* tic = f.memory[kTexTable].data() + 32;
+    const uint32_t shape[] = {(type << 23) | 1, (1u << 16) | 1};
+    std::memcpy(tic + 16, shape, sizeof(shape));
+    f.memory[kTexture].resize(6 * 64, 255);
+    if (!f.submit(draw(0, kFloat), kTarget)) { return false; }
+    if (type != 2) { return verify(f, 0); }
+    // A 3D image cannot supply the shader's 2D view. Null alpha fails the alpha test.
+    if (f.pixels.size() != kSide * kSide * 4) { return false; }
+    constexpr Pixel clear{0, 0, 0, 255};
+    for (size_t i = 0; i < f.pixels.size(); i += 4) {
+        if (std::memcmp(f.pixels.data() + i, clear.data(), 4)) { return false; }
+    }
+    return true;
+}
+
 int main() {
+    for (auto type : {3u, 5u, 2u}) {
+        if (!sample_dimension(type)) {
+            std::fprintf(stderr, "2D shader with TIC type %u failed\n", type);
+            return 1;
+        }
+    }
     Fixture fixture;
     if (!fixture.init()) { return 1; }
     setup(fixture);

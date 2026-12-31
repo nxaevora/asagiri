@@ -205,6 +205,10 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
             break;
         case VK_IMAGE_LAYOUT_GENERAL:
             access |= VK_ACCESS_SHADER_WRITE_BIT;
+            if (image->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+                stage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            }
             break;
         default: break;
     }
@@ -383,7 +387,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         if (!shaders_.specialize(stage.shader, stage.interface_key, error) ||
             !shaders_.compute_pipeline(stage.shader, layout, pipeline, error)) { return false; }
         bool read_only = false;
-        if (!bind_sets(batch, work, cb, layout, true, {}, read_only, error)) { return false; }
+        uint8_t unused = 0;
+        if (!bind_sets(batch, work, cb, layout, true, {}, read_only, {}, unused, error)) { return false; }
         vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         vk_->cmdDispatch(cb, d.x, d.y, d.z);
         return true;
@@ -399,13 +404,14 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     auto& memo = record_.memo;
     auto targets = memo.targets;
     targets.depth_read_only = false;
+    targets.color_general_mask = 0;
     const auto& images = memo.images;
     const auto& views = memo.views;
 
     GraphicsShaders shaders;
     if (draw) {
         record_.access(batch, work, state, draw, *vk_, cb);
-        // ABI v3 shader_get has no draw state. Match the interface to the consumed
+        // shader_get has no draw state. Match the interface to the consumed
         // attributes and the actual attachment slots, including holes in the MRT.
         for (auto& stage : work.stages.view(batch.stages)) {
             auto& shader = stage.shader;
@@ -424,6 +430,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                     }
                 }
             } else if (shader->key.stage == 1) {
+                key.dual_src = uses_dual_src_blend(state.pipeline, targets);
                 for (uint32_t i = 0; i < targets.color_count; ++i) { classify(i, targets.color[i].format); }
             }
             auto& variant = memo.variants[shader->key.stage];
@@ -449,7 +456,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             memo.layout = layout;
             memo.uids = uids;
         }
-        if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only, error)) { return false; }
+        if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only,
+                       {images.data(), targets.color_count}, targets.color_general_mask, error)) { return false; }
     }
     VertexBindings bindings;
     if (draw) {
@@ -466,7 +474,9 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             error = "simultaneous storage and color attachment writes";
             return false;
         }
-        if (!continuing && images[i] && !move(batch, cb, images[i], views[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, error)) {
+        const auto color_layout = targets.color_general_mask & (1u << i) ? VK_IMAGE_LAYOUT_GENERAL :
+                                                                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        if (!continuing && images[i] && !move(batch, cb, images[i], views[i], color_layout, error)) {
             return false;
         }
     }

@@ -49,6 +49,7 @@ struct Sample {
     asagiri_tex::DecodedTic tic;
     asagiri_tex::SamplerKey sampler;
     VkImageViewType type{};
+    VkImageViewType shader_type = VK_IMAGE_VIEW_TYPE_2D;
     bool shadow = false, srgb = false, raw = false;
     uint8_t sampled_kind = 0, fmt_cls = 0, fmt_bytes = 4;
     void classify(bool d24s8);
@@ -333,6 +334,8 @@ struct RecordContext {
         uint32_t dyn_static_off[asagiri_vk::kMaxDynamicCb]{};
         uint64_t layout_rev = 0, shader_uid = 0, access_barrier = 0;
         const TextureImage* depth = nullptr;
+        uint8_t color_count = 0;
+        std::array<const TextureImage*, 8> colors{};
         bool depth_ro = false;
         VkDescriptorSet set{};
     };
@@ -480,6 +483,7 @@ private:
     bool prepare_indexed(Batch&, Stage&, const State&, const std::function<uint32_t(uint32_t, uint64_t)>& word,
                          std::string& error);
     bool bind_indexed(Batch&, Stage&, VkCommandBuffer, const Image& depth, bool& read_only,
+                      std::span<const Image> attachments, uint8_t& color_general_mask,
                       std::vector<VkDescriptorImageInfo>& colors, std::vector<VkDescriptorImageInfo>& shadows,
                       std::string& error);
     bool prepare_texel(Batch&, Descriptor&, const asagiri_tex::DecodedTic&, uint32_t flags, std::string& error);
@@ -488,8 +492,10 @@ private:
     bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
                          std::string& error, bool storage = false, std::vector<Span>* out_spans = nullptr);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
-                   const Image& depth, bool& read_only, std::string& error);
+                   const Image& depth, bool& read_only, std::span<const Image> attachments,
+                   uint8_t& color_general_mask, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
+                 std::span<const Image> attachments, uint8_t& color_general_mask,
                  VkDescriptorImageInfo& out, std::string& error);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
                 std::string& error);

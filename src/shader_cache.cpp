@@ -261,12 +261,13 @@ bool ShaderCache::get_set_layout(const CachedShader* shader, VkDescriptorSetLayo
 }
 
 bool ShaderCache::specialize(ShaderRef& shader, InterfaceKey key, std::string& error) {
-    if (!key.integer && !key.sampled_integer) { return true; }
+    if (!key.integer && !key.sampled_integer && !key.dual_src) { return true; }
     auto& variants = shader->interfaces;
     auto it = variants.find(key);
     if (it == variants.end()) {
         std::vector<uint32_t> words;
-        if (!specialize_interface(shader->spirv, shader->key.stage == 0, key.integer, key.sign, words, error)) {
+        if (!specialize_interface(shader->spirv, shader->key.stage == 0, key.integer, key.sign,
+                                  words, error, key.dual_src)) {
             return false;
         }
         if (key.sampled_integer) {

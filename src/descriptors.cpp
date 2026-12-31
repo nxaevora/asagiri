@@ -608,7 +608,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
 }
 
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
-                        const Image& depth, bool& read_only, std::string& error) {
+                        const Image& depth, bool& read_only, std::span<const Image> attachments,
+                        uint8_t& color_general_mask, std::string& error) {
     auto bind = [&](uint32_t index, VkDescriptorSet set, const uint32_t* offsets, uint32_t count) {
         if (!compute) {
             auto& shadow = record_.shadow;
@@ -644,6 +645,9 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         uint32_t offsets[asagiri_vk::kMaxDynamicCb]{};
         if (cached && cached->set && cached->layout_rev == record_.image_layout_rev &&
             cached->shader_uid == stage.shader->uid && cached->depth == depth.get() &&
+            cached->color_count == attachments.size() &&
+            std::equal(attachments.begin(), attachments.end(), cached->colors.begin(),
+                       [](const Image& a, const TextureImage* b) { return a.get() == b; }) &&
             cached->dyn_count == meta.dyn_cb_count) {
             bool same = true;
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
@@ -670,6 +674,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         VkDescriptorBufferInfo dynamic[asagiri_vk::kMaxDynamicCb];
         if (batch.plan.profile) { ++batch.prof_set_miss; }
         bool stage_ro = false;
+        uint8_t stage_color_general = 0;
         VkDescriptorSet set{};
         auto& writes = writes_;
         auto& texels = texels_;
@@ -685,7 +690,8 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         texels.resize(meta.entries.size());
         colors.clear();
         shadows.clear();
-        if (!bind_indexed(batch, stage, cb, depth, stage_ro, colors, shadows, error)) { return false; }
+        if (!bind_indexed(batch, stage, cb, depth, stage_ro, attachments, stage_color_general,
+                          colors, shadows, error)) { return false; }
         for (size_t i = 0; i < meta.entries.size(); ++i) {
             const auto& e = meta.entries[i];
             if (e.aux_flags & kSharedBinding) { continue; }
@@ -712,7 +718,8 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     auto& sample = batch.desc_samples[binding.sample_index];
                     if (sample.upload) { cached = nullptr; }
                     binding.image = {};
-                    if (!sampled(batch, cb, sample, depth, stage_ro, binding.image, error)) { return false; }
+                    if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general,
+                                 binding.image, error)) { return false; }
                 }
                 if (tmpl) {
                     slots[n].image.sampler = binding.image.sampler;
@@ -779,7 +786,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                                                set, error)) { return false; }
         } else if (!batch.arena->resolve(*vk_, device_, stage.shader->set_layout, writes, set, error)) { return false; }
         read_only |= stage_ro;
-        if (cached && batch.storage_images.empty()) {
+        color_general_mask |= stage_color_general;
+        if (cached && batch.storage_images.empty() && !stage_color_general) {
+            cached->color_count = uint8_t(attachments.size());
+            for (size_t i = 0; i < attachments.size(); ++i) { cached->colors[i] = attachments[i].get(); }
             cached->layout_rev = record_.image_layout_rev;
             cached->shader_uid = stage.shader->uid;
             cached->depth = depth.get();

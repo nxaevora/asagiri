@@ -74,7 +74,9 @@ bool Backend::bind_storage(Batch& batch, Descriptor& dst, uint32_t flags, VkComm
         desc.width = desc.height = desc.depth = desc.levels = 1;
         desc.format = kind == 0 ? 0x25 : kind == 3 ? 0x0c : 0x0b;
         image = textures_.create_private(desc, error);
-        if (!image || !move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error)) { return false; }
+        if (!image) { return false; }
+        batch.pin(image);
+        if (!move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error)) { return false; }
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         const VkClearColorValue zero{};
         vk_->cmdClearColorImage(cb, image->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
@@ -83,6 +85,7 @@ bool Backend::bind_storage(Batch& batch, Descriptor& dst, uint32_t flags, VkComm
         uint32_t layer = 0;
         image = textures_.resolve(tic, layer, error);
         if (!image) { return false; }
+        batch.pin(image);
         key.format = storage_format(asagiri_tex::map_tic_format(tic.tic0, false, true), kind);
         if (key.format == VK_FORMAT_UNDEFINED || !(image->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
             error = "unsupported storage TIC format " + std::to_string(tic.tic0 & 127);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
+#include "backend.h"
 #include "render_fixture.h"
+#include <cstdlib>
 #include "storage_shader.h"
 
 #include <array>
@@ -125,4 +127,94 @@ bool run(bool bindless) {
 
 } // namespace
 
-int main() { return run(false) && run(true) ? 0 : 1; }
+namespace asagiri_res {
+struct PrepareTest {
+    static void storage_pin() {
+        std::string error;
+        auto check = [&](bool ok, const char* why) {
+            if (!ok) { std::fprintf(stderr, "storage: %s (%s)\n", why, error.c_str()); std::abort(); }
+        };
+        Layout layout;
+        Fixture f;
+        check(f.init(), "fixture");
+        setup(f, layout);
+        auto& vk = f.ctx.vk.loader;
+        asagiri_create_info info{};
+        info.host_memory_type_index = f.host_type;
+        info.user_data = &f;
+        info.callbacks.object_find = Fixture::object;
+        info.callbacks.memory_find = Fixture::find;
+        info.callbacks.shader_get = [](void* data, uint64_t, uint64_t, uint32_t stage, asagiri_shader* out) {
+            *out = static_cast<Fixture*>(data)->shaders.at(stage);
+            return ASAGIRI_RESULT_OK;
+        };
+        asagiri_objects::Cache objects;
+        Backend backend;
+        backend.init(f.ctx.device, vk, info, objects);
+        DescriptorPoolArena arena;
+        Batch b;
+        b.plan.serial = 1;
+        b.arena = &arena;
+        QueueState queue;
+        DecodedStream stream;
+        const auto list = commands(false);
+        check(decode_command_stream_append(reinterpret_cast<const uint8_t*>(list.data()), list.size() * 4,
+                                           stream, error), "decode");
+        for (auto& compact : stream.ops) {
+            check(backend.prepare(b, queue, compact, stream, error), "prepare");
+        }
+
+        VkCommandPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pi.queueFamilyIndex = f.ctx.queueFamily;
+        VkCommandPool pool{};
+        check(vk.createCommandPool(f.ctx.device, &pi, nullptr, &pool) == VK_SUCCESS, "pool");
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.commandBufferCount = 1;
+        VkCommandBuffer cb{};
+        check(vk.allocateCommandBuffers(f.ctx.device, &ai, &cb) == VK_SUCCESS, "command buffer");
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        check(vk.beginCommandBuffer(cb, &bi) == VK_SUCCESS && backend.staging.flush_submission(1, error) &&
+              backend.begin(b, cb, error), "begin");
+
+        uint32_t layer = 0;
+        auto& sample = b.desc_samples.front();
+        auto image = backend.textures_.resolve(sample.tic, layer, error);
+        check(image && image->gva == kAddress, "resolve output");
+        sample.upload.reset();
+        check(backend.move(b, cb, image, {}, VK_IMAGE_LAYOUT_GENERAL, error), "prime GENERAL");
+        // Keep the layout snapshot, but remove the upload pin while the test
+        // holds its own reference. The descriptor must independently pin it.
+        std::erase(b.images, image);
+        image->pinned_serial = 0;
+        State state{};
+        check(backend.record(b, cb, state, stream, stream.lists.front(), error) &&
+              vk.endCommandBuffer(cb) == VK_SUCCESS, "record dispatch");
+        std::weak_ptr<TextureImage> live = image;
+        image.reset();
+        // Evict before even submitting so the fence cannot already have signaled.
+        backend.textures_.invalidate(kAddress, 1);
+        check(!live.expired() && std::count(b.images.begin(), b.images.end(), live.lock()) == 1,
+              "storage descriptor retains evicted image");
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        check(f.ctx.vk.queueSubmit(f.ctx.queue, 1, &si, {}) == VK_SUCCESS &&
+              f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "dispatch after eviction");
+        backend.finish(b, true);
+        vk.destroyCommandPool(f.ctx.device, pool, nullptr);
+        arena.destroy(vk, f.ctx.device);
+        b.reset();
+        check(live.expired(), "release retired image");
+    }
+};
+} // namespace asagiri_res
+
+int main() {
+    asagiri_res::PrepareTest::storage_pin();
+    return run(false) && run(true) ? 0 : 1;
+}

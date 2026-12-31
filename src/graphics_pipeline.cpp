@@ -591,6 +591,23 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
 
 } // namespace
 
+bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targets) {
+    const auto& color = pipeline.bind_state[kColor];
+    if (targets.color_count != 1 || !color.blend_enable[0] ||
+        (pipeline.has_bind_state[kColor] && color.logic_op != VK_LOGIC_OP_COPY) ||
+        numeric(targets.color[0].format) != Numeric::Float) { return false; }
+    for (auto factor : pipeline.blend_targets[0].blend_func) {
+        switch (blend_factor(factor, VK_BLEND_FACTOR_ZERO)) {
+            case VK_BLEND_FACTOR_SRC1_COLOR:
+            case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
+            case VK_BLEND_FACTOR_SRC1_ALPHA:
+            case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return true;
+            default: break;
+        }
+    }
+    return false;
+}
+
 bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,
                        uint32_t mask, std::string& error) {
     GraphicsPipelineKey key{};
@@ -737,7 +754,7 @@ bool RenderPassController::matches(const RenderTargets& targets) const {
                a.extent.height == b.extent.height && a.layers == b.layers && a.samples == b.samples;
     };
     if (!open_ || active_.color_count != targets.color_count || active_.depth_read_only != targets.depth_read_only ||
-        !same(active_.depth, targets.depth)) {
+        active_.color_general_mask != targets.color_general_mask || !same(active_.depth, targets.depth)) {
         return false;
     }
     for (uint32_t i = 0; i < targets.color_count; ++i) {
@@ -766,7 +783,9 @@ bool RenderPassController::start(const VulkanLoader& loader, VkCommandBuffer cb,
         VkRenderingAttachmentInfo info{};
         info.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
         info.imageView = a.view;
-        info.imageLayout = color ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL :
+        const auto color_layout = targets.color_general_mask & (1u << slot) ? VK_IMAGE_LAYOUT_GENERAL :
+                                                                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        info.imageLayout = color ? color_layout :
                            read_only ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
                                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         info.storeOp = read_only ? VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <compare>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace asagiri_vk {
@@ -12,7 +13,7 @@ namespace {
 
 using Words = std::vector<uint32_t>;
 constexpr uint32_t kMagic = 0x07230203, kMaxBound = 0x3fffff;
-constexpr uint32_t kInput = 1, kOutput = 3, kLocation = 30;
+constexpr uint32_t kInput = 1, kOutput = 3, kLocation = 30, kIndex = 32;
 enum Opcode : uint32_t {
     TypeInt = 21, TypeFloat = 22, TypeVector = 23, TypePointer = 32, Function = 54, FunctionCall = 57,
     Variable = 59, Load = 61, Store = 62, CopyMemory = 63, CopyMemorySized = 64, AccessChain = 65,
@@ -74,9 +75,10 @@ bool derived_pointer(uint32_t op) {
 } // namespace
 
 bool specialize_interface(const Words& source, bool vertex, uint32_t integer_mask, uint32_t signed_mask,
-                          Words& out, std::string& error) {
+                          Words& out, std::string& error, bool dual_src) {
     out.clear();
-    if (!integer_mask) { return true; }
+    dual_src = dual_src && !vertex;
+    if (!integer_mask && !dual_src) { return true; }
     if (source.size() < 5 || source[0] != kMagic || !source[3] || source[3] > kMaxBound) {
         return fail(error, "invalid SPIR-V header");
     }
@@ -84,12 +86,20 @@ bool specialize_interface(const Words& source, bool vertex, uint32_t integer_mas
     Types types;
     types.bound = source[3];
     std::map<uint32_t, uint32_t> locations;
+    std::set<uint32_t> outputs, secondary, indexed;
     size_t first_function = source.size();
     for (size_t i = 5; i < source.size();) {
         const auto* p = source.data() + i;
         const uint32_t op = p[0] & 0xffff, n = p[0] >> 16;
         if (!n || n > source.size() - i) { return fail(error, "invalid SPIR-V instruction length"); }
         if (op == Function && first_function == source.size()) { first_function = i; }
+        if (dual_src) {
+            if (op == Variable && n >= 4 && p[3] == kOutput) { outputs.insert(p[2]); }
+            if (op == Decorate && n == 4) {
+                if (p[2] == kLocation && p[3] == 1) { secondary.insert(p[1]); }
+                if (p[2] == kIndex) { indexed.insert(p[1]); }
+            }
+        }
         if (op == Decorate && n == 4 && p[2] == kLocation && p[3] < 32 && (integer_mask & (1u << p[3]))) {
             locations[p[1]] = (signed_mask >> p[3]) & 1;
         }
@@ -100,7 +110,15 @@ bool specialize_interface(const Words& source, bool vertex, uint32_t integer_mas
         }
         i += n;
     }
-    if (locations.empty()) { return true; }
+    // Decorations precede variables. A varying can share the output's location.
+    uint32_t dual_out = 0;
+    for (auto id : secondary) {
+        if (outputs.contains(id) && !indexed.contains(id)) {
+            dual_out = id;
+            break;
+        }
+    }
+    if (!dual_out && locations.empty()) { return true; }
     if (first_function == source.size()) { return fail(error, "SPIR-V module has no function"); }
 
     // Keep every original variable ID for OpEntryPoint, debug names, locations and XFB decorations.
@@ -112,6 +130,10 @@ bool specialize_interface(const Words& source, bool vertex, uint32_t integer_mas
         const auto* p = source.data() + i;
         const uint32_t op = p[0] & 0xffff, n = p[0] >> 16;
         i += n;
+        if (dual_out && op == Decorate && n == 4 && p[1] == dual_out && p[2] == kLocation && p[3] == 1) {
+            module.insert(module.end(), {p[0], dual_out, kLocation, 0, (4u << 16) | Decorate, dual_out, kIndex, 1});
+            continue;
+        }
         if (op == Variable && n >= 4 && p[3] == storage && locations.contains(p[2])) {
             Pointer ptr{};
             if (!types.convert(p[1], storage, locations.at(p[2]), ptr)) {
@@ -128,7 +150,13 @@ bool specialize_interface(const Words& source, bool vertex, uint32_t integer_mas
             module.insert(module.end(), p, p + n);
             continue;
         }
-        if (pointers.empty()) { return true; }
+        if (pointers.empty()) {
+            if (dual_out) {
+                module.insert(module.end(), source.begin() + first_function, source.end());
+                out = std::move(module);
+            }
+            return true;
+        }
         if (derived_pointer(op) && n >= 4 && pointers.contains(p[3])) {
             Pointer ptr{};
             if (!types.convert(p[1], storage, pointers.at(p[3]).sign, ptr)) {

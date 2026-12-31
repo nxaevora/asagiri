@@ -55,6 +55,7 @@ inline VkDescriptorType effective_descriptor_type(const StageBindingMeta& meta, 
 struct InterfaceKey {
     uint32_t integer = 0, sign = 0;
     uint32_t sampled_integer = 0, sampled_sign = 0;
+    bool dual_src = false;
     auto operator<=>(const InterfaceKey&) const = default;
 };
 

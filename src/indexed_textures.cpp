@@ -71,9 +71,9 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     funcs.fill(VK_COMPARE_OP_LESS_OR_EQUAL | 8u);
     stage.table.append(batch.indexed_samples, kTableSize);
     if (shadow) { stage.shadows.append(batch.indexed_samples, kTableSize); }
-    for (auto& sample : stage.table.view(batch.indexed_samples)) { sample.type = type; }
+    for (auto& sample : stage.table.view(batch.indexed_samples)) { sample.shader_type = sample.type = type; }
     for (auto& sample : stage.shadows.view(batch.indexed_samples)) {
-        sample.type = type;
+        sample.shader_type = sample.type = type;
         sample.shadow = true;
     }
 
@@ -133,6 +133,7 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
 }
 
 bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const Image& depth, bool& read_only,
+                           std::span<const Image> attachments, uint8_t& color_general_mask,
                            std::vector<VkDescriptorImageInfo>& colors, std::vector<VkDescriptorImageInfo>& shadows,
                            std::string& error) {
     auto bind = [&](std::span<Sample> table, std::vector<VkDescriptorImageInfo>& infos) {
@@ -141,11 +142,11 @@ bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const
         for (size_t i = 0; i < table.size(); ++i) {
             auto& sample = table[i];
             if (!sample.tic.gva) {
-                if (!fallback.imageView && !sampled(batch, cb, sample, depth, read_only, fallback, error)) {
+                if (!fallback.imageView && !sampled(batch, cb, sample, depth, read_only, attachments, color_general_mask, fallback, error)) {
                     return false;
                 }
                 infos[i] = fallback;
-            } else if (!sampled(batch, cb, sample, depth, read_only, infos[i], error)) {
+            } else if (!sampled(batch, cb, sample, depth, read_only, attachments, color_general_mask, infos[i], error)) {
                 return false;
             }
         }
