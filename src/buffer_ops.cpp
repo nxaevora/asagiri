@@ -99,25 +99,49 @@ bool fill(const VulkanLoader& vk, VkCommandBuffer cb, BufferCache& cache, Buffer
     return true;
 }
 
+bool finish_write(uint32_t code, CounterState& counters, const BufferOp& data, BufferPlan& plan,
+                  const void* bytes, std::string& error) {
+    // Value reports and events can signal GPU completion even when their bytes are known.
+    const bool immediate = code == kNvnOpReportCounter || code == kNvnOpClearBuffer ||
+                           code == kNvnOpUpdateUniform;
+    if (!(bytes ? plan.write_inline(data.dst, bytes, error, immediate) : plan.write(data.dst, error))) {
+        return false;
+    }
+    // Invalidate any overlapping event shadow, even when another operation has the same submission serial.
+    auto& events = counters.events;
+    const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);
+    events.erase(begin, events.lower_bound(data.dst.address + data.dst.size));
+    if (code == kNvnOpSignalEvent) { events[data.dst.address] = {plan.sync_token, data.words[0]}; }
+    return true;
+}
+
+bool record_update(VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, const uint32_t* words,
+                   BufferCache& cache, BufferPlan& plan, const VulkanLoader& vk, VkCommandBuffer cb, std::string& error) {
+    if (offset & 3) {
+        const auto tmp = cache.scratch(plan, size, error);
+        if (!tmp) { return false; }
+        vk.cmdUpdateBuffer(cb, tmp->buffer, 0, size, words);
+        memory_barrier(vk, cb);
+        copy(vk, cb, tmp->buffer, 0, dst, offset, size);
+    } else {
+        vk.cmdUpdateBuffer(cb, dst, offset, size, words);
+    }
+    return true;
+}
+
 } // namespace
 
-bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& data, BufferCache& cache,
-                       BufferPlan& plan, const asagiri_objects::Snapshot& objects, const asagiri_callbacks& callbacks,
-                       void* user, std::string& error) {
-    data = {};
-    const void* bytes = nullptr;
-    uint8_t pattern[kRangeInlineMaxBytes];
+bool prepare_counter(const CompactOp& op, CounterState& counters, BufferOp& data, BufferPlan& plan, std::string& error) {
     switch (op.code) {
         case kNvnOpReportCounter: {
-            const auto& r = std::get<ReportCounter>(op.value);
+            const auto& r = op.copy_inline<ReportCounter>();
             if (r.type >= counters.reset.size()) { return fail(error, "invalid report type"); }
             data.dst = {r.address, 16};
             report(counters, r.type, data);
-            bytes = data.words;
             break;
         }
         case kNvnOpResetCounter: {
-            auto type = std::get<ResetCounter>(op.value).type;
+            auto type = op.copy_inline<ResetCounter>().type;
             if (type >= counters.reset.size()) { return fail(error, "invalid counter reset type"); }
             // Reset selectors 0, 1 and 16 all issue CLEAR_REPORT_ZPASS_PIXEL_COUNT.
             if (!type || type == 16) { type = 1; }
@@ -126,12 +150,30 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
             return true;
         }
         case kNvnOpReportValue: {
-            const auto& r = std::get<ReportValue>(op.value);
+            const auto& r = op.copy_inline<ReportValue>();
             data.dst = {r.address, 4};
             data.words[0] = r.value;
-            bytes = data.words;
             break;
         }
+        default: return fail(error, "unsupported buffer operation");
+    }
+    return finish_write(op.code, counters, data, plan, data.words, error);
+}
+
+bool record_report(const BufferOp& data, BufferCache& cache, BufferPlan& plan,
+                   const VulkanLoader& vk, VkCommandBuffer cb, std::string& error) {
+    const auto* dst = cache.resolve_raw(data.dst);
+    if (!dst) { return fail(error, "missing buffer operation destination"); }
+    return record_update(dst->buffer, data.dst.address - dst->start, data.dst.size, data.words, cache, plan, vk, cb, error);
+}
+
+bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& data, BufferCache& cache,
+                       BufferPlan& plan, const asagiri_objects::Snapshot& objects, const asagiri_callbacks& callbacks,
+                       void* user, std::string& error) {
+    data = {};
+    const void* bytes = nullptr;
+    uint8_t pattern[kRangeInlineMaxBytes];
+    switch (op.code) {
         case kNvnOpSignalEvent: {
             const auto& s = std::get<SignalEvent>(op.value);
             const auto* d = descriptor<asagiri_event_desc>(objects, ASAGIRI_OBJECT_EVENT, s.event, s.generation);
@@ -200,18 +242,7 @@ bool prepare_buffer_op(const DecodedOp& op, CounterState& counters, BufferOp& da
         }
         default: return fail(error, "unsupported buffer operation");
     }
-    // Value reports and events can signal GPU completion even when their bytes are known.
-    const bool immediate = op.code == kNvnOpReportCounter || op.code == kNvnOpClearBuffer ||
-                           op.code == kNvnOpUpdateUniform;
-    if (!(bytes ? plan.write_inline(data.dst, bytes, error, immediate) : plan.write(data.dst, error))) {
-        return false;
-    }
-    // Invalidate any overlapping event shadow, even when another operation has the same submission serial.
-    auto& events = counters.events;
-    const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);
-    events.erase(begin, events.lower_bound(data.dst.address + data.dst.size));
-    if (op.code == kNvnOpSignalEvent) { events[data.dst.address] = {plan.sync_token, data.words[0]}; }
-    return true;
+    return finish_write(op.code, counters, data, plan, bytes, error);
 }
 
 bool record_buffer_op(const DecodedOp& op, BufferOp& data, BufferCache& cache, BufferPlan& plan,
@@ -244,15 +275,7 @@ bool record_buffer_op(const DecodedOp& op, BufferOp& data, BufferCache& cache, B
         if (!fill(vk, cb, cache, plan, dst->buffer, offset, size, value, error)) { return false; }
     } else {
         const auto* words = op.code == kNvnOpUpdateUniform ? std::get<UpdateUniform>(op.value).data : data.words;
-        if (offset & 3) {
-            const auto tmp = cache.scratch(plan, size, error);
-            if (!tmp) { return false; }
-            vk.cmdUpdateBuffer(cb, tmp->buffer, 0, size, words);
-            memory_barrier(vk, cb);
-            copy(vk, cb, tmp->buffer, 0, dst->buffer, offset, size);
-        } else {
-            vk.cmdUpdateBuffer(cb, dst->buffer, offset, size, words);
-        }
+        return record_update(dst->buffer, offset, size, words, cache, plan, vk, cb, error);
     }
     return true;
 }

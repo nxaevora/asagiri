@@ -43,6 +43,13 @@ inline constexpr uint32_t kDirtyDescriptors = 1u << 6;
 inline constexpr uint32_t kDirtyAll = kDirtyProgram | kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState |
                                       kDirtyDynamicState | kDirtyBuffers | kDirtyDescriptors;
 
+inline constexpr uint8_t kDynViewportScissor = 1u << 0;
+inline constexpr uint8_t kDynBlendConst = 1u << 1;
+inline constexpr uint8_t kDynStencil = 1u << 2;
+inline constexpr uint8_t kDynRasterDepth = 1u << 3;
+inline constexpr uint8_t kDynAll = kDynViewportScissor | kDynBlendConst | kDynStencil | kDynRasterDepth;
+inline constexpr uint32_t kAllVertexSlots = 0x1ffffu;
+
 inline bool instanced(const asagiri_op::Draw& d) {
     return d.kind == kDrawKindArraysInstanced || d.kind == kDrawKindIndexedInstanced;
 }
@@ -111,13 +118,7 @@ struct ImageBinding {
     uint64_t handle = 0;
 };
 
-struct ProgramBinding {
-    uint64_t program = 0;
-    uint64_t set_ns = 0;
-    uint32_t stage_mask = 0;
-    uint32_t program_mask = 0;
-    uint32_t generation = 0;
-};
+using asagiri_op::ProgramBinding;
 
 struct HotBufferSlot {
     uint64_t addr = 0;
@@ -178,7 +179,13 @@ struct ViewportState {
 
 // Host-owned recording state. The recorder never writes to game memory.
 struct VkRecordState {
+    uint64_t state_epoch = 0;
+    uint64_t fixed_state_rev = 1;
+    uint64_t vertex_layout_rev = 1;
+    uint64_t fb_rev = 1;
     uint32_t dirty_mask = kDirtyAll;
+    uint32_t vb_dirty_mask = kAllVertexSlots;
+    uint8_t dynamic_dirty_mask = kDynAll;
     PipelineKey pipeline;
     FramebufferKey framebuffer;
     BindingTable bindings;
@@ -193,6 +200,15 @@ struct VkRecordState {
 
 // Preflight and recording share the same logical state transitions.
 void apply_buffer(VkRecordState&, const asagiri_op::BindBuffer&);
+void apply_program(VkRecordState&, const ProgramBinding&);
+bool apply_compact_bind_state(VkRecordState&, const asagiri_op::CompactOp&, const asagiri_op::DecodedStream&,
+                              bool& fixed_changed, std::string& error);
+bool apply_compact_vertex(VkRecordState&, const asagiri_op::CompactOp&, const asagiri_op::DecodedStream&,
+                          bool& changed, std::string& error);
+inline void apply_draw(VkRecordState& state, const asagiri_op::Draw& draw) {
+    state.pipeline.draw_mode = draw.mode;
+    state.pipeline.index_type = draw.type;
+}
 void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op);
 VkViewport upper_left_viewport(const ViewportState& vp);
 
@@ -264,6 +280,8 @@ struct InlineStateOp {
                  asagiri_op::BlendColor, asagiri_op::AlphaRef, asagiri_op::DepthRange, asagiri_op::SetRaster> value;
     bool decode(const asagiri_op::CompactOp& compact);
 };
+bool validate_barrier(const VkCommandFns&, std::string& error);
+bool record_barrier(const VkRecordContext&, const asagiri_op::Barrier&, std::string& error);
 VkRecordResult validate_inline(const VkCommandFns&, const InlineStateOp&);
 void apply_inline(VkRecordState&, const InlineStateOp&);
 VkRecordResult validate_submission_op(const VkCommandFns& functions, const asagiri_op::DecodedOp& op);

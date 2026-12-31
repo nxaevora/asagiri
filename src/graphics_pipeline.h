@@ -26,10 +26,25 @@ struct RenderTargets {
 
 bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targets);
 
-// Binding 16 is the constant stream in the zero buffer at byte 65504.
-bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,
-                       uint32_t mask, std::string& error);
+// Non-owning arguments to a graphics operation. Never retained after validation or recording.
+struct GraphicsOp {
+    const asagiri_op::Draw* draw = nullptr;
+    const asagiri_op::ClearColor* color = nullptr;
+    const asagiri_op::ClearDepthStencil* depth = nullptr;
+    GraphicsOp(const asagiri_op::Draw& d) : draw(&d) {}
+    GraphicsOp(const asagiri_op::ClearColor& c) : color(&c) {}
+    GraphicsOp(const asagiri_op::ClearDepthStencil& d) : depth(&d) {}
+    GraphicsOp(const asagiri_op::DecodedOp& op) {
+        draw = std::get_if<asagiri_op::Draw>(&op.value);
+        color = std::get_if<asagiri_op::ClearColor>(&op.value);
+        if (!draw && !color) { depth = &std::get<asagiri_op::ClearDepthStencil>(op.value); }
+    }
+};
 
+bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const GraphicsOp& op,
+                       uint32_t mask, std::string& error, uint16_t* used_streams = nullptr, bool input_cached = false);
+
+// Binding 16 is the constant stream in the zero buffer at byte 65504.
 struct VertexBindings {
     bool used[17] = {};
     uint32_t source[16] = {};

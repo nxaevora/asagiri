@@ -39,21 +39,6 @@ Span indexed_bank(const Batch& batch, const Stage& stage, const State& state, ui
     return b && b->addr ? Span{b->addr, std::min<uint64_t>(b->size, 65536)} : Span{};
 }
 
-bool active_attachment(const Batch& batch, const State& state, uint64_t address) {
-    auto matches = [&](const asagiri_op::Target& target) {
-        if (!target.texture) { return false; }
-        const auto it = batch.objects.find({ASAGIRI_OBJECT_TEXTURE, target.texture, target.generation});
-        if (it == batch.objects.end()) { return false; }
-        const auto& desc = std::get<asagiri_texture_desc>(*it->second);
-        return address == desc.address || (address > desc.address && address - desc.address < desc.storage_size);
-    };
-    if (matches(state.framebuffer.depth)) { return true; }
-    for (uint32_t i = 0; i < state.framebuffer.count; ++i) {
-        if (matches(state.framebuffer.color[i])) { return true; }
-    }
-    return false;
-}
-
 } // namespace
 
 bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
@@ -64,16 +49,38 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
         error = "too many indexed texture tables";
         return false;
     }
+    std::array<Span, asagiri_op::kMaxRenderTargets + 1> active;
+    size_t count = 0;
+    auto remember = [&](const asagiri_op::Target& target) {
+        if (!target.texture) { return; }
+        const auto it = batch.objects.find({ASAGIRI_OBJECT_TEXTURE, target.texture, target.generation});
+        if (it == batch.objects.end()) { return; }
+        const auto& desc = std::get<asagiri_texture_desc>(*it->second);
+        active[count++] = {desc.address, desc.storage_size};
+    };
+    remember(state.framebuffer.depth);
+    for (uint32_t i = 0; i < state.framebuffer.count; ++i) { remember(state.framebuffer.color[i]); }
+    auto active_attachment = [&](uint64_t address) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto span = active[i];
+            if (address == span.address || (address > span.address && address - span.address < span.size)) { return true; }
+        }
+        return false;
+    };
+
+    if (batch.indexed_stages.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+    stage.indexed_stage = uint32_t(batch.indexed_stages.size());
+    auto& indexed = batch.indexed_stages.emplace_back();
     const auto flags = tables.front().aux_flags;
     const bool shadow = flags & kShadow;
     const auto type = indexed_type(flags);
     std::array<uint32_t, kMaxTables * kTableSize> map{};
     std::array<uint32_t, kTableSize> funcs;
     funcs.fill(VK_COMPARE_OP_LESS_OR_EQUAL | 8u);
-    stage.table.append(batch.indexed_samples, kTableSize);
-    if (shadow) { stage.shadows.append(batch.indexed_samples, kTableSize); }
-    for (auto& sample : stage.table.view(batch.indexed_samples)) { sample.shader_type = sample.type = type; }
-    for (auto& sample : stage.shadows.view(batch.indexed_samples)) {
+    indexed.table.append(batch.indexed_samples, kTableSize);
+    if (shadow) { indexed.shadows.append(batch.indexed_samples, kTableSize); }
+    for (auto& sample : indexed.table.view(batch.indexed_samples)) { sample.shader_type = sample.type = type; }
+    for (auto& sample : indexed.shadows.view(batch.indexed_samples)) {
         sample.shader_type = sample.type = type;
         sample.shadow = true;
     }
@@ -127,7 +134,7 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
             Sample sample;
             if (!prepare_texture(batch, state, sample, static_cast<uint32_t>(handle), flags, error)) { return false; }
             const auto& tic = sample.tic;
-            if (!tic.tic0 || !tic.gva || sample.type != type || active_attachment(batch, state, tic.gva)) { continue; }
+            if (!tic.tic0 || !tic.gva || sample.type != type || active_attachment(tic.gva)) { continue; }
             const auto format = asagiri_tex::map_tic_format(tic.tic0, tic.srgb, true);
             const bool depth = (format.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && !tic.reads_stencil;
             if (shadow) {
@@ -138,11 +145,11 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
                 funcs[id] = sample.sampler.compare_op | (depth ? 8u : 0u);
             }
             if (shadow && depth) {
-                stage.shadows.view(batch.indexed_samples)[id] = std::move(sample);
+                indexed.shadows.view(batch.indexed_samples)[id] = std::move(sample);
             } else {
                 sample.shadow = false;
                 sample.sampler.compare_enable = 0;
-                stage.table.view(batch.indexed_samples)[id] = std::move(sample);
+                indexed.table.view(batch.indexed_samples)[id] = std::move(sample);
             }
         }
     }
@@ -151,13 +158,15 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
         std::memcpy(slice.mapped, data.data(), sizeof(data));
         return true;
     };
-    return upload(map, stage.texmap) && (!shadow || upload(funcs, stage.funcs));
+    return upload(map, indexed.texmap) && (!shadow || upload(funcs, indexed.funcs));
 }
 
 bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const Image& depth, bool& read_only,
                            std::span<const Image> attachments, uint8_t& color_general_mask,
                            std::vector<VkDescriptorImageInfo>& colors, std::vector<VkDescriptorImageInfo>& shadows,
                            std::string& error) {
+    if (stage.indexed_stage == UINT32_MAX) { return true; }
+    auto& indexed = batch.indexed_stages[stage.indexed_stage];
     auto bind = [&](std::span<Sample> table, std::vector<VkDescriptorImageInfo>& infos) {
         infos.resize(table.size());
         VkDescriptorImageInfo fallback{};
@@ -174,7 +183,7 @@ bool Backend::bind_indexed(Batch& batch, Stage& stage, VkCommandBuffer cb, const
         }
         return true;
     };
-    return bind(stage.table.view(batch.indexed_samples), colors) && bind(stage.shadows.view(batch.indexed_samples), shadows);
+    return bind(indexed.table.view(batch.indexed_samples), colors) && bind(indexed.shadows.view(batch.indexed_samples), shadows);
 }
 
 } // namespace asagiri_res

@@ -34,6 +34,7 @@ struct StageBindingMeta {
     struct MemoTexSource {
         uint32_t bank = 0, offset = 0, aux_bank = 0, aux_off = 0;
         bool combined = false;
+        int8_t bank_slot = -1, aux_bank_slot = -1;
     };
     static constexpr size_t kMaxMemoTexBanks = 4;
     struct MemoTexBank {
@@ -47,6 +48,7 @@ struct StageBindingMeta {
     MemoTexSource memo_tex[kMaxMemoTex]{};
     uint8_t dyn_cb_count = 0;
     uint8_t dyn_cb_entries[kMaxDynamicCb]{};
+    uint32_t dyn_cb_bytes[kMaxDynamicCb]{}, dyn_cb_min_size[kMaxDynamicCb]{};
     std::array<uint8_t, kEntryLimit> dynamic_cb_slot = [] {
         std::array<uint8_t, kEntryLimit> slots;
         slots.fill(UINT8_MAX);

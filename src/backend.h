@@ -132,10 +132,14 @@ struct Stage {
     asagiri_vk::CachedShader* shader = nullptr;
     asagiri_vk::InterfaceKey interface_key;
     Slice<Descriptor> descriptors;
+    uint32_t indexed_stage = UINT32_MAX;
+};
+static_assert(std::is_trivially_destructible_v<Stage> && sizeof(Stage) <= 112);
+
+struct IndexedStageData {
     Slice<Sample> table, shadows;
     StagingSlice texmap, funcs;
 };
-static_assert(std::is_trivially_destructible_v<Stage>);
 
 struct NamedTargetEntry {
     std::string name;
@@ -153,7 +157,8 @@ struct Work {
     Slice<UploadLevel> dst_upload;
     Slice<Stage> stages;
     StagingSlice indices;
-    uint32_t feedback_mask = 0;
+    static_assert(asagiri_op::kMaxXfbStreams <= 16 && asagiri_op::kMaxVertexStreams <= 16);
+    uint16_t feedback_mask = 0, used_streams = 0;
     bool storage = false, buffer_writer = false;
     bool target_resolved = false, is_effect_point = false;
 };
@@ -208,14 +213,16 @@ struct PrepareCache {
     std::array<Image, 9> images{};
     std::array<ImageViewKey, 9> views{};
     bool gfx_valid = false, gfx_depth_ro = false;
-    uint64_t gfx_fb_serial = 0, gfx_pipe_rev = 0;
+    uint64_t gfx_fb_serial = 0, gfx_pipe_rev = 0, gfx_layout_rev = 0;
+    uint16_t used_streams = 0;
     uint32_t gfx_vb_mask = 0, gfx_in_mask = 0, gfx_draw_mode = 0;
 };
 
 struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
-        return plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
+        return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
+               plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
                plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
                plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
                (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
@@ -235,11 +242,11 @@ struct Batch {
         const asagiri_program_desc* desc = nullptr;
         asagiri_vk::CachedShader* shader = nullptr;
     };
-    std::array<ProgramCacheSlot, 64> program_cache{};
+    std::array<ProgramCacheSlot, 512> program_cache{};
     ProgramCacheSlot& program_slot(const asagiri_vk::ShaderKey& key) {
         const uint64_t hash = (key.program ^ (key.generation << 32) ^ key.set_ns ^ (uint64_t(key.stage) << 16)) *
                               0x9e3779b185ebca87ull;
-        auto& slot = program_cache[hash >> 58];
+        auto& slot = program_cache[hash >> 55];
         if (slot.epoch != stage_memo_epoch || slot.key != key) { slot = {key, stage_memo_epoch}; }
         return slot;
     }
@@ -250,7 +257,7 @@ struct Batch {
         uint32_t epoch = 0;
         bool clean_page = false;
     };
-    std::array<UboPage, 32> ubo_page_cache{};
+    std::array<UboPage, 256> ubo_page_cache{};
     std::vector<Span> memo_tex_spans;
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1, ssbo_bind_rev = 0;
@@ -275,6 +282,7 @@ struct Batch {
     std::vector<Descriptor> descriptors;
     std::vector<Sample> desc_samples;
     PreparedSampleCache samples;
+    std::vector<IndexedStageData> indexed_stages;
     std::vector<Sample> indexed_samples;
     std::vector<UploadLevel> upload_levels;
     std::map<std::array<uint32_t,8>,std::shared_ptr<std::vector<UploadLevel>>> uploads;
@@ -492,8 +500,17 @@ private:
     bool attachments(Batch& batch, const State& state, bool discard, bool preparing,
                      asagiri_vk::RenderTargets& targets, std::array<Image, 9>& images,
                      std::array<ImageViewKey, 9>& views, std::string& error);
+    bool prepare_expanded(Batch&, QueueState&, asagiri_op::CompactOp&, const asagiri_op::DecodedStream&, std::string&);
+    bool record_expanded(Batch&, VkCommandBuffer, State&, const asagiri_op::CompactOp&,
+                         const asagiri_op::DecodedStream&, std::string&);
+    bool prepare_draw(Batch&, QueueState&, Work&, const asagiri_op::Draw&, std::string&);
+    bool prepare_targets(Batch&, const QueueState&, bool discard, std::string&);
+    bool validate_render(Batch&, Work&, const State&, const asagiri_vk::GraphicsOp&,
+                         uint32_t mask, std::string& error, bool framebuffer_checked = false);
     bool validate_render(Batch& batch, Work& work, const State& state, const Op& op,
-                         uint32_t mask, std::string& error);
+                         uint32_t mask, std::string& error) {
+        return validate_render(batch, work, state, asagiri_vk::GraphicsOp{op}, mask, error);
+    }
     asagiri_vk::ShaderCache shaders_;
     asagiri_vk::ShaderRef scale_shader_;
     Buffer feedback_counters_, carry_counters_;
@@ -520,11 +537,11 @@ private:
     const asagiri_objects::Payload* pin_payload(Batch&, asagiri_objects::Identity, std::string&);
     bool capture_op(Batch&, const Op&, std::string&);
     const uint8_t* handle_slice(Batch&, uint64_t addr, uint64_t len) const;
-    static uint32_t feedback_stride(const asagiri_op::BindProgram&);
+    bool capture_program(Batch&, const asagiri_op::ProgramBinding&, std::string&);
     bool prepare_feedback(Batch&, QueueState&, Work&, const asagiri_op::TransformFeedback&, std::string&);
     bool prepare_capture(Batch&, Work&, const State&, std::string&);
     bool record_feedback(Batch&, VkCommandBuffer, const Work&, const asagiri_op::TransformFeedback&, std::string&);
-    bool capture_draw(VkCommandBuffer, State&, const Op&, uint32_t mask, std::string&);
+    bool capture_draw(VkCommandBuffer, State&, const asagiri_op::Draw&, uint32_t mask, std::string&);
     bool scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexScale scale, VkDeviceSize size,
                       VkBuffer& vertex, VkDeviceSize& offset, std::string& error);
     bool prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage, const asagiri_op::Draw* draw,
@@ -549,7 +566,8 @@ private:
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
                  VkDescriptorImageInfo& out, std::string& error, bool* out_is_static = nullptr);
-    bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
+    bool render_dispatch(Batch&, Work&, VkCommandBuffer, State&, const asagiri_op::Dispatch&, std::string&);
+    bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
     Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error);

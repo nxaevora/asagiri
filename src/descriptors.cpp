@@ -256,23 +256,34 @@ const uint8_t* Backend::handle_slice(Batch& batch, uint64_t addr, uint64_t len) 
     auto find = [&](uint64_t address, uint64_t size) {
         return static_cast<const uint8_t*>(callbacks_.memory_find(user_, address, size));
     };
-    if (len <= kGuestPageBytes - (addr - page) && page <= UINT64_MAX - kGuestPageBytes) {
-        auto& slot = batch.ubo_page_cache[(page * 0x9e3779b185ebca87ull) >> 59];
-        if (slot.epoch != batch.stage_memo_epoch || slot.page != page) {
-            if (const auto* host = find(page, kGuestPageBytes)) {
-                slot = {page, host, batch.plan.batch_writes_rev, batch.stage_memo_epoch,
-                        !owned.overlaps_gpu_written(page, kGuestPageBytes)};
-            } else {
-                return owned.overlaps_gpu_written(addr, len) ? nullptr : find(addr, len);
-            }
+    auto lookup = [&](uint64_t base) -> const Batch::UboPage* {
+        auto& slot = batch.ubo_page_cache[(base * 0x9e3779b185ebca87ull) >> 56];
+        if (slot.epoch != batch.stage_memo_epoch || slot.page != base) {
+            const auto* host = find(base, kGuestPageBytes);
+            if (!host) { return nullptr; }
+            slot = {base, host, batch.plan.batch_writes_rev, batch.stage_memo_epoch,
+                    !owned.overlaps_gpu_written(base, kGuestPageBytes)};
         } else if (slot.writes_checked != batch.plan.batch_writes_rev) {
             if (slot.clean_page) {
-                slot.clean_page = !batch.plan.batch_writes.overlaps_gpu_written(page, kGuestPageBytes);
+                slot.clean_page = !batch.plan.batch_writes.overlaps_gpu_written(base, kGuestPageBytes);
             }
             slot.writes_checked = batch.plan.batch_writes_rev;
         }
-        if (!slot.clean_page && owned.overlaps_gpu_written(addr, len)) { return nullptr; }
-        return slot.host + (addr - page);
+        return &slot;
+    };
+    if (len <= kGuestPageBytes && page <= UINT64_MAX - kGuestPageBytes) {
+        if (const auto* first = lookup(page)) {
+            if (len <= kGuestPageBytes - (addr - page)) {
+                if (!first->clean_page && owned.overlaps_gpu_written(addr, len)) { return nullptr; }
+                return first->host + (addr - page);
+            }
+            if (first->clean_page && page <= UINT64_MAX - 2 * kGuestPageBytes) {
+                const auto* second = lookup(page + kGuestPageBytes);
+                if (second && second->clean_page && second->host == first->host + kGuestPageBytes) {
+                    return first->host + (addr - page);
+                }
+            }
+        }
     }
     return owned.overlaps_gpu_written(addr, len) ? nullptr : find(addr, len);
 }
@@ -341,9 +352,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
         auto span = bank_span(e.source_bank);
-        const auto bytes = std::clamp((e.source_offset + 15u) & ~15u, 16u, 65536u);
-        if (span.valid() && !(span.address & 255) && span.size >= e.source_offset) {
-            span.size = std::min<uint64_t>(span.size, bytes);
+        if (span.valid() && !(span.address & 255) && span.size >= meta.dyn_cb_min_size[d]) {
+            span.size = std::min<uint64_t>(span.size, meta.dyn_cb_bytes[d]);
             pass.dyn_cb[d] = span;
             dynamic_mask |= 1u << d;
         } else {
@@ -369,6 +379,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     StageMemo::Key key;
     uint64_t hash = 0;
     size_t words = 0;
+    auto append_key = [&](uint64_t value) {
+        key[words++] = value;
+        hash = (hash ^ value) * 0x9e3779b185ebca87ull;
+    };
     StageMemo* cached = nullptr;
     auto stage_ubo = [&](Span span) {
         BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ubo_ticks);
@@ -376,47 +390,40 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     if (eligible) {
         const auto& b = state.bindings;
-        key[words++] = pass.shader->uid;
-        key[words++] = dynamic_mask;
+        append_key(pass.shader->uid);
+        append_key(dynamic_mask);
         if (meta.uses_bank0) {
-            key[words++] = (uint64_t(base_v) << 32) | base_i;
-            key[words++] = batch.ssbo_bind_rev;
+            append_key((uint64_t(base_v) << 32) | base_i);
+            append_key(batch.ssbo_bind_rev);
         }
-        if (meta.uses_bank2) { key[words++] = b.cb2_rev[stage]; }
+        if (meta.uses_bank2) { append_key(b.cb2_rev[stage]); }
         if (meta.memo_tex_handles) {
             // A write in a gap between handles only rules out the wide read.
             // Check the individual words in that case and on sparse mappings.
-            struct BankSlice {
-                const uint8_t* ptr;
-                uint32_t first, last, bank;
-            };
-            BankSlice slices[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks];
-            unsigned count = 0;
+            const uint8_t* slices[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks]{};
             for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
                 const auto& mb = meta.memo_tex_banks[i];
                 const auto span = bank_span(mb.bank);
                 if (!span.valid() || mb.max_word >= span.size / 4) { continue; }
                 const auto addr = span.address + uint64_t(mb.min_word) * 4;
                 const auto len = (uint64_t(mb.max_word) - mb.min_word + 1) * 4;
-                if (const auto* ptr = handle_slice(batch, addr, len)) {
-                    slices[count++] = {ptr, mb.min_word, mb.max_word, mb.bank};
-                }
+                slices[i] = handle_slice(batch, addr, len);
             }
-            auto handle_word = [&](uint32_t bank, uint32_t index) {
-                for (unsigned i = 0; i < count; ++i) {
-                    const auto& slice = slices[i];
-                    if (bank == slice.bank && index >= slice.first && index <= slice.last) {
-                        uint32_t value;
-                        std::memcpy(&value, slice.ptr + uint64_t(index - slice.first) * 4, 4);
-                        return value;
-                    }
+            auto handle_word = [&](int8_t slot, uint32_t bank, uint32_t index) {
+                if (slot >= 0 && slices[slot]) {
+                    uint32_t value;
+                    const auto delta = index - meta.memo_tex_banks[slot].min_word;
+                    std::memcpy(&value, slices[slot] + uint64_t(delta) * 4, 4);
+                    return value;
                 }
                 return word(bank, index);
             };
             for (uint8_t t = 0; t < meta.memo_tex_count; ++t) {
                 const auto& source = meta.memo_tex[t];
-                auto handle = handle_word(source.bank, source.offset);
-                if (source.combined) { handle |= handle_word(source.aux_bank, source.aux_off); }
+                auto handle = handle_word(source.bank_slot, source.bank, source.offset);
+                if (source.combined) {
+                    handle |= handle_word(source.aux_bank_slot, source.aux_bank, source.aux_off);
+                }
                 pre_handles[t] = handle;
             }
             // A GPU-owned word returns zero, which may itself be a cached handle.
@@ -425,25 +432,24 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             for (uint8_t t = 0; t < meta.memo_tex_count; t += 2) {
                 uint64_t packed = pre_handles[t];
                 if (t + 1 < meta.memo_tex_count) { packed |= uint64_t(pre_handles[t + 1]) << 32; }
-                key[words++] = packed;
+                append_key(packed);
             }
         }
         if (meta.uses_tex) {
-            key[words++] = submit_tex_init_.generation();
-            key[words++] = b.texture_pool.pool;
-            key[words++] = b.sampler_pool.pool;
-            key[words++] = (uint64_t(b.texture_pool.generation) << 32) | b.sampler_pool.generation;
+            append_key(submit_tex_init_.generation());
+            append_key(b.texture_pool.pool);
+            append_key(b.sampler_pool.pool);
+            append_key((uint64_t(b.texture_pool.generation) << 32) | b.sampler_pool.generation);
         }
         auto pack = [&](unsigned mask, const auto& slots) {
             for (; mask; mask &= mask - 1) {
                 const auto& slot = slots[std::countr_zero(mask)];
-                key[words++] = slot.addr;
-                key[words++] = slot.size;
+                append_key(slot.addr);
+                append_key(slot.size);
             }
         };
         pack(static_mask, b.ubo[stage]);
         pack(meta.ssbo_mask, b.ssbo[stage]);
-        for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
         auto& table = batch.stage_memo[stage];
         if (table.empty()) { table.resize(2048); }
         const size_t set_idx = hash >> 54;
@@ -624,8 +630,13 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 if (!allocate(320 * sizeof(uint32_t), formats)) { return false; }
                 dst.host = host_info(formats, formats.size);
             } else {
-                auto& slice = entry.binding == kFuncs ? pass.funcs : pass.texmap;
-                if (!slice.valid() || (entry.binding != kFuncs && entry.binding != kMap)) {
+                if (pass.indexed_stage == UINT32_MAX || (entry.binding != kFuncs && entry.binding != kMap)) {
+                    error = "inconsistent indexed texture table metadata";
+                    return false;
+                }
+                auto& indexed = batch.indexed_stages[pass.indexed_stage];
+                auto& slice = entry.binding == kFuncs ? indexed.funcs : indexed.texmap;
+                if (!slice.valid()) {
                     error = "inconsistent indexed texture table metadata";
                     return false;
                 }
@@ -789,7 +800,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         VkDescriptorBufferInfo dynamic[asagiri_vk::kMaxDynamicCb];
         if (batch.plan.profile) { ++batch.prof_set_miss; }
         bool stage_ro = false;
-        bool stage_dynamic_image = !stage.table.empty() || !stage.shadows.empty();
+        bool stage_dynamic_image = stage.indexed_stage != UINT32_MAX;
         uint8_t stage_color_general = 0;
         VkDescriptorSet set{};
         auto& writes = writes_;

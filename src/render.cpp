@@ -119,14 +119,9 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             }
         }
         if (!draw) { return; }
-        const auto mask = stages.front().shader->bindings.header.in_mask;
-        const auto& layout = state.pipeline.vertex_layout;
-        for (uint32_t i = 0; i < layout.attrib_count; ++i) {
-            const auto& a = layout.attribs[i];
-            if (!a.enabled || !(mask & (1u << i))) { continue; }
-            if (const auto* b = state.bindings.find_buffer(2, 0, a.stream_index)) {
-                if (b->addr && b->size) { use(Span{b->addr, b->size}, false, false); }
-            }
+        for (unsigned bits = work.used_streams; bits; bits &= bits - 1) {
+            const auto& b = state.bindings.vb[std::countr_zero(bits)];
+            if (b.addr && b.size) { use(Span{b.addr, b.size}, false, false); }
         }
         if (draw->kind >= asagiri_vk::kDrawKindIndexed && !work.indices.valid()) {
             use(Span{draw->address, uint64_t(draw->count) << draw->type}, false, false);
@@ -311,17 +306,17 @@ bool Backend::record_targets(Batch& batch, const State& state, bool discard, std
     return true;
 }
 
-bool Backend::validate_render(Batch& batch, Work& work, const State& state, const Op& op,
-                              uint32_t mask, std::string& error) {
+bool Backend::validate_render(Batch& batch, Work& work, const State& state, const asagiri_vk::GraphicsOp& op,
+                              uint32_t mask, std::string& error, bool framebuffer_checked) {
     auto& cache = batch.prep_cache;
     auto& targets = cache.targets;
     auto& images = cache.images;
     auto& views = cache.views;
-    const auto* draw = std::get_if<asagiri_op::Draw>(&op.value);
+    const auto* draw = op.draw;
     const bool discard = draw && state.pipeline.raster.discard;
     const auto& fb = state.framebuffer;
     const bool hit = cache.fb_valid && cache.fb_discard == discard && cache.tex_gen == submit_tex_init_.generation() &&
-                     same_framebuffer(cache.fb_key, fb);
+                     (framebuffer_checked || same_framebuffer(cache.fb_key, fb));
     if (!hit) {
         cache.fb_valid = false;
         targets = {};
@@ -343,11 +338,17 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
             }
         }
     }
-    if (draw && cache.gfx_valid && cache.gfx_fb_serial == cache.fb_serial &&
-        cache.gfx_pipe_rev == batch.pipe_rev && cache.gfx_vb_mask == state.bindings.vb_mask &&
-        cache.gfx_in_mask == mask && cache.gfx_draw_mode == draw->mode &&
-        cache.gfx_depth_ro == targets.depth_read_only) { return true; }
-    if (!asagiri_vk::validate_graphics(targets, state, op, mask, error)) { return false; }
+    // Vertex input survives unrelated fixed state, topology and attachment changes.
+    const bool input_hit = draw && cache.gfx_valid && cache.gfx_layout_rev == state.vertex_layout_rev &&
+                           cache.gfx_in_mask == mask && cache.gfx_vb_mask == state.bindings.vb_mask;
+    if (input_hit) {
+        work.used_streams = cache.used_streams;
+        if (cache.gfx_fb_serial == cache.fb_serial && cache.gfx_pipe_rev == batch.pipe_rev &&
+            cache.gfx_draw_mode == draw->mode && cache.gfx_depth_ro == targets.depth_read_only) { return true; }
+    }
+    if (!asagiri_vk::validate_graphics(targets, state, op, mask, error, &work.used_streams, input_hit)) {
+        return false;
+    }
     if (!hit) {
         for (unsigned i = 0; i < images.size(); ++i) {
             if (images[i]) { submit_tex_init_.define(images[i], views[i]); }
@@ -361,6 +362,8 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
         cache.gfx_valid = true;
         cache.gfx_fb_serial = cache.fb_serial;
         cache.gfx_pipe_rev = batch.pipe_rev;
+        cache.gfx_layout_rev = state.vertex_layout_rev;
+        cache.used_streams = work.used_streams;
         cache.gfx_vb_mask = state.bindings.vb_mask;
         cache.gfx_in_mask = mask;
         cache.gfx_draw_mode = draw->mode;
@@ -369,35 +372,38 @@ bool Backend::validate_render(Batch& batch, Work& work, const State& state, cons
     return true;
 }
 
-bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
+bool Backend::render_dispatch(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
+                              const asagiri_op::Dispatch& d, std::string& error) {
+    using namespace asagiri_vk;
+    VkPipelineLayout layout{};
+    if (!d.x || !d.y || !d.z) { return true; }
+    record_.barrier(*vk_, cb);
+    record_.shadow.invalidate_graphics();
+    record_.access(batch, work, state, nullptr, *vk_, cb);
+    VkPipeline pipeline{};
+    auto& stage = work.stages.view(batch.stages).front();
+    ShaderRef shader = batch.shaders.at(stage.shader->key);
+    if (!shaders_.specialize(shader, stage.interface_key, error) ||
+        !shaders_.compute_pipeline(shader, layout, pipeline, error)) { return false; }
+    stage.shader = shader.get();
+    bool read_only = false;
+    uint8_t unused = 0;
+    if (!bind_sets(batch, work, cb, layout, true, {}, read_only, {}, unused, error)) { return false; }
+    vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vk_->cmdDispatch(cb, d.x, d.y, d.z);
+    return true;
+}
+
+bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                      std::string& error) {
     using namespace asagiri_vk;
     auto& pass = record_.pass;
     auto& shadow = record_.shadow;
     const auto clears = pass.clear_serial();
     VkPipelineLayout layout{};
-    if (op.code == asagiri_op::kNvnOpDispatch) {
-        const auto& d = std::get<asagiri_op::Dispatch>(op.value);
-        if (!d.x || !d.y || !d.z) { return true; }
-        record_.barrier(*vk_, cb);
-        shadow.invalidate_graphics();
-        record_.access(batch, work, state, nullptr, *vk_, cb);
-        VkPipeline pipeline{};
-        auto& stage = work.stages.view(batch.stages).front();
-        ShaderRef shader = batch.shaders.at(stage.shader->key);
-        if (!shaders_.specialize(shader, stage.interface_key, error) ||
-            !shaders_.compute_pipeline(shader, layout, pipeline, error)) { return false; }
-        stage.shader = shader.get();
-        bool read_only = false;
-        uint8_t unused = 0;
-        if (!bind_sets(batch, work, cb, layout, true, {}, read_only, {}, unused, error)) { return false; }
-        vk_->cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-        vk_->cmdDispatch(cb, d.x, d.y, d.z);
-        return true;
-    }
-    const auto* draw = std::get_if<asagiri_op::Draw>(&op.value);
+    const auto* draw = op.draw;
     if (draw) {
-        update_queue_state(state, op);
+        apply_draw(state, *draw);
         if (empty_draw(*draw)) { return true; }
     }
 
@@ -542,15 +548,15 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         if (work.feedback_mask) {
             if (!feedback_counters_) { error = "missing capture counters"; return false; }
             batch.plan.pin(feedback_counters_);
-            ok = capture_draw(cb, state, op, work.feedback_mask, error);
+            ok = capture_draw(cb, state, *draw, work.feedback_mask, error);
         } else {
             emit_draw(vk_->commands, cb, *draw);
             ok = true;
         }
-    } else if (auto* color = std::get_if<asagiri_op::ClearColor>(&op.value)) {
+    } else if (auto* color = op.color) {
         ok = pass.clear_color(*vk_, cb, targets, state, *color, pipelines_, error);
     } else {
-        const auto& clear = std::get<asagiri_op::ClearDepthStencil>(op.value);
+        const auto& clear = *op.depth;
         ok = pass.clear_depth_stencil(*vk_, cb, targets, state, clear, pipelines_, error);
     }
     if (pass.clear_serial() != clears) { shadow.invalidate_graphics(); }

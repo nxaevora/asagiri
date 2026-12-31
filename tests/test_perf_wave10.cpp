@@ -278,8 +278,10 @@ struct PrepareTest {
             sparse = true;
             indexed(slow, true);
             sparse = false;
-            check(!std::memcmp(fast.texmap.mapped, slow.texmap.mapped, fast.texmap.size) &&
-                  !std::memcmp(fast.funcs.mapped, slow.funcs.mapped, fast.funcs.size), "unaligned table parity");
+            auto& a = b.indexed_stages.at(fast.indexed_stage);
+            auto& bdata = b.indexed_stages.at(slow.indexed_stage);
+            check(!std::memcmp(a.texmap.mapped, bdata.texmap.mapped, a.texmap.size) &&
+                  !std::memcmp(a.funcs.mapped, bdata.funcs.mapped, a.funcs.size), "unaligned table parity");
         }
         state.bindings.set_buffer(0, 1, 0, bank, 4096);
         auto extra = shader->bindings.indexed_tables.front();

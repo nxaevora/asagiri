@@ -349,17 +349,70 @@ void store_texture_binding(BindingTable& table, const BindTexture& op) {
     store_slot(table.textures, entry);
 }
 
-void store_program_binding(BindingTable& table, const BindProgram& op) {
-    ProgramBinding entry;
-    entry.program = op.program;
-    entry.set_ns = op.set_ns;
-    entry.stage_mask = op.stage_mask;
-    entry.program_mask = op.program_mask;
-    entry.generation = op.generation;
-    for (uint32_t stage = 0; stage < kMaxProgramStages; ++stage) {
-        const auto bit = 1u << stage;
-        if (op.stage_mask & bit) { table.active_program[stage] = (op.program_mask & bit) ? entry : ProgramBinding{}; }
+// A blend bind updates one target. Also retain the last selected target in bind_state
+// even when the destination already contains these values.
+bool apply_bind_state(VkRecordState& state, uint32_t kind, const BindStateValues& value) {
+    auto& pipeline = state.pipeline;
+    const auto target = value.target & 7;
+    const auto& old = kind == 2 ? pipeline.blend_targets[target] : pipeline.bind_state[kind];
+    // Compare the exact float bits, excluding possible alignment padding before sync.
+    constexpr auto bytes = offsetof(BindStateValues, condition) + sizeof(value.condition);
+    const bool same = pipeline.has_bind_state[kind] && (kind != 2 || pipeline.has_blend_target[target]) &&
+                      old.sync == value.sync && !std::memcmp(&old, &value, bytes);
+    if (!same || (kind == 2 && pipeline.bind_state[kind].target != value.target)) {
+        pipeline.bind_state[kind] = value;
     }
+    if (same) { return false; }
+    pipeline.has_bind_state[kind] = true;
+    if (kind == 2) {
+        pipeline.blend_targets[target] = value;
+        pipeline.has_blend_target[target] = true;
+    }
+    if (kind <= 6 && kind != 1) {
+        state.dirty_mask |= kDirtyFixedState;
+        ++state.fixed_state_rev;
+    }
+    if (kind == 1 || kind == 3 || kind == 9) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynRasterDepth;
+        if (kind == 1) { state.dynamic_dirty_mask |= kDynStencil; }
+    }
+    return kind <= 6 || kind == 9;
+}
+
+bool apply_attribs(VkRecordState& state, uint32_t count, const void* attribs) {
+    auto& layout = state.pipeline.vertex_layout;
+    static_assert(std::has_unique_object_representations_v<VertexAttribValue>);
+    const auto bytes = count * sizeof(VertexAttribValue);
+    if (layout.attrib_count == count && !std::memcmp(layout.attribs, attribs, bytes)) { return false; }
+    std::memcpy(layout.attribs, attribs, bytes);
+    std::fill(layout.attribs + count, std::end(layout.attribs), VertexAttribValue{});
+    layout.attrib_count = count;
+    state.dirty_mask |= kDirtyVertexLayout;
+    ++state.vertex_layout_rev;
+    return true;
+}
+
+bool apply_streams(VkRecordState& state, const BindVertexStream& value) {
+    auto& layout = state.pipeline.vertex_layout;
+    if (layout.stream_count == value.count && !std::memcmp(layout.stride, value.stride, sizeof(value.stride)) &&
+        !std::memcmp(layout.divisor, value.divisor, sizeof(value.divisor))) { return false; }
+    layout.stream_count = value.count;
+    std::memcpy(layout.stride, value.stride, sizeof(value.stride));
+    std::memcpy(layout.divisor, value.divisor, sizeof(value.divisor));
+    state.dirty_mask |= kDirtyVertexLayout;
+    ++state.vertex_layout_rev;
+    return true;
+}
+
+void emit_barrier(const VkRecordContext& context, const Barrier& barrier) {
+    const BarrierMasks masks = map_barrier_bits(barrier.bits);
+    VkMemoryBarrier memory{};
+    memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    memory.srcAccessMask = masks.src_access;
+    memory.dstAccessMask = masks.dst_access;
+    context.functions.pipeline_barrier(context.command_buffer, masks.src_stage, masks.dst_stage, 0, 1,
+                                       &memory, 0, nullptr, 0, nullptr);
 }
 
 void emit_viewport(const VkRecordContext& context, uint32_t index, const ViewportState& vp) {
@@ -548,64 +601,36 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             state.clear_colors.push_back(intent);
             break;
         }
-        case kNvnOpBarrier: {
-            if (!context.command_buffer) { break; }
-            const Barrier& value = std::get<Barrier>(op.value);
-            const BarrierMasks masks = map_barrier_bits(value.bits);
-            VkMemoryBarrier memory_barrier{};
-            memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            memory_barrier.srcAccessMask = masks.src_access;
-            memory_barrier.dstAccessMask = masks.dst_access;
-            context.functions.pipeline_barrier(context.command_buffer, masks.src_stage, masks.dst_stage, 0, 1,
-                                               &memory_barrier, 0, nullptr, 0, nullptr);
+        case kNvnOpBarrier:
+            if (context.command_buffer) { emit_barrier(context, std::get<Barrier>(op.value)); }
             break;
-        }
         case kNvnOpBindVertexAttrib: {
-            state.dirty_mask |= kDirtyVertexLayout;
-            const BindVertexAttrib& value = std::get<BindVertexAttrib>(op.value);
-            VertexLayoutKey& layout = state.pipeline.vertex_layout;
-            layout.attrib_count = value.count;
-            for (uint32_t i = 0; i < kMaxVertexAttribs; ++i) { layout.attribs[i] = value.attribs[i]; }
+            const auto& value = std::get<BindVertexAttrib>(op.value);
+            apply_attribs(state, value.count, value.attribs);
             break;
         }
-        case kNvnOpBindVertexStream: {
-            state.dirty_mask |= kDirtyVertexLayout;
-            const BindVertexStream& value = std::get<BindVertexStream>(op.value);
-            VertexLayoutKey& layout = state.pipeline.vertex_layout;
-            layout.stream_count = value.count;
-            for (uint32_t i = 0; i < kMaxVertexStreams; ++i) {
-                layout.stride[i] = value.stride[i];
-                layout.divisor[i] = value.divisor[i];
-            }
+        case kNvnOpBindVertexStream:
+            apply_streams(state, std::get<BindVertexStream>(op.value));
             break;
-        }
         case kNvnOpBindBuffer: {
             const auto& b = std::get<BindBuffer>(op.value);
             apply_buffer(state, b);
             if (legacy) { store_buffer_binding(state.bindings, b); }
             break;
         }
-        case kNvnOpBindProgram:
-            state.dirty_mask |= kDirtyProgram;
-            store_program_binding(state.bindings, std::get<BindProgram>(op.value));
+        case kNvnOpBindProgram: {
+            const auto& b = std::get<BindProgram>(op.value);
+            apply_program(state, {b.program, b.set_ns, b.stage_mask, b.program_mask, b.generation});
             break;
+        }
         case kNvnOpBindState: {
-            const BindState& value = std::get<BindState>(op.value);
-            if (value.kind <= 6 && value.kind != 1) { state.dirty_mask |= kDirtyFixedState; }
-            if (value.kind == 1 || value.kind == 3 || value.kind == 9) { state.dirty_mask |= kDirtyDynamicState; }
-            state.pipeline.bind_state[value.kind] = value.values;
-            state.pipeline.has_bind_state[value.kind] = true;
-            if (value.kind == 2) {
-                const uint32_t target = value.values.target & 7;
-                state.pipeline.blend_targets[target] = value.values;
-                state.pipeline.has_blend_target[target] = true;
-            }
+            const auto& b = std::get<BindState>(op.value);
+            apply_bind_state(state, b.kind, b.values);
             break;
         }
         case kNvnOpDraw: {
             const Draw& value = std::get<Draw>(op.value);
-            state.pipeline.draw_mode = value.mode;
-            state.pipeline.index_type = value.type;
+            apply_draw(state, value);
             if (!context.command_buffer || empty_draw(value)) { break; }
             emit_draw(context.functions, context.command_buffer, value);
             break;
@@ -667,6 +692,70 @@ void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
     state.dirty_mask |= kDirtyBuffers;
     if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
     if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
+}
+
+void apply_program(VkRecordState& state, const ProgramBinding& binding) {
+    state.dirty_mask |= kDirtyProgram;
+    for (uint32_t stage = 0; stage < kMaxProgramStages; ++stage) {
+        const auto bit = 1u << stage;
+        if (binding.stage_mask & bit) {
+            state.bindings.active_program[stage] = binding.program_mask & bit ? binding : ProgramBinding{};
+        }
+    }
+}
+
+bool apply_compact_bind_state(VkRecordState& state, const CompactOp& op, const DecodedStream& stream,
+                              bool& fixed_changed, std::string& error) {
+    BindStateValues value{};
+    op.bind_state(stream, value);
+    if (value.kind >= kBindStateKindCount) {
+        error = "op " + op_label(op.code) + ": state kind " + std::to_string(value.kind) + " is not 0.." +
+                std::to_string(kBindStateKindCount - 1);
+        return false;
+    }
+    fixed_changed = apply_bind_state(state, value.kind, value);
+    return true;
+}
+
+bool apply_compact_vertex(VkRecordState& state, const CompactOp& op, const DecodedStream& stream,
+                          bool& changed, std::string& error) {
+    const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + op.arena.word);
+    const bool attrib = op.code == kNvnOpBindVertexAttrib;
+    const auto limit = attrib ? kMaxVertexAttribs : kMaxVertexStreams;
+    uint32_t count;
+    std::memcpy(&count, src, sizeof(count));
+    if (count > limit) {
+        error = "op " + op_label(op.code) + (attrib ? ": vertex attrib count " : ": vertex stream count ") +
+                std::to_string(count) + " is greater than " + std::to_string(limit);
+        return false;
+    }
+    if (attrib) {
+        changed = apply_attribs(state, count, src + offsetof(BindVertexAttrib, attribs));
+    } else {
+        BindVertexStream value;
+        std::memcpy(&value, src, sizeof(value));
+        changed = apply_streams(state, value);
+    }
+    return true;
+}
+
+bool validate_barrier(const VkCommandFns& functions, std::string& error) {
+    if (functions.pipeline_barrier) { return true; }
+    error = op_label(kNvnOpBarrier) + ": vkCmdPipelineBarrier is NULL";
+    return false;
+}
+
+bool record_barrier(const VkRecordContext& context, const Barrier& barrier, std::string& error) {
+    if (!context.command_buffer) {
+        error = "record_command_list: command buffer is VK_NULL_HANDLE";
+        return false;
+    }
+    if (!context.functions.pipeline_barrier) {
+        error = "record_command_list: op index 0: vkCmdPipelineBarrier is NULL";
+        return false;
+    }
+    emit_barrier(context, barrier);
+    return true;
 }
 
 void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op) {

@@ -27,6 +27,9 @@ struct BufferOp {
     uint32_t words[4]{};
 };
 
+bool prepare_counter(const asagiri_op::CompactOp&, CounterState&, BufferOp&, BufferPlan&, std::string&);
+bool record_report(const BufferOp&, BufferCache&, BufferPlan&, const VulkanLoader&, VkCommandBuffer, std::string&);
+
 bool prepare_buffer_op(const asagiri_op::DecodedOp& op, CounterState& counters, BufferOp& data, BufferCache& cache,
                        BufferPlan& plan, const asagiri_objects::Snapshot& objects, const asagiri_callbacks& callbacks,
                        void* user, std::string& error);

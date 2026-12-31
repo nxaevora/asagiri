@@ -267,7 +267,7 @@ struct KeyHash {
 };
 
 bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t mask, VertexBindings& output,
-                  std::string& error) {
+                  std::string& error, uint16_t* used_streams = nullptr) {
     const auto& layout = state.pipeline.vertex_layout;
     for (uint32_t i = 0; i < 32; ++i) {
         if (!(mask & (1u << i))) { continue; }
@@ -283,6 +283,7 @@ bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t
                 return false;
             }
             if (state.bindings.vb_mask & (1u << slot)) {
+                if (used_streams) { *used_streams |= 1u << slot; }
                 attrib = {i, slot, input.relative_offset, format};
                 if (vertex_scale(input.format_index) != VertexScale::None) { continue; }
                 output.source[slot] = slot;
@@ -608,24 +609,26 @@ bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targe
     return false;
 }
 
-bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const asagiri_op::DecodedOp& op,
-                       uint32_t mask, std::string& error) {
+bool validate_graphics(const RenderTargets& targets, const VkRecordState& state, const GraphicsOp& op,
+                       uint32_t mask, std::string& error, uint16_t* used_streams, bool input_cached) {
     GraphicsPipelineKey key{};
     Area area;
     if (!describe(targets, key.formats, area, error)) { return false; }
-    if (const auto* draw = std::get_if<asagiri_op::Draw>(&op.value)) {
+    if (op.draw) {
         Raster raster{};
+        if (!assemble(key, raster, state.pipeline, *op.draw, targets.depth_read_only, error)) { return false; }
+        if (input_cached) { return true; }
         VertexBindings used{};
-        return assemble(key, raster, state.pipeline, *draw, targets.depth_read_only, error) &&
-               vertex_input(key, state, mask, used, error);
+        if (used_streams) { *used_streams = 0; }
+        return vertex_input(key, state, mask, used, error, used_streams);
     }
-    if (const auto* clear = std::get_if<asagiri_op::ClearColor>(&op.value)) {
+    if (const auto* clear = op.color) {
         const auto required = color_channels(key.formats.color[clear->index]);
         if ((clear->mask & required) && (clear->mask & required) != required) {
             return fail(error, "masked clear needs a graphics clear pipeline");
         }
     } else {
-        const auto stencil = std::get<asagiri_op::ClearDepthStencil>(op.value).stencil_mask & 255;
+        const auto stencil = op.depth->stencil_mask & 255;
         if (targets.depth_read_only) { return fail(error, "clear of read-only depth/stencil attachment"); }
         if ((aspects(targets.depth.format) & VK_IMAGE_ASPECT_STENCIL_BIT) && stencil && stencil != 255) {
             return fail(error, "masked stencil clear");

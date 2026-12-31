@@ -39,22 +39,6 @@ void counters_to_transfer(const VulkanLoader& vk, VkCommandBuffer cb) {
 }
 } // namespace
 
-uint32_t Backend::feedback_stride(const BindProgram& program) {
-    // The first TRANSFORM_FEEDBACK_CONTROL packet contains stream, component count, byte stride.
-    constexpr uint32_t kStreamZero = 0x200301c0;
-    for (uint32_t i = 0; i + 3 < program.word_count; ++i) {
-        if (program.words[i] == kStreamZero) { return program.words[i + 3]; }
-    }
-    for (uint32_t i = 0; i < program.stage_count; ++i) {
-        const auto& stage = program.stages[i];
-        if (stage.stage) { continue; }
-        for (uint32_t j = 0; j < stage.xfb_count; ++j) {
-            if (!stage.xfb[j].buffer_index) { return stage.xfb[j].stride; }
-        }
-    }
-    return 0;
-}
-
 bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, const TransformFeedback& op,
                                std::string& error) {
     if (!vk_->has_transform_feedback) { return fail(error, "VK_EXT_transform_feedback is unavailable"); }
@@ -233,7 +217,7 @@ bool Backend::preserve_feedback(Batch& batch, VkCommandBuffer cb, std::string& e
     return true;
 }
 
-bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint32_t mask, std::string& error) {
+bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Draw& draw, uint32_t mask, std::string& error) {
     const uint32_t count = std::bit_width(mask);
     VkBuffer outputs[kMaxXfbStreams]{}, counters[kMaxXfbStreams]{};
     VkDeviceSize offsets[kMaxXfbStreams]{}, sizes[kMaxXfbStreams]{}, counter_offsets[kMaxXfbStreams]{};
@@ -257,7 +241,7 @@ bool Backend::capture_draw(VkCommandBuffer cb, State& state, const Op& op, uint3
     // Pause inside the pass so another draw can resume from the GPU byte counts.
     vk_->cmdBindTransformFeedbackBuffersEXT(cb, 0, count, outputs, offsets, sizes);
     vk_->cmdBeginTransformFeedbackEXT(cb, 0, count, counters, counter_offsets);
-    asagiri_vk::emit_draw(vk_->commands, cb, std::get<asagiri_op::Draw>(op.value));
+    asagiri_vk::emit_draw(vk_->commands, cb, draw);
     vk_->cmdEndTransformFeedbackEXT(cb, 0, count, counters, counter_offsets);
     return true;
 }

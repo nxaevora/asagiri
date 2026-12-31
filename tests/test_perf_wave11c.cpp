@@ -136,7 +136,7 @@ struct PrepareTest {
         error.clear();
         check(issue().shader == a, "T8 base");
         const auto slice = b.prep_cache.cb2[0].slice;
-        check(issue(kProgram + 1).shader == other && b.program_cache.size() == 64 &&
+        check(issue(kProgram + 1).shader == other && b.program_cache.size() == 512 &&
               b.program_slot(a->key).shader == a && b.program_slot(other->key).shader == other,
               "T8 program switch retains both slots");
         check(issue().shader == a && b.shaders.at(a->key).use_count() == 1 &&
@@ -201,6 +201,42 @@ struct PrepareTest {
               "T4 host UBO veto after new write");
     }
 
+    void crossing(Fixture& f, bool split) {
+        auto& meta = program(kProgram)->bindings;
+        for (unsigned i = 0; i < 2; ++i) {
+            meta.entries.push_back({34 + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX,
+                                    3, 1023 + i, 0, (1u << 16) | (1u << 20)});
+            meta.memo_tex[i] = {3, 1023 + i, 0, 0, false, 0};
+        }
+        meta.memo_eligible = meta.memo_tex_handles = meta.uses_tex = true;
+        meta.memo_tex_count = 2;
+        meta.memo_tex_bank_count = 1;
+        meta.memo_tex_banks[0] = {3, 1023, 1024};
+        auto& bytes = f.memory[kBank];
+        bytes.resize(8192);
+        bytes[4092] = 37;
+        if (split) {
+            f.memory[kBank + 4096].assign(4096, 0);
+            f.memory[kBank + 4096][0] = 81;
+        } else {
+            f.memory.erase(kBank + 4096);
+            bytes[4096] = 81;
+        }
+        f.split = split;
+        page_calls = exact_calls = 0;
+        state.bindings.set_buffer(0, 0, 0, kBank, 8192);
+        const auto id = issue().memo_id;
+        check(id && issue().memo_id == id && b.stage_memo_keys.at(2) == (uint64_t{81} << 32 | 37),
+              "T6 identical packed handles across page boundary");
+        check(page_calls == 2 && (split ? exact_calls == 6 : !exact_calls), "T6 cached pair or exact fallback");
+        check(b.plan.write({kBank + 4096, 4}, error), "T6 second page becomes owned");
+        Work work;
+        check(!backend.prepare_stage(b, work, state, 0, &d, error) &&
+              error == "indirect descriptor depends on GPU-written bytes", "T6 second page invalidation");
+        error.clear();
+        f.split = false;
+    }
+
     void pages(Fixture& f) {
         page_calls = exact_calls = 0;
         auto& meta = program(kProgram)->bindings;
@@ -209,7 +245,7 @@ struct PrepareTest {
         meta.memo_eligible = meta.memo_tex_handles = meta.uses_tex = true;
         meta.memo_tex_count = meta.memo_tex_bank_count = 1;
         meta.memo_tex_banks[0] = {3, 3, 3};
-        meta.memo_tex[0] = {3, 3};
+        meta.memo_tex[0] = {3, 3, 0, 0, false, 0};
         f.memory[kBank].resize(4096);
         f.memory[kBank + 4096].resize(64);
         f.memory[kBank][12] = f.memory[kBank + 4096][12] = 1;
@@ -240,4 +276,6 @@ int main() {
     PrepareTest(f).samples();
     PrepareTest(f).revalidation(f);
     PrepareTest(f).pages(f);
+    PrepareTest(f).crossing(f, false);
+    PrepareTest(f).crossing(f, true);
 }

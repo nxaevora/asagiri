@@ -903,6 +903,11 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         if (instance->pooled) { stream = std::move(instance->stream_pool[--instance->pooled]); }
     }
     stream.lists.reserve(submission.command_list_count);
+    size_t total_bytes = 0;
+    for (uint32_t i = 0; i < submission.command_list_count; ++i) {
+        total_bytes += std::min(submission.command_lists[i].length, SIZE_MAX - total_bytes);
+    }
+    stream.reserve_bytes(total_bytes);
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
         std::string error;

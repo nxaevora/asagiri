@@ -1274,16 +1274,24 @@ DecodeResult decode_command_list(const uint8_t* data, size_t length) {
     }
 }
 
+void DecodedStream::reserve_bytes(size_t bytes) {
+    // Budget one byte of compact ops and half a byte of arena per input byte.
+    // A growing sequence of short lists must not copy the entire prefix on each append.
+    auto grow = [](auto& v, size_t extra) {
+        const size_t limit = std::min<size_t>(UINT32_MAX, v.max_size());
+        const auto need = v.size() + std::min(extra, limit - v.size());
+        const auto cap = v.capacity();
+        if (need > cap) { v.reserve(std::max(need, cap + std::min(cap, limit - cap))); }
+    };
+    grow(ops, bytes / sizeof(CompactOp));
+    grow(arena, bytes / 16);
+}
+
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error) {
     const size_t begin = out.ops.size(), first_word = out.arena.size();
     error.clear();
     try {
-        // Budget one stream byte of compact operations and half a byte of arena
-        // per input byte. Pooled streams keep their capacities across frames.
-        if (data && length) {
-            out.ops.reserve(begin + std::min(length / sizeof(CompactOp), UINT32_MAX - begin));
-            out.arena.reserve(first_word + std::min(length / 16, UINT32_MAX - first_word));
-        }
+        if (data && length) { out.reserve_bytes(length); }
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             static_assert(std::is_trivially_copyable_v<T>);
@@ -1343,6 +1351,54 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     return false;
 }
 
+void CompactOp::bind_state(const DecodedStream& stream, BindStateValues& value) const noexcept {
+    const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
+    std::memcpy(&value.kind, src + offsetof(BindState, kind), sizeof(value.kind));
+    if (value.kind > kStateRenderEnable) { return; }
+    EntryError err;
+    decode_bind_state_values(src + offsetof(BindState, values), value.kind, value, err);
+}
+
+ProgramBinding CompactOp::program(const DecodedStream& stream, uint32_t* feedback_stride) const noexcept {
+    const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
+    auto word = [](const uint8_t* p) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    ProgramBinding binding;
+    static_assert(offsetof(BindProgram, word_count) == offsetof(ProgramBinding, generation));
+    std::memcpy(static_cast<void*>(&binding), src, offsetof(BindProgram, word_count));
+    const auto count = word(src + offsetof(BindProgram, word_count));
+    const auto* words = src + offsetof(BindProgram, words);
+    const auto* suffix = words + count * sizeof(uint32_t);
+    binding.generation = word(suffix);
+    if (!feedback_stride || !(binding.stage_mask & 1)) { return binding; }
+
+    // The first legacy TRANSFORM_FEEDBACK_CONTROL packet overrides native stream zero.
+    for (uint32_t i = 0; i + 3 < count; ++i) {
+        if (word(words + i * 4) == 0x200301c0) {
+            *feedback_stride = word(words + (i + 3) * 4);
+            return binding;
+        }
+    }
+    const auto stage_count = word(suffix + 4);
+    for (uint32_t i = 0; i < stage_count; ++i) {
+        const auto* stage = suffix + 8 + i * sizeof(ProgramStage);
+        if (word(stage + offsetof(ProgramStage, stage))) { continue; }
+        const auto streams = word(stage + offsetof(ProgramStage, xfb_count));
+        for (uint32_t j = 0; j < streams; ++j) {
+            const auto* xfb = stage + offsetof(ProgramStage, xfb) + j * sizeof(XfbStream);
+            if (!word(xfb + offsetof(XfbStream, buffer_index))) {
+                *feedback_stride = word(xfb + offsetof(XfbStream, stride));
+                return binding;
+            }
+        }
+    }
+    *feedback_stride = 0;
+    return binding;
+}
+
 SetRaster CompactOp::raster() const noexcept {
     SetRaster value{};
     const auto* p = reinterpret_cast<const uint8_t*>(data);
@@ -1376,9 +1432,7 @@ void CompactOp::expand(const DecodedStream& stream, DecodedOp& out) const noexce
                             arena.bytes - prefix);
             } else if constexpr (std::is_same_v<T, BindState>) {
                 std::memcpy(static_cast<void*>(&value), src, offsetof(T, values));
-                value.values.kind = value.kind;
-                EntryError err;
-                decode_bind_state_values(src + offsetof(T, values), value.kind, value.values, err);
+                bind_state(stream, value.values);
             } else if constexpr (std::is_same_v<T, RenderTargets>) {
                 std::memcpy(&value.depth, src, sizeof(Target));
                 std::memcpy(static_cast<void*>(&value), src + sizeof(Target), arena.bytes - sizeof(Target));

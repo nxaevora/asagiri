@@ -148,24 +148,25 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
     if (!meta.indexed_tables.empty()) { meta.memo_eligible = false; }
     meta.memo_tex_handles = tex_total && tex_total <= kMaxMemoTex;
     meta.memo_tex_count = meta.memo_tex_handles ? uint8_t(tex_total) : 0;
-    auto bank_word = [&](uint32_t bank, uint32_t word) {
-        if (bank == 2 || bank > 17) { return; }
+    auto bank_word = [&](uint32_t bank, uint32_t word) -> int8_t {
+        if (bank == 2 || bank > 17) { return -1; }
         for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
             auto& range = meta.memo_tex_banks[i];
             if (range.bank == bank) {
                 range.min_word = std::min(range.min_word, word);
                 range.max_word = std::max(range.max_word, word);
-                return;
+                return int8_t(i);
             }
         }
-        if (meta.memo_tex_bank_count < meta.kMaxMemoTexBanks) {
-            meta.memo_tex_banks[meta.memo_tex_bank_count++] = {uint8_t(bank), word, word};
-        }
+        if (meta.memo_tex_bank_count == meta.kMaxMemoTexBanks) { return -1; }
+        const auto slot = meta.memo_tex_bank_count++;
+        meta.memo_tex_banks[slot] = {uint8_t(bank), word, word};
+        return int8_t(slot);
     };
     for (unsigned i = 0; i < meta.memo_tex_count; ++i) {
-        const auto& src = meta.memo_tex[i];
-        bank_word(src.bank, src.offset);
-        if (src.combined) { bank_word(src.aux_bank, src.aux_off); }
+        auto& src = meta.memo_tex[i];
+        src.bank_slot = bank_word(src.bank, src.offset);
+        if (src.combined) { src.aux_bank_slot = bank_word(src.aux_bank, src.aux_off); }
     }
     meta.uses_bank2 = meta.uses_cb2_ubo || (meta.uses_tex && !meta.memo_tex_handles);
     meta.static_ubo_mask = meta.ubo_mask;
@@ -186,6 +187,9 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
             const auto i = indices[d];
             meta.dyn_cb_entries[d] = i;
+            const auto off = meta.entries[i].source_offset;
+            meta.dyn_cb_min_size[d] = off;
+            meta.dyn_cb_bytes[d] = std::clamp((off + 15u) & ~15u, 16u, 65536u);
             meta.dynamic_cb_slot[i] = d;
             meta.static_ubo_mask &= ~(1u << (meta.entries[i].source_bank - 3));
         }

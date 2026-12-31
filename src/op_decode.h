@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <new>
 #include <string>
 #include <string_view>
@@ -447,6 +448,11 @@ struct ProgramStage {
     uint32_t compute_flags = 0;
 };
 
+struct ProgramBinding {
+    uint64_t program = 0, set_ns = 0;
+    uint32_t stage_mask = 0, program_mask = 0, generation = 0;
+};
+
 struct BindProgram {
     uint64_t program = 0;
     uint64_t set_ns = 0;
@@ -539,6 +545,16 @@ struct alignas(8) CompactOp {
         std::byte data[48];
     };
     CompactOp() noexcept : data{} {}
+    template<class T>
+    T copy_inline() const noexcept {
+        static_assert(sizeof(T) <= sizeof(data) && std::is_trivially_copyable_v<T>);
+        T value;
+        std::memcpy(&value, data, sizeof(T));
+        return value;
+    }
+    // Only for entries validated by decode_command_stream_append.
+    ProgramBinding program(const DecodedStream&, uint32_t* feedback_stride = nullptr) const noexcept;
+    void bind_state(const DecodedStream&, BindStateValues&) const noexcept;
     SetRaster raster() const noexcept;
     void expand(const DecodedStream& stream, DecodedOp& out) const noexcept;
 };
@@ -556,6 +572,7 @@ struct DecodedStream {
     std::vector<DecodedListRange> lists;
     DecodeResultCode status = DecodeResultCode::Ok;
 
+    void reserve_bytes(size_t bytes);
     void clear() noexcept {
         ops.clear();
         arena.clear();
