@@ -83,7 +83,8 @@ void parity(Fixture& f, unsigned threads) {
             }
             check(dirty == plan.digests.size() && uploads == plan.deferred_uploads.size() &&
                   uploaded == dirty * page, "T1 dirty runs");
-            cache.commit(plan);
+            cache.commit_clean_digests(plan);
+            cache.commit_writes(plan);
             ring.discard_submission(serial);
             auto* first = plan.hash_chunks[0].get();
             plan.reset();

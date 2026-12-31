@@ -403,7 +403,11 @@ void staging(Fixture& f) {
           f.ctx.vk.deviceWaitIdle(f.ctx.device) == VK_SUCCESS, "submit uploads");
     vk.destroyCommandPool(f.ctx.device, pool, nullptr);
     cache.finish(first, true);
-    cache.commit(first);
+    auto commit = [&](const BufferPlan& plan) {
+        cache.commit_clean_digests(plan);
+        cache.commit_writes(plan);
+    };
+    commit(first);
     BufferPlan second;
     second.serial = 2;
     stage(second, 256);
@@ -421,7 +425,7 @@ void staging(Fixture& f) {
     check(third.write({base, 64}, error), "mark partial GPU write");
     check(cache.finalize_stage(third, error) && third.deferred_uploads.size() == 1 &&
           third.deferred_uploads[0].source.size == 4096, "changed page staged once");
-    cache.commit(third);
+    commit(third);
     check(third.owned.overlaps_gpu_written(base, 64) && !third.owned.overlaps_gpu_written(base + 64, 1),
           "exact write visible immediately");
     BufferPlan fourth;
@@ -497,21 +501,21 @@ void staging(Fixture& f) {
     start();
     request(0, 16384);
     check(calls && watched.hash_bytes == 16384, "cold pages are mapped");
-    cache.commit(watched);
+    commit(watched);
     start();
     request(0, 16384);
     check(!calls && watched.clean_fast_bytes == 16384 && !watched.hash_bytes, "skip clean run without mapping");
-    cache.commit(watched);
+    commit(watched);
     cache.invalidate(base + 4096, 4096);
     start();
     request(0, 16384);
     check(calls == 1 && mapped_address == base + 4096 && mapped_size == 4096 &&
           watched.clean_fast_bytes == 12288 && watched.hash_bytes == 4096, "map only the dirty page");
-    cache.commit(watched);
+    commit(watched);
     start();
     request(64, 32);
     check(!calls && watched.clean_fast_bytes == 4096, "clean partial skips mapping");
-    cache.commit(watched);
+    commit(watched);
     start();
     check(watched.write({base + 128, 65 * 4096}, error), "large write shares first page");
     request(64, 32);
@@ -521,44 +525,44 @@ void staging(Fixture& f) {
     callbacks.memory_find = Fixture::find;
     cache.erase_digests(base, 4096);
     probe(4096, 1, "initial watched page");
-    cache.commit(watched);
+    commit(watched);
     ++src[0];
     probe(0, 0, "clean page skips hash");
     cache.invalidate(base, 1);
     probe(4096, 1, "changed page uploads");
-    cache.commit(watched);
+    commit(watched);
     cache.invalidate(base + 1, 1);
     probe(4096, 0, "false dirty keeps digest");
     check(watched.reverified_pages.size() == 1, "reverified page queued");
-    cache.commit(watched);
+    commit(watched);
     probe(0, 0, "reverified page clean");
     cache.invalidate(base, 4096);
     ++src[1];
     probe(4096, 1, "changed before race");
     std::thread writer([&] { cache.invalidate(base, 1); });
     writer.join();
-    cache.commit(watched);
+    commit(watched);
     probe(4096, 0, "invalidation survives commit");
-    cache.commit(watched);
+    commit(watched);
     start();
     watched.owned.mark_gpu_written(base + 256, 16);
     check(cache.stage(watched, {base, 64}, "partial", callbacks, &f, error), "partial upload");
     cache.end_prepare();
     probe(0, 0, "rejected partial upload preserves digest");
-    cache.commit(watched);
+    commit(watched);
     cache.erase_digests(base + 4096, 4096);
     start();
     stage(watched, 4096);
     watched.owned.mark_gpu_written(base + 256, 16);
     stage(watched, 0);
     check(watched.erased_pages.size() == 1 && watched.erased_pages.front() == base, "local erasure queued");
-    cache.commit(watched);
+    commit(watched);
     start();
     stage(watched, 4096);
     check(watched.clean_skip_bytes == 4096 && !watched.hash_bytes, "partial upload leaves static page clean");
     stage(watched, 0);
     check(watched.hash_bytes == 4096 && watched.uploads.size() == 1, "partial upload erases digest");
-    cache.commit(watched);
+    commit(watched);
     for (bool all : {false, true}) {
         cache.erase_digests(base, 8192);
         start();
@@ -572,22 +576,22 @@ void staging(Fixture& f) {
             }
         });
         dirty.join();
-        cache.commit(watched);
+        commit(watched);
         start();
         stage(watched, 0);
         check(watched.clean_skip_bytes == (all ? 0 : 4096), "static page survives only local invalidation");
         stage(watched, 4096);
         check(watched.hash_bytes == (all ? 8192 : 4096), "invalidated pages rechecked");
-        cache.commit(watched);
+        commit(watched);
     }
     probe(0, 0, "clean after recheck");
-    cache.commit(watched);
+    commit(watched);
     cache.invalidate(base, 1);
     probe(4096, 0, "reverify before large write");
     check(watched.write({base, 65 * 4096}, error), "large write after recheck");
-    cache.commit(watched);
+    commit(watched);
     probe(4096, 1, "large write erases reverified page");
-    cache.commit(watched);
+    commit(watched);
     cache.set_trust_write_notify(false);
     probe(4096, 0, "default hashes every page");
     cache.end_prepare();
@@ -603,11 +607,11 @@ void staging(Fixture& f) {
     check(cache.finalize_stage(watched, error) && watched.deferred_uploads.size() == 1 &&
           watched.hash_bytes == 4096 && watched.upload_bytes == 4096 && watched.prof_hash_wait_ticks &&
           watched.prof_buffer_stage_ticks >= watched.prof_hash_wait_ticks, "deferred hash counters");
-    cache.commit(watched);
+    commit(watched);
     probe(4096, 0, "mode change forces recheck");
-    cache.commit(watched);
+    commit(watched);
     probe(0, 0, "reverified digest clean");
-    cache.commit(watched);
+    commit(watched);
     cache.set_trust_write_notify(false);
 
     start();

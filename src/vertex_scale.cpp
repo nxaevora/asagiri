@@ -96,7 +96,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
             write.descriptorType = i ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             write.pBufferInfo = &info[i];
         }
-        if (!batch.arena->resolve(*vk_, device_, scale_shader_->set_layout, writes, set, error)) { return false; }
+        if (!batch.arena->resolve(*vk_, device_, scale_shader_->set_layout, writes, resource_destroy_gen(), set, error)) { return false; }
         vk_->cmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         vk_->cmdDispatch(cb, static_cast<uint32_t>((bytes + kGroupBytes - 1) / kGroupBytes), 1, 1);
     }

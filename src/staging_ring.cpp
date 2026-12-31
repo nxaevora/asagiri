@@ -9,12 +9,14 @@
 
 namespace asagiri_res {
 
-void StagingRing::init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator) {
+void StagingRing::init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
+                       std::atomic<uint64_t>* destroy_gen) {
     std::lock_guard lock(mutex_);
     shutdown_locked();
     device_ = device;
     loader_ = loader;
     allocator_ = allocator;
+    destroy_gen_ = destroy_gen;
 }
 
 void StagingRing::shutdown() {
@@ -91,6 +93,7 @@ bool StagingRing::create_chunk_locked(VkDeviceSize size, Chunk& chunk, std::stri
 }
 
 void StagingRing::destroy_chunk_locked(Chunk& chunk) {
+    if (chunk.buffer && destroy_gen_) { destroy_gen_->fetch_add(1, std::memory_order_release); }
     if (chunk.mapped) { loader_->unmapMemory(device_, chunk.memory); }
     if (chunk.buffer) { loader_->destroyBuffer(device_, chunk.buffer, nullptr); }
     if (chunk.memory) { allocator_->free_host_dedicated(chunk.memory); }

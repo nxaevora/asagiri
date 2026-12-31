@@ -203,21 +203,31 @@ void TextureInitTracker::finish(bool accepted) noexcept {
     previous_.clear();
 }
 
+void TextureImage::evict() {
+    // In-flight leases can still pin an image after replacement at the same guest address.
+    ++layout_rev;
+    if (destroy_gen_) { destroy_gen_->fetch_add(1, std::memory_order_release); }
+}
+
 TextureImage::~TextureImage() {
+    if (image && destroy_gen_) { destroy_gen_->fetch_add(1, std::memory_order_release); }
     for (const auto& [key, view] : views_) { loader_->destroyImageView(device_, view, nullptr); }
     if (image) { loader_->destroyImage(device_, image, nullptr); }
     if (allocation_.valid()) { allocator_->free_device(allocation_); }
 }
 
 TextureSampler::~TextureSampler() {
+    if (sampler && destroy_gen_) { destroy_gen_->fetch_add(1, std::memory_order_release); }
     if (sampler) { loader_->destroySampler(device_, sampler, nullptr); }
 }
 
-void TextureCache::init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator) {
+void TextureCache::init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
+                        std::atomic<uint64_t>* destroy_gen) {
     shutdown();
     device_ = device;
     loader_ = loader;
     allocator_ = allocator;
+    destroy_gen_ = destroy_gen;
 }
 
 void TextureCache::shutdown() {
@@ -272,6 +282,7 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     result->device_ = device_;
     result->loader_ = loader_;
     result->allocator_ = allocator_;
+    result->destroy_gen_ = destroy_gen_;
     result->gva = desc.address;
     result->storage_size = size;
     result->layer_stride = stride;
@@ -385,6 +396,7 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& 
         // Old leases stay alive through their fences. A new descriptor supersedes prior definitions at this GVA.
         for (auto it = by_gva_.lower_bound(desc.address); it != by_gva_.end() && it->first == desc.address;) {
             if (it->second.image == image) { break; }
+            it->second.image->evict();
             it = by_gva_.erase(it);
         }
         ++generation_;
@@ -470,6 +482,7 @@ void TextureCache::invalidate(uint64_t gva, uint64_t size) {
 void TextureCache::invalidate_batch(std::span<const Span> spans) {
     if (spans.empty() || by_gva_.empty()) { return; }
     if (!spans.front().address && spans.front().size == UINT64_MAX) {
+        for (auto& [address, entry] : by_gva_) { entry.image->evict(); }
         by_gva_.clear();
         max_storage_size_ = 0;
         ++generation_;
@@ -484,6 +497,7 @@ void TextureCache::invalidate_batch(std::span<const Span> spans) {
         const auto end = span.address + std::min(span.size, UINT64_MAX - span.address);
         while (it != by_gva_.end() && it->first < end) {
             if (it->first >= span.address || it->second.image->storage_size > span.address - it->first) {
+                it->second.image->evict();
                 it = by_gva_.erase(it);
             } else {
                 ++it;
@@ -562,6 +576,7 @@ std::shared_ptr<TextureSampler> TextureCache::sampler(const SamplerKey& key, std
             error = "all cached samplers are in flight";
             return {};
         }
+        if (destroy_gen_) { destroy_gen_->fetch_add(1, std::memory_order_release); }
         samplers_.erase(oldest);
     }
     VkSamplerCreateInfo info{};
@@ -593,6 +608,7 @@ std::shared_ptr<TextureSampler> TextureCache::sampler(const SamplerKey& key, std
         return {};
     }
     result->sampler = handle;
+    result->destroy_gen_ = destroy_gen_;
     result->device_ = device_;
     result->loader_ = loader_;
     result->last_use_ = ++serial_;

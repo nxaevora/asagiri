@@ -466,26 +466,18 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
     return true;
 }
 
-static uint8_t color_attachment_mask(std::span<const Image> colors, const TextureImage* image) {
-    uint8_t mask = 0;
-    for (size_t i = 0; i < colors.size() && i < 8; ++i) {
-        if (colors[i].get() == image) { mask |= 1u << i; }
-    }
-    return mask;
-}
-
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                       std::span<const Image> attachments, uint8_t& color_general_mask,
-                      VkDescriptorImageInfo& out, std::string& error, bool* out_is_static) {
+                      VkDescriptorImageInfo& out, std::string& error, const TextureImage** out_dynamic) {
     auto* cached = sample.cache_id && !sample.upload && batch.storage_images.empty() &&
                    sample.cache_id < record_.resolved_samples.size() ? &record_.resolved_samples[sample.cache_id] : nullptr;
     if (cached && cached->valid && (cached->is_static ||
-        (cached->layout_rev == record_.image_layout_rev &&
-         (!cached->raw_image || !color_attachment_mask(attachments, cached->raw_image)) &&
-         (cached->is_fallback || (cached->raw_image == depth.get()) == cached->is_depth)))) {
+        (cached->raw_image && cached->image_layout_rev == cached->raw_image->layout_rev &&
+         cached->effect_rev == record_.effect_point_rev && !color_attachment_mask(attachments, cached->raw_image) &&
+         (cached->raw_image == depth.get()) == cached->is_depth))) {
         out = cached->info;
         read_only |= cached->is_depth;
-        if (out_is_static) { *out_is_static = cached->is_static; }
+        if (out_dynamic) { *out_dynamic = cached->is_static ? nullptr : cached->raw_image; }
         return true;
     }
     const auto& tic = sample.tic;
@@ -497,7 +489,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         }
         if (!textures_.null_sampled(cb, sample.shader_type, sample.shadow, out, error)) { return false; }
         if (cached) { *cached = {record_.image_layout_rev, nullptr, out, false, true, true, true}; }
-        if (out_is_static) { *out_is_static = true; }
+        if (out_dynamic) { *out_dynamic = nullptr; }
         return true;
     }
     uint32_t base_layer = 0;
@@ -529,9 +521,10 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     out = {sampler->sampler, view, layout};
     const bool is_static = !mask && image != depth && !storage && !batch.was_layout_mutated(image->gva);
     if (cached && !mask) {
-        *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true, is_static};
+        *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true, is_static,
+                   image->layout_rev, record_.effect_point_rev};
     }
-    if (out_is_static) { *out_is_static = is_static; }
+    if (out_dynamic) { *out_dynamic = is_static ? nullptr : image.get(); }
     return true;
 }
 

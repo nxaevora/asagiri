@@ -236,8 +236,11 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     if (writes.empty()) { return; }
     sorted_.clear();
     sorted_.reserve(writes.size());
+    bool ordered = true;
     for (size_t i = 0; i < writes.size(); ++i) {
-        if (range_ok(writes[i].address, writes[i].length)) { sorted_.push_back(i); }
+        if (!range_ok(writes[i].address, writes[i].length)) { continue; }
+        if (!sorted_.empty() && writes[sorted_.back()].address > writes[i].address) { ordered = false; }
+        sorted_.push_back(i);
     }
     if (sorted_.empty()) { return; }
     // Each write can split at most one interval into three. Reserve before modifying any live entry.
@@ -245,13 +248,47 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
 #ifdef ASAGIRI_TEST_PUBLICATION
     if (asagiri_test_fail_publication) { throw std::bad_alloc{}; }
 #endif
-    merged_.reserve(entries_.size() + 2 * sorted_.size());
     active_.reserve(sorted_.size());
-    std::sort(sorted_.begin(), sorted_.end(), [&](size_t a, size_t b) {
-        return writes[a].address < writes[b].address ||
-               (writes[a].address == writes[b].address && a < b);
-    });
+    if (!ordered) {
+        std::sort(sorted_.begin(), sorted_.end(), [&](size_t a, size_t b) {
+            return writes[a].address < writes[b].address ||
+                   (writes[a].address == writes[b].address && a < b);
+        });
+    }
 
+    // Repeated pending writers often replace complete intervals. Validate
+    // the entire batch before touching a live owner. Pending writes cannot
+    // merge with neighbors, and equal addresses retain submission order.
+    if (!entries_.empty()) {
+        auto prior = first_after(entries_, writes[sorted_.front()].address);
+        for (auto index : sorted_) {
+            const auto& w = writes[index];
+            while (prior != entries_.end() && prior->end <= w.address) { ++prior; }
+            if (!w.writer_serial || w.device_buffer || prior == entries_.end() ||
+                prior->start != w.address || prior->end != w.address + w.length) { break; }
+            active_.push_back(size_t(prior - entries_.begin()));
+        }
+        if (active_.size() == sorted_.size()) {
+            for (size_t i = 0; i < sorted_.size(); ++i) {
+                const auto& w = writes[sorted_[i]];
+                auto& e = entries_[active_[i]];
+                e = {w.address, w.address + w.length, RangeState::GPU_WRITTEN, w.writer_sync_token,
+                     w.writer_fence, 0, 0, w.owner, w.writer_serial};
+                if (w.inline_len) {
+                    slice_inline(w.inline_data.data(), w.inline_len, w.address, e.start, e.end,
+                                 e.inline_len, e.inline_data);
+                    e.inline_immediate = e.inline_len && w.inline_immediate;
+                }
+            }
+            active_.clear();
+            sorted_.clear();
+            compact_if_needed();
+            return;
+        }
+        active_.clear();
+    }
+
+    merged_.reserve(entries_.size() + 2 * sorted_.size());
     // Sweep sorted starts with a heap of original ordinals. Expired writers hidden beneath
     // a newer one are discarded lazily. Each ordinal enters and leaves the heap once.
     const auto older = [](size_t a, size_t b) { return a < b; };

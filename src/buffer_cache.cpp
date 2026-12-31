@@ -203,7 +203,10 @@ void PageDigestTable::erase_range(uint64_t lo, uint64_t hi) {
 }
 
 DeviceBuffer::~DeviceBuffer() {
-    if (buffer) { vk->destroyBuffer(device, buffer, nullptr); }
+    if (buffer) {
+        evict();
+        vk->destroyBuffer(device, buffer, nullptr);
+    }
     if (memory.valid()) { allocator->free_device(memory); }
 }
 
@@ -361,10 +364,12 @@ BufferCache::~BufferCache() {
     for (auto& worker : workers_) { worker.join(); }
 }
 
-void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging) {
+void BufferCache::init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging,
+                       std::atomic<uint64_t>* destroy_gen) {
     device_ = device;
     vk_ = vk;
     allocator_ = allocator;
+    destroy_gen_ = destroy_gen;
     staging_ = staging;
     max_threads_ = hash_threads();
 #if defined(_WIN32)
@@ -592,6 +597,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                     bytes = stage_scratch_.data();
                 }
                 if (!upload(cursor, bytes, len)) { return false; }
+                if (plan.profile) { ++plan.prof_subpage_uploads; }
                 plan.staged_subpages.mark_gpu_written(cursor, len);
                 cursor += len;
             }
@@ -800,7 +806,8 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
     }
 }
 
-void BufferCache::commit(const BufferPlan& plan) {
+void BufferCache::commit_clean_digests(const BufferPlan& plan) {
+    if (plan.digests.empty() && plan.reverified_pages.empty()) { return; }
     std::lock_guard lock(digest_mutex_);
     // An invalidation during preparation must survive publication of this snapshot.
     auto& dirty = in_prepare_invalidated_;
@@ -823,23 +830,34 @@ void BufferCache::commit(const BufferPlan& plan) {
                                    [](auto e, uint64_t at) { return e.end <= at; });
         return it == dirty.end() || it->start >= page + kPage;
     };
-    for (auto page : plan.erased_pages) { digests_.erase_range(page, page + kPage); }
-    for (const auto& w : plan.writes) {
-        const auto span = w.span;
-        if (span.size <= 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
-    }
+    // Large writes bypass written_pages. Keep those pages out of the
+    // speculative publication too, including partial edge pages.
+    auto read_only = [&](uint64_t page) {
+        return !plan.written_pages.contains(page) &&
+               (!plan.has_large_write || !plan.batch_writes.overlaps_gpu_written(page, kPage));
+    };
     for (const auto& [address, digest] : plan.digests) {
-        if (!plan.written_pages.contains(address)) { digests_.insert_or_assign(address, digest, can_mark_clean(address)); }
+        if (read_only(address)) { digests_.insert_or_assign(address, digest, can_mark_clean(address)); }
     }
     if (trust_write_notify_ && !in_prepare_clear_all_) {
         for (auto address : plan.reverified_pages) {
-            if (!plan.written_pages.contains(address) && can_mark_clean(address)) { digests_.mark_clean(address); }
+            if (read_only(address) && can_mark_clean(address)) { digests_.mark_clean(address); }
         }
     }
-    // Large writes bypass the page index and must also remove any newly staged digests.
+}
+
+void BufferCache::commit_writes(const BufferPlan& plan) noexcept {
+    std::lock_guard lock(digest_mutex_);
+    for (auto page : plan.erased_pages) { digests_.erase_range(page, page + kPage); }
+    // Consecutive counter writes often share a page. No seed can
+    // intervene while digest_mutex_ is held.
+    uint64_t last_page = UINT64_MAX;
     for (const auto& w : plan.writes) {
-        const auto span = w.span;
-        if (span.size > 64 * kPage) { digests_.erase_range(span.address, span.address + span.size); }
+        const auto end = w.span.address + w.span.size;
+        const auto page = (end - 1) / kPage;
+        if (page == last_page && w.span.address / kPage == page) { continue; }
+        digests_.erase_range(w.span.address, end);
+        last_page = page;
     }
     reset_prepare_locked(false);
 }
@@ -849,6 +867,7 @@ Buffer BufferCache::create(uint64_t start, uint64_t end, std::string& error) {
     result->device = device_;
     result->vk = vk_;
     result->allocator = allocator_;
+    result->destroy_gen = destroy_gen_;
     result->start = start;
     result->end = end;
     VkBufferCreateInfo info{};
@@ -960,6 +979,7 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
         for (auto it = begin; it != stop; ++it) {
             const auto& old = *it;
             plan.pin(old);
+            old->evict();
             const VkBufferCopy copy{0, old->start - start, old->end - old->start};
             vk_->cmdCopyBuffer(cb, old->buffer, buffer->buffer, 1, &copy);
         }
@@ -969,7 +989,8 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
         plan.pin(buffer);
     }
     auto emit_upload = [&](const BufferPlan::Upload& upload) {
-        const auto dst = resolve({upload.address, upload.source.size});
+        // The requests above already pin all destinations after migration.
+        const auto* dst = resolve_raw({upload.address, upload.source.size});
         if (!dst) { error = "missing upload destination"; return false; }
         const VkBufferCopy copy{upload.source.offset, upload.address - dst->start, upload.source.size};
         // Only a write or a partial mapping can make a page appear twice.

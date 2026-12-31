@@ -25,6 +25,10 @@ struct DeviceBuffer {
     MemorySlice memory;
     uint64_t start = 0, end = 0;
 
+    std::atomic<uint64_t>* destroy_gen = nullptr;
+    void evict() const {
+        if (destroy_gen) { destroy_gen->fetch_add(1, std::memory_order_release); }
+    }
     ~DeviceBuffer();
 };
 
@@ -136,7 +140,7 @@ struct BufferPlan {
         uint32_t count = 0;
     };
     Profile* profile = nullptr;
-    uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0;
+    uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
     std::vector<uint64_t> erased_pages;
     std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
@@ -171,7 +175,7 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
-        prof_buffer_stage_ticks = prof_hash_wait_ticks = 0;
+        prof_buffer_stage_ticks = prof_hash_wait_ticks = prof_subpage_uploads = 0;
         if (++staged_spans_epoch == 0) {
             for (auto& set : staged_spans) { set[0].epoch = set[1].epoch = 0; }
             staged_spans_epoch = 1;
@@ -215,7 +219,8 @@ void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
 class BufferCache {
 public:
     ~BufferCache();
-    void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging);
+    void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging,
+              std::atomic<uint64_t>* destroy_gen = nullptr);
     bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                std::string& error);
     bool finalize_stage(BufferPlan& plan, std::string& error);
@@ -226,7 +231,10 @@ public:
     void end_prepare() noexcept;
     void erase_digests(uint64_t address, uint64_t size);
     void seed_digests(std::span<const PendingDigest> pages, const RangeTable& live);
-    void commit(const BufferPlan& plan);
+    // Single submitter. Publish input digests before taking the range lock,
+    // then retire written digests under that lock after publishing writers.
+    void commit_clean_digests(const BufferPlan& plan);
+    void commit_writes(const BufferPlan& plan) noexcept;
 
     // Only the recorder changes the region map. Resolve all requests before emitting the first draw.
     bool upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error);
@@ -241,6 +249,7 @@ private:
     const VulkanLoader* vk_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
     StagingRing* staging_ = nullptr;
+    std::atomic<uint64_t>* destroy_gen_ = nullptr;
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
     std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;

@@ -1274,30 +1274,35 @@ DecodeResult decode_command_list(const uint8_t* data, size_t length) {
     }
 }
 
-void DecodedStream::reserve_bytes(size_t bytes) {
+void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
     // Budget one byte of compact ops and half a byte of arena per input byte.
     // A growing sequence of short lists must not copy the entire prefix on each append.
-    auto grow = [](auto& v, size_t extra) {
+    auto grow = [reallocs](auto& v, size_t extra) {
         const size_t limit = std::min<size_t>(UINT32_MAX, v.max_size());
         const auto need = v.size() + std::min(extra, limit - v.size());
         const auto cap = v.capacity();
-        if (need > cap) { v.reserve(std::max(need, cap + std::min(cap, limit - cap))); }
+        if (need > cap) {
+            v.reserve(std::max(need, cap + std::min(cap, limit - cap)));
+            if (reallocs) { ++*reallocs; }
+        }
     };
     grow(ops, bytes / sizeof(CompactOp));
     grow(arena, bytes / 16);
 }
 
-bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error) {
+bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
+                                  uint64_t* reallocs) {
     const size_t begin = out.ops.size(), first_word = out.arena.size();
     error.clear();
     try {
-        if (data && length) { out.reserve_bytes(length); }
+        if (data && length) { out.reserve_bytes(length, reallocs); }
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             static_assert(std::is_trivially_copyable_v<T>);
             T value{};
             if (!decode(p, raw, native, value, err)) { return false; }
             if (out.ops.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+            if (out.ops.size() == out.ops.capacity() && reallocs) { ++*reallocs; }
             auto& op = out.ops.emplace_back();
             op.code = static_cast<uint16_t>(code);
             op.offset = offset;
@@ -1318,6 +1323,7 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
                 const size_t words_add = (bytes + 7) / 8;
                 if (words_add > UINT32_MAX - out.arena.size()) { throw std::bad_alloc(); }
                 op.arena = {uint32_t(out.arena.size()), uint32_t(bytes)};
+                if (out.arena.size() + words_add > out.arena.capacity() && reallocs) { ++*reallocs; }
                 out.arena.resize(out.arena.size() + words_add);
                 auto* dst = reinterpret_cast<uint8_t*>(out.arena.data() + op.arena.word);
                 if constexpr (std::is_same_v<T, BindProgram>) {

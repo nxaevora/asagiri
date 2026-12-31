@@ -56,6 +56,10 @@ void buffers(Backend& backend) {
         check(batch.pipe_rev == rev, "vertex revision");
         for (auto* state : {&candidate.state, &recorded}) {
             auto* slot = state->bindings.find_buffer(kind, 0, 3);
+            if (state == &recorded && kind < 2) {
+                check(!slot && !state->dirty_mask, "private replay skips UBO and SSBO");
+                continue;
+            }
             check(state->dirty_mask == reference.dirty_mask && (b.size ? slot && slot->addr == 4096 &&
                   slot->size == b.size : !slot), "compact binding parity");
         }
@@ -195,7 +199,7 @@ struct PrepareTest {
         render(first);
         render(second);
         auto& r = backend.record_;
-        auto& hit = r.stage_sets[id];
+        auto& hit = r.stage_sets[id].ways[0];
         const auto set = hit.set;
         const auto count = updates;
         backend.writes_.clear();
@@ -256,10 +260,13 @@ struct PrepareTest {
         auto depth = std::make_shared<TextureImage>();
         bool ro = false;
         uint8_t mask = 0;
+        b.plan.profile = &profile;
+        const auto prior = b.prof_set_hit;
         check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, {}, ro, {}, mask, error) &&
-              hit.layout_rev == r.image_layout_rev && !hit.depth, "prime depth key");
+              b.prof_set_hit == prior + 2 && !ro, "prime depth key");
         check(backend.bind_sets(b, third, cb, r.shadow.set_layout, false, depth, ro, {}, mask, error) &&
-              hit.depth == depth.get(), "depth key");
+              b.prof_set_hit == prior + 4 && !ro, "unrelated depth retains both sets");
+        b.plan.profile = nullptr;
         auto depth_desc = f.textures[kTarget];
         depth_desc.address = 0x900000;
         depth_desc.format = 0x35;

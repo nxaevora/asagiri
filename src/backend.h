@@ -18,6 +18,14 @@
 namespace asagiri_res {
 
 using Image = std::shared_ptr<TextureImage>;
+inline uint8_t color_attachment_mask(std::span<const Image> colors, const TextureImage* image) {
+    uint8_t mask = 0;
+    for (size_t i = 0; i < colors.size() && i < 8; ++i) {
+        if (colors[i].get() == image) { mask |= 1u << i; }
+    }
+    return mask;
+}
+
 using Sampler = std::shared_ptr<TextureSampler>;
 using State = asagiri_vk::VkRecordState;
 using Op = asagiri_op::DecodedOp;
@@ -313,6 +321,8 @@ struct Batch {
     uint64_t prof_decode_ticks = 0, prof_prep_stage_ticks = 0, prof_texture_prepare_ticks = 0;
     uint64_t prof_stage_ubo_ticks = 0, prof_stage_ssbo_ticks = 0;
     void flush_profile_ticks() const;
+    uint64_t prof_stage_hit_ticks = 0, prof_stage_handle_ticks = 0, prof_stage_indexed_ticks = 0;
+    uint64_t prof_validate_ticks = 0, prof_decode_reallocs = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;
@@ -348,10 +358,12 @@ class DescriptorPoolArena {
     };
     std::unordered_map<VkDescriptorSetLayout, SetStock> stocks_;
     size_t total_sets_ = 0;
+    uint64_t cached_destroy_gen_ = 0;
+    void invalidate(uint64_t gen);
     static constexpr size_t kMaxRecycledSets = 4096;
     bool resolve_key(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, std::span<VkWriteDescriptorSet>,
                      VkDescriptorUpdateTemplate, std::span<const DescriptorTemplateSlot>,
-                     std::span<const VkDescriptorType>, VkDescriptorSet&, std::string&);
+                     std::span<const VkDescriptorType>, uint64_t gen, VkDescriptorSet&, std::string&);
     struct Chunk {
         VkDescriptorPool pool{};
         uint32_t sets = 0;
@@ -373,34 +385,53 @@ class DescriptorPoolArena {
 public:
     bool resolve_template(const VulkanLoader&, VkDevice, VkDescriptorSetLayout, VkDescriptorUpdateTemplate,
                           std::span<const DescriptorTemplateSlot>, std::span<const VkDescriptorType>,
-                          VkDescriptorSet&, std::string&);
+                          uint64_t shader_uid, uint64_t gen, VkDescriptorSet&, std::string&);
     uint64_t updates = 0;
     std::vector<VkBufferView> views;
-    bool reset(const VulkanLoader&, VkDevice);
+    bool reset(const VulkanLoader&, VkDevice, uint64_t gen);
     void destroy(const VulkanLoader&, VkDevice);
     bool resolve(const VulkanLoader&, VkDevice, VkDescriptorSetLayout,
-                 std::span<VkWriteDescriptorSet>, VkDescriptorSet&, std::string&);
+                 std::span<VkWriteDescriptorSet>, uint64_t gen, VkDescriptorSet&, std::string&);
 };
 
 struct RecordContext {
+    // Shared by descriptor misses on the recording thread. Never referenced by a recorded command.
+    VkDescriptorBufferInfo local_bufs[asagiri_vk::kEntryLimit];
+    DescriptorTemplateSlot slots[asagiri_vk::kTemplateSlots];
+    VkDescriptorType types[asagiri_vk::kTemplateSlots];
+    uint64_t upload_ticks = 0, access_ticks = 0, sets_ticks = 0, pipe_draw_ticks = 0;
+    uint64_t miss_first_use = 0, miss_no_id = 0, miss_layout = 0, miss_dyn_backing = 0, miss_other = 0;
+
     struct StageSetEntry {
         uint8_t dyn_count = 0;
         VkDescriptorBufferInfo dyn_info[asagiri_vk::kMaxDynamicCb]{};
         uint32_t dyn_static_off[asagiri_vk::kMaxDynamicCb]{};
-        uint64_t layout_rev = 0, shader_uid = 0, access_barrier = 0;
+        // Non-owning image keys are pinned in batch.images until recording completes.
+        static constexpr uint8_t kMaxDynImages = 8;
+        const TextureImage* dyn_images[kMaxDynImages]{};
+        uint64_t dyn_image_revs[kMaxDynImages]{};
+        uint8_t dyn_image_count = 0, dyn_depth_mask = 0;
+        bool dyn_image_overflow = false;
+        uint64_t layout_rev = 0, effect_rev = 0, shader_uid = 0;
         const TextureImage* depth = nullptr;
         uint8_t color_count = 0;
         std::array<const TextureImage*, 8> colors{};
         bool depth_ro = false, uses_dynamic_image = false;
         VkDescriptorSet set{};
     };
-    uint64_t image_layout_rev = 1, barrier_serial = 1;
-    std::vector<StageSetEntry> stage_sets;
+    struct StageSetBucket {
+        StageSetEntry ways[2];
+        uint8_t rr = 0;
+        uint64_t access_barrier = 0;
+    };
+    uint64_t image_layout_rev = 1, effect_point_rev = 1, barrier_serial = 1;
+    std::vector<StageSetBucket> stage_sets;
     struct ResolvedSampleEntry {
         uint64_t layout_rev = 0;
         const TextureImage* raw_image = nullptr;
         VkDescriptorImageInfo info{};
         bool is_depth = false, is_fallback = false, valid = false, is_static = false;
+        uint64_t image_layout_rev = 0, effect_rev = 0;
     };
     std::vector<ResolvedSampleEntry> resolved_samples;
     struct Memo {
@@ -434,6 +465,11 @@ struct RecordContext {
     void defer_control(Span);
     void flush_xfb_control(const VulkanLoader&, VkCommandBuffer);
     std::vector<Span> written, read;
+    uint64_t state_epoch = 0, written_rev = 1;
+    struct ReadSeen {
+        uint64_t address, size, barrier, revision;
+    };
+    ReadSeen read_seen[512]{};
     VkPipelineStageFlags sources = 0;
     VkAccessFlags writes = 0;
     bool storage_written = false, counters_written = false;
@@ -446,9 +482,12 @@ struct RecordContext {
 
 class Backend {
     friend struct PrepareTest;
+    // Like memory_, this outlives all device resources, including slot and readback leases.
+    std::atomic<uint64_t> resource_destroy_gen_{1};
     DeviceMemoryAllocator memory_;
 public:
     ~Backend();
+    uint64_t resource_destroy_gen() const { return resource_destroy_gen_.load(std::memory_order_acquire); }
     void init(VkDevice device, const VulkanLoader& vk, const asagiri_create_info& info, asagiri_objects::Cache& cache);
     void invalidate(Span span);
     void drain_invalidations(Batch& batch);
@@ -560,12 +599,15 @@ private:
     bool prepare_texture_index(Batch& batch, const State& state, uint32_t& out_index, uint32_t handle,
                                uint32_t flags, std::string& error, bool storage = false,
                                std::vector<Span>* out_spans = nullptr);
+    struct StageSetBuild;
+    bool build_stage_set(Batch&, Stage&, VkCommandBuffer, const Image& depth, std::span<const Image> attachments,
+                         RecordContext::StageSetBucket*, StageSetBuild&, std::string&);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::span<const Image> attachments,
                    uint8_t& color_general_mask, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
-                 VkDescriptorImageInfo& out, std::string& error, bool* out_is_static = nullptr);
+                 VkDescriptorImageInfo& out, std::string& error, const TextureImage** out_dynamic = nullptr);
     bool render_dispatch(Batch&, Work&, VkCommandBuffer, State&, const asagiri_op::Dispatch&, std::string&);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);

@@ -116,7 +116,14 @@ bool Backend::init_feedback(Batch& batch, VkCommandBuffer cb, std::string& error
 }
 
 void RecordContext::flush_xfb_control(const VulkanLoader& vk, VkCommandBuffer cb) {
-    if (pending_xfb_updates.empty() && pending_xfb_copies.empty()) { return; }
+    if (pending_xfb_updates.empty() && pending_xfb_copies.empty()) {
+        // A failed allocation can leave a span without a queued command.
+        if (!pending_xfb_spans.empty()) {
+            pending_xfb_spans.clear();
+            ++written_rev;
+        }
+        return;
+    }
     pass.end(vk, cb);
     if (std::any_of(pending_xfb_copies.begin(), pending_xfb_copies.end(),
                     [](const auto& copy) { return copy.need_xfb_barrier; })) {
@@ -144,6 +151,7 @@ void RecordContext::flush_xfb_control(const VulkanLoader& vk, VkCommandBuffer cb
     pending_xfb_updates.clear();
     pending_xfb_copies.clear();
     pending_xfb_spans.clear();
+    ++written_rev;
 }
 
 bool Backend::record_feedback(Batch& batch, VkCommandBuffer cb, const Work& work, const TransformFeedback& op,

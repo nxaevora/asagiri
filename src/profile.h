@@ -29,8 +29,13 @@ struct Profile {
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
 
+    Counter stage_hit{}, stage_miss{}, stage_handle{}, stage_indexed{}, prep_validate{}, subpage_uploads{}, decode_reallocs{};
+
     alignas(64) Counter record{};
     Counter memo_hit{}, memo_miss{}, rec_set_hit{}, rec_set_miss{}, hash_bytes{}, upload_bytes{}, vk_updates{}, rec_passes{};
+
+    Counter rec_upload{}, rec_access{}, rec_sets{}, rec_pipe_draw{};
+    Counter miss_first_use{}, miss_no_id{}, miss_layout{}, miss_dyn_backing{}, miss_other{};
 
     alignas(64) Counter rb_wait{};
     Counter rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{}, rb_inline{};
@@ -90,7 +95,11 @@ struct Profile {
         const auto prep_us = micros(prep_stage), ubo_us = micros(stage_ubo), ssbo_us = micros(stage_ssbo);
         const auto texture_us = micros(texture_prepare);
         const auto self_us = std::max(0.0, prep_us - ubo_us - ssbo_us - texture_us);
-        char line[1024];
+        const auto total_us = average(prep_total) / 1000, decode_us = micros(decode), buffer_us = micros(buffer_stage);
+        const auto validate_us = micros(prep_validate);
+        const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us -
+                                            std::max(0.0, buffer_us - ubo_us - ssbo_us));
+        char line[2048];
         std::snprintf(line, sizeof(line),
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
                       "record_us=%.1f rb_wait_us=%.1f rb_copy_us=%.1f rb_calls=%.1f rb_entries=%.1f rb_kb=%.1f rb_inline=%.1f "
@@ -98,16 +107,25 @@ struct Profile {
                       "prep_stage_us=%.1f prep_total_us=%.1f submit_commit_us=%.1f "
                       "memo=%.1f/%.1f rec_set=%.1f/%.1f hash_kb=%.1f up_kb=%.1f vk_upd=%.1f passes=%.1f "
                       "clean_skip_kb=%.1f span_hit=%.1f clean_fast_kb=%.1f stage_ubo_us=%.1f memo_skip=%.1f "
-                      "stage_ssbo_us=%.1f hash_wait_us=%.1f stage_self_us=%.1f",
-                      static_cast<unsigned long long>(frames), micros(decode), micros(buffer_stage),
+                      "stage_ssbo_us=%.1f hash_wait_us=%.1f stage_self_us=%.1f "
+                      "stage_hit_us=%.1f stage_miss_us=%.1f stage_handle_us=%.1f stage_indexed_us=%.1f "
+                      "prep_validate_us=%.1f prep_other_us=%.1f subpage_uploads=%.1f decode_reallocs=%.1f "
+                      "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
+                      "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f",
+                      static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
                       average(rb_inline), average(submit_wait) / 1000, average(draws), average(xfb_draws), average(uploads),
-                      prep_us, average(prep_total) / 1000, average(submit_commit) / 1000,
+                      prep_us, total_us, average(submit_commit) / 1000,
                       average(memo_hit), average(memo_miss), average(rec_set_hit), average(rec_set_miss),
                       average(hash_bytes) / 1024, average(upload_bytes) / 1024, average(vk_updates), average(rec_passes),
                       average(clean_skip_bytes) / 1024, average(span_hits), average(clean_fast_bytes) / 1024,
-                      ubo_us, average(memo_ineligible), ssbo_us, micros(hash_wait), self_us);
+                      ubo_us, average(memo_ineligible), ssbo_us, micros(hash_wait), self_us,
+                      micros(stage_hit), micros(stage_miss), micros(stage_handle), micros(stage_indexed),
+                      validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
+                      micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
+                      average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
+                      average(miss_other));
         frames = 0;
         start = now;
         start_fast = now_fast;
@@ -115,7 +133,7 @@ struct Profile {
     }
 };
 
-// The submission thread owns the accumulator until queue publication.
+// Each accumulator is private to the submitter or recorder until its batch flush.
 class BatchTimer {
     uint64_t* accum_;
     uint64_t start_;
@@ -123,9 +141,14 @@ public:
     BatchTimer(bool enabled, uint64_t& accum) : accum_(enabled ? &accum : nullptr) {
         if (enabled) { start_ = Profile::fast_now(); }
     }
-    ~BatchTimer() {
-        if (accum_) { *accum_ += Profile::fast_now() - start_; }
+    uint64_t finish() {
+        if (!accum_) { return 0; }
+        const auto elapsed = Profile::fast_now() - start_;
+        *accum_ += elapsed;
+        accum_ = nullptr;
+        return elapsed;
     }
+    ~BatchTimer() { finish(); }
 };
 
 class ProfileTimer {

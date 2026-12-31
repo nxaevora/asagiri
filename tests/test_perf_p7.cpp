@@ -91,7 +91,7 @@ void descriptors() {
     auto resolve = [&](unsigned layout = 1) {
         VkDescriptorSet set{};
         std::string error;
-        check(arena.resolve(vk, {}, u64_to_handle<VkDescriptorSetLayout>(layout), writes, set, error), "resolve");
+        check(arena.resolve(vk, {}, u64_to_handle<VkDescriptorSetLayout>(layout), writes, 1, set, error), "resolve");
         return set;
     };
     const auto first = resolve();
@@ -172,15 +172,15 @@ void profile() {
     p.report(p.start + 5s, end, true, log, &line);
     check(line.contains("frames=2 decode_us=1.0 buffer_stage_us=7.0 texture_prepare_us=3.0") &&
           line.contains("prep_stage_us=15.0") && line.contains("stage_ubo_us=1.0") &&
-          line.ends_with("stage_ssbo_us=2.0 hash_wait_us=4.0 stage_self_us=9.0") &&
+          line.contains("stage_ssbo_us=2.0 hash_wait_us=4.0 stage_self_us=9.0") &&
           p.start_fast == end && !p.stage_ubo && !p.stage_ssbo && !p.texture_prepare && !p.hash_wait &&
           !p.buffer_stage && !p.prep_stage && !p.decode, "calibrate and drain batch ticks");
     p.stage_ssbo = 2000;
     p.report(p.start + 5s, end, true, log, &line);
-    check(line.ends_with("stage_ssbo_us=0.0 hash_wait_us=0.0 stage_self_us=0.0"), "zero tick interval");
+    check(line.contains("stage_ssbo_us=0.0 hash_wait_us=0.0 stage_self_us=0.0"), "zero tick interval");
     p.stage_ubo = 2000;
     p.complete(true, p.start + 5s, log, &line);
-    check(line.ends_with("stage_self_us=0.0") && !p.stage_ubo, "clamp nested timers and drain on completion");
+    check(line.contains("stage_self_us=0.0") && !p.stage_ubo, "clamp nested timers and drain on completion");
 }
 
 void submission_profile(bool enabled) {

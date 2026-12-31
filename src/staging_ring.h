@@ -29,7 +29,8 @@ public:
     static constexpr size_t kMaxIdleChunks = 16;
 
     ~StagingRing() { shutdown(); }
-    void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator);
+    void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
+              std::atomic<uint64_t>* destroy_gen = nullptr);
     void shutdown();
 
     bool allocate(uint64_t sync_token, VkDeviceSize size, VkDeviceSize alignment, StagingSlice& out,
@@ -65,6 +66,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
+    std::atomic<uint64_t>* destroy_gen_ = nullptr;
     // Only the producer touches the unpublished tail. Reclaim uses owner serials.
     VkBuffer hot_buffer_{};
     uint8_t* hot_mapped_ = nullptr;

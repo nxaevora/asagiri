@@ -64,6 +64,11 @@ struct RecordedStateShadow {
     VkDescriptorSet sets[5]{};
     uint32_t dyn_count[5]{}, dyn_offsets[5][kMaxDynamicCb]{};
     VkPipelineLayout set_layout{};
+    // Track only the slots used by the previous draw. A source can be rebound
+    // while unused, then become live again after its dirty bit was cleared.
+    uint32_t vb_used_mask{};
+    uint8_t vb_source[16]{};
+    VertexScale vb_scale[16]{};
     VkBuffer vertices[17]{}, index{};
     VkDeviceSize offsets[17]{}, index_offset{};
     VkIndexType index_type{};

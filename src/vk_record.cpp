@@ -446,6 +446,7 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
     switch (op.code) {
         case kNvnOpSetViewport: {
             state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynViewportScissor;
             const Viewport& value = std::get<Viewport>(op.value);
             ViewportState& vp = state.viewports[value.index];
             vp.x = value.x;
@@ -458,6 +459,7 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
         }
         case kNvnOpSetScissor: {
             state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynViewportScissor;
             const Scissor& value = std::get<Scissor>(op.value);
             auto& scissor = state.scissors[value.index];
             state.has_scissor[value.index] = true;
@@ -473,6 +475,7 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
         }
         case kNvnOpSetStencil: {
             state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynStencil;
             const Stencil& value = std::get<Stencil>(op.value);
             const VkStencilFaceFlags face_mask = static_cast<VkStencilFaceFlags>(value.face);
             for (unsigned side = 0; side < 2; ++side) {
@@ -490,6 +493,7 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
         }
         case kNvnOpSetBlendColor: {
             state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynBlendConst;
             const BlendColor& value = std::get<BlendColor>(op.value);
             auto& constants = state.blend_constants;
             for (uint32_t i = 0; i < kColorComponentCount; ++i) { constants[i] = bits_to_float(value.color[i]); }
@@ -504,6 +508,7 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
         }
         case kNvnOpSetDepthRange: {
             state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynViewportScissor;
             const DepthRange& value = std::get<DepthRange>(op.value);
             state.pipeline.depth_range_index = value.index;
             state.pipeline.depth_range_mode = value.depth_mode;
@@ -514,9 +519,13 @@ void apply_state(const VkRecordContext& context, VkRecordState& state, const aut
             break;
         }
         case kNvnOpSetRaster: {
-            if (std::get<SetRaster>(op.value).which == 3) { state.dirty_mask |= kDirtyFixedState; }
-            state.dirty_mask |= kDirtyDynamicState;
             const SetRaster& value = std::get<SetRaster>(op.value);
+            if (value.which == 3) {
+                state.dirty_mask |= kDirtyFixedState;
+                ++state.fixed_state_rev;
+            }
+            state.dirty_mask |= kDirtyDynamicState;
+            state.dynamic_dirty_mask |= kDynRasterDepth;
             merge_raster(state.pipeline.raster, value);
             if (context.command_buffer && value.which == kRasterWhichDepthBounds) {
                 context.functions.set_depth_bounds(context.command_buffer, value.values.min_depth,
@@ -582,7 +591,10 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             break;
         }
         case kNvnOpSetRenderTargets: {
+            ++state.fb_rev;
             state.dirty_mask |= kDirtyTargets;
+            // An equal-size target swap can add or remove the depth/stencil attachment.
+            state.dynamic_dirty_mask |= kDynViewportScissor | kDynStencil | kDynRasterDepth;
             const RenderTargets& value = std::get<RenderTargets>(op.value);
             state.framebuffer.count = value.count;
             for (uint32_t i = 0; i < kMaxRenderTargets; ++i) { state.framebuffer.color[i] = value.color[i]; }
@@ -691,6 +703,7 @@ void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
     state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
     state.dirty_mask |= kDirtyBuffers;
     if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
+    if (b.kind == 2 && b.slot < asagiri_op::kMaxVertexStreams) { state.vb_dirty_mask |= 1u << b.slot; }
     if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
 }
 

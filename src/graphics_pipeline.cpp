@@ -351,16 +351,17 @@ bool raster_state(Raster& raster, const PipelineKey& state, const asagiri_op::Dr
     return true;
 }
 
+// Quad indices are expanded by the draw path before submission.
+constexpr VkPrimitiveTopology modes[] = {
+    VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_MAX_ENUM,
+    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
+
 bool assemble(GraphicsPipelineKey& key, Raster& raster, const PipelineKey& state, const asagiri_op::Draw& draw,
               bool read_only, std::string& error) {
-    // Quad indices are expanded by the draw path before submission.
-    static constexpr VkPrimitiveTopology modes[] = {
-        VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_MAX_ENUM,
-        VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
-        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
-        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
-        VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
-        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST};
     if (draw.mode >= std::size(modes) || draw.mode == 2) { return fail(error, "unsupported draw topology"); }
     if (draw.mode >= 10 && draw.mode <= 13 && !key.shaders[2].module) {
         return fail(error, "adjacency draw needs geometry shader");
@@ -532,7 +533,7 @@ VkResult create_pipeline(const VulkanLoader& vk, VkDevice device, VkPipelineCach
 }
 
 void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState& state, const Raster& raster,
-                 VkExtent2D extent, bool read_only, RecordedStateShadow& shadow) {
+                 VkExtent2D extent, bool read_only, RecordedStateShadow& shadow, uint8_t groups) {
     auto changed = [&](size_t slot, const auto& value) {
         static_assert(sizeof(value) <= sizeof(shadow.dynamic[0]));
         auto* last = shadow.dynamic[slot].data();
@@ -541,39 +542,47 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
         return true;
     };
     const auto& cmd = vk.commands;
-    const auto& vp = state.viewports[0];
-    auto rect = scissor(state, extent);
-    auto viewport = upper_left_viewport(vp);
-    if (!vp.has_viewport || !vp.width || !vp.height) {
-        if (vp.has_viewport) { rect.extent = {}; }
-        viewport = {0, float(extent.height), float(extent.width), -float(extent.height), viewport.minDepth,
-                    viewport.maxDepth};
+    if (groups & kDynViewportScissor) {
+        const auto& vp = state.viewports[0];
+        auto rect = scissor(state, extent);
+        auto viewport = upper_left_viewport(vp);
+        if (!vp.has_viewport || !vp.width || !vp.height) {
+            if (vp.has_viewport) { rect.extent = {}; }
+            viewport = {0, float(extent.height), float(extent.width), -float(extent.height), viewport.minDepth,
+                        viewport.maxDepth};
+        }
+        if (changed(0, viewport)) { cmd.set_viewport(cb, 0, 1, &viewport); }
+        if (changed(1, rect)) { cmd.set_scissor(cb, 0, 1, &rect); }
     }
-    if (changed(0, viewport)) { cmd.set_viewport(cb, 0, 1, &viewport); }
-    if (changed(1, rect)) { cmd.set_scissor(cb, 0, 1, &rect); }
-    const auto& rs = state.pipeline.raster;
-    const float width = rs.line_width > 0 ? rs.line_width : 1.0f;
-    const float bias[] = {rs.polygon_offset_units, rs.polygon_offset_clamp, rs.polygon_offset_factor};
-    const float bounds[] = {std::clamp(rs.min_depth, 0.0f, 1.0f),
-                            raster.depth_bounds ? std::clamp(rs.max_depth, 0.0f, 1.0f) : 1.0f};
-    if (changed(2, width)) { vk.cmdSetLineWidth(cb, width); }
-    if (changed(3, bias)) { vk.cmdSetDepthBias(cb, bias[0], bias[1], bias[2]); }
-    if (changed(4, state.blend_constants)) { cmd.set_blend_constants(cb, state.blend_constants); }
-    if (changed(5, bounds)) { cmd.set_depth_bounds(cb, bounds[0], bounds[1]); }
-    for (uint32_t i = 0; i < 2; ++i) {
-        const auto face = i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-        const auto ref = state.stencil[kStencilWhichReference][i];
-        const auto compare = state.stencil[kStencilWhichCompareMask][i];
-        const auto write = read_only ? 0 : state.stencil[kStencilWhichWriteMask][i];
-        if (changed(6 + i, ref)) { cmd.set_stencil_reference(cb, face, ref); }
-        if (changed(8 + i, compare)) { cmd.set_stencil_compare_mask(cb, face, compare); }
-        if (changed(10 + i, write)) { cmd.set_stencil_write_mask(cb, face, write); }
-        const auto& s = raster.stencil[i];
-        if (vk.has_vk13_dynamic_state && changed(12 + i, s)) {
-            vk.cmdSetStencilOp(cb, face, s.fail, s.pass, s.depth_fail, s.compare);
+    if ((groups & kDynBlendConst) && changed(4, state.blend_constants)) {
+        cmd.set_blend_constants(cb, state.blend_constants);
+    }
+    if (groups & kDynRasterDepth) {
+        const auto& rs = state.pipeline.raster;
+        const float width = rs.line_width > 0 ? rs.line_width : 1.0f;
+        const float bias[] = {rs.polygon_offset_units, rs.polygon_offset_clamp, rs.polygon_offset_factor};
+        const float bounds[] = {std::clamp(rs.min_depth, 0.0f, 1.0f),
+                                raster.depth_bounds ? std::clamp(rs.max_depth, 0.0f, 1.0f) : 1.0f};
+        if (changed(2, width)) { vk.cmdSetLineWidth(cb, width); }
+        if (changed(3, bias)) { vk.cmdSetDepthBias(cb, bias[0], bias[1], bias[2]); }
+        if (changed(5, bounds)) { cmd.set_depth_bounds(cb, bounds[0], bounds[1]); }
+    }
+    if (groups & kDynStencil) {
+        for (uint32_t i = 0; i < 2; ++i) {
+            const auto face = i ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+            const auto ref = state.stencil[kStencilWhichReference][i];
+            const auto compare = state.stencil[kStencilWhichCompareMask][i];
+            const auto write = read_only ? 0 : state.stencil[kStencilWhichWriteMask][i];
+            if (changed(6 + i, ref)) { cmd.set_stencil_reference(cb, face, ref); }
+            if (changed(8 + i, compare)) { cmd.set_stencil_compare_mask(cb, face, compare); }
+            if (changed(10 + i, write)) { cmd.set_stencil_write_mask(cb, face, write); }
+            const auto& s = raster.stencil[i];
+            if (vk.has_vk13_dynamic_state && changed(12 + i, s)) {
+                vk.cmdSetStencilOp(cb, face, s.fail, s.pass, s.depth_fail, s.compare);
+            }
         }
     }
-    if (vk.has_vk13_dynamic_state) {
+    if ((groups & kDynRasterDepth) && vk.has_vk13_dynamic_state) {
         if (changed(14, raster.cull)) { vk.cmdSetCullMode(cb, raster.cull); }
         if (changed(15, raster.front)) { vk.cmdSetFrontFace(cb, raster.front); }
         if (changed(16, raster.topology)) { vk.cmdSetPrimitiveTopology(cb, raster.topology); }
@@ -637,11 +646,39 @@ bool validate_graphics(const RenderTargets& targets, const VkRecordState& state,
     return true;
 }
 
+#ifdef ASAGIRI_TEST_PIPELINE
+thread_local uint64_t asagiri_test_pipeline_lookups = 0;
+#endif
+
 struct GraphicsPipelineCache::Impl {
     const VulkanLoader& vk;
     VkDevice device;
     VkPipelineCache cache{};
     std::unordered_map<GraphicsPipelineKey, VkPipeline, KeyHash> pipelines;
+
+    // Revisions identify immutable state only within this replay. The layout
+    // and specialized module UIDs must still match on every probe.
+    struct HotKey {
+        uint64_t epoch, vs, fs;
+        VkPipelineLayout layout;
+        uint64_t fb, fixed, vertex;
+        uint16_t vb_mask;
+        uint8_t topology;
+        bool discard;
+        bool operator==(const HotKey&) const = default;
+    };
+    struct HotEntry {
+        HotKey key;
+        VkPipeline pipeline;
+        VertexBindings bindings;
+    };
+    HotEntry hot_[128]{};
+
+    HotEntry& probe(const HotKey& k) {
+        uint64_t h = k.vs ^ std::rotl(k.fs, 13) ^ std::rotl(k.fixed, 26) ^ std::rotl(k.vertex, 39) ^
+                     std::rotl(k.fb, 52) ^ (uint64_t(k.vb_mask) << 9) ^ (k.topology << 1) ^ k.discard;
+        return hot_[(h * 0x9e3779b185ebca87ull) >> 57];
+    }
 
     Impl(const VulkanLoader& loader, VkDevice device) : vk(loader), device(device) {}
     ~Impl() {
@@ -658,6 +695,9 @@ struct GraphicsPipelineCache::Impl {
                 return fail(error, "vkCreatePipelineCache failed");
             }
         }
+#ifdef ASAGIRI_TEST_PIPELINE
+        ++asagiri_test_pipeline_lookups;
+#endif
         // Allocate the node before creating an owned handle. A failed creation must remain retryable.
         auto [it, inserted] = pipelines.try_emplace(key);
         if (inserted) {
@@ -694,51 +734,78 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
     auto& last = shadow ? *shadow : local;
     const auto dirty = state.dirty_mask;
     const bool indexed = draw.kind >= kDrawKindIndexed;
-    bool reuse = last.pipeline && last.layout == layout && last.mode == draw.mode && last.indexed == indexed &&
-                 last.read_only == targets.depth_read_only && last.discard == bool(state.pipeline.raster.discard) &&
-                 !(dirty & (kDirtyProgram | kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState)) &&
+    const bool discard = state.pipeline.raster.discard;
+    const bool same_draw = last.dynamic_valid && last.mode == draw.mode && last.indexed == indexed &&
+                           last.read_only == targets.depth_read_only && last.discard == discard;
+    const bool unchanged = same_draw && !(dirty & (kDirtyDynamicState | kDirtyTargets));
+    auto dynamic = [&](const Raster& raster, VkExtent2D extent) {
+        const bool narrow = same_draw && last.extent.width == extent.width && last.extent.height == extent.height;
+        set_dynamic(vk, cb, state, raster, extent, targets.depth_read_only, last,
+                    narrow ? state.dynamic_dirty_mask : kDynAll);
+    };
+    bool reuse = last.pipeline && last.layout == layout && same_draw &&
+                 !(dirty & (kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState)) &&
                  (vk.has_vk13_dynamic_state || !(dirty & kDirtyDynamicState));
-    // A sampled integer view can specialize a shader without another BindProgram.
+    // Program binds can be redundant, and sampled integer views can specialize
+    // a shader without another BindProgram. Check the actual UIDs in both cases.
     for (size_t i = 0; reuse && i < shaders.size(); ++i) {
         reuse = last.shader_uids[i] == (shaders[i] ? shaders[i]->uid : 0);
     }
+    Raster raster;
+    Area area;
+    auto refresh = [&] {
+        Formats formats;
+        return describe(targets, formats, area, error) &&
+               raster_state(raster, state.pipeline, draw, formats, targets.depth_read_only, error);
+    };
     if (reuse) {
-        if (dirty & kDirtyDynamicState) {
-            Formats formats;
-            Area area;
-            Raster raster;
+        if (!unchanged) {
             raster.topology = last.topology;
-            if (!describe(targets, formats, area, error) ||
-                !raster_state(raster, state.pipeline, draw, formats, targets.depth_read_only, error)) { return false; }
-            set_dynamic(vk, cb, state, raster, area.extent, targets.depth_read_only, last);
+            if (!refresh()) { return false; }
+            dynamic(raster, area.extent);
         }
         bindings = last.bindings;
         return true;
     }
-    GraphicsPipelineKey key{};
-    key.dynamic = vk.has_vk13_dynamic_state;
-    key.layout = layout;
-    for (uint32_t i = 0; i < shaders.size(); ++i) {
-        if (!shaders[i]) { continue; }
-        if (!shaders[i]->module || shaders[i]->stage != kStages[i]) { return fail(error, "invalid shader stage"); }
-        key.shaders[i] = {shaders[i]->module, shaders[i]->uid};
+
+    Impl::HotKey hot_key;
+    Impl::HotEntry* entry = nullptr;
+    if (vk.has_vk13_dynamic_state && state.state_epoch && !shaders[2] && !shaders[3] && !shaders[4] &&
+        draw.mode < 10 && draw.mode != 2) {
+        const uint8_t topology = draw.mode == 0 ? 0 : draw.mode == 1 || draw.mode == 3 ? 1 : 2;
+        hot_key = {state.state_epoch, shaders[0]->uid, shaders[1] ? shaders[1]->uid : 0, layout,
+                   state.fb_rev, state.fixed_state_rev, state.vertex_layout_rev, state.bindings.vb_mask,
+                   topology, discard};
+        entry = &impl_->probe(hot_key);
     }
-    Area area;
-    Raster raster;
-    VertexBindings used;
-    VkPipeline pipeline{};
-    if (!describe(targets, key.formats, area, error) ||
-        !assemble(key, raster, state.pipeline, draw, targets.depth_read_only, error) ||
-        !vertex_input(key, state, shaders[0]->bindings.header.in_mask, used, error) ||
-        !impl_->get(key, pipeline, error)) {
-        return false;
+    VkPipeline pipeline;
+    bool update = !vk.has_vk13_dynamic_state || !unchanged;
+    if (entry && entry->key == hot_key) {
+        pipeline = entry->pipeline;
+        bindings = entry->bindings;
+        // The key encodes the topology class, while Vulkan consumes the actual mode.
+        raster.topology = modes[draw.mode];
+        if (!unchanged && !refresh()) { return false; }
+    } else {
+        GraphicsPipelineKey key{};
+        key.dynamic = vk.has_vk13_dynamic_state;
+        key.layout = layout;
+        for (uint32_t i = 0; i < shaders.size(); ++i) {
+            if (!shaders[i]) { continue; }
+            if (!shaders[i]->module || shaders[i]->stage != kStages[i]) { return fail(error, "invalid shader stage"); }
+            key.shaders[i] = {shaders[i]->module, shaders[i]->uid};
+        }
+        VertexBindings used;
+        if (!describe(targets, key.formats, area, error) ||
+            !assemble(key, raster, state.pipeline, draw, targets.depth_read_only, error) ||
+            !vertex_input(key, state, shaders[0]->bindings.header.in_mask, used, error) ||
+            !impl_->get(key, pipeline, error)) { return false; }
+        if (entry) { *entry = {hot_key, pipeline, used}; }
+        update |= last.extent.width != area.extent.width || last.extent.height != area.extent.height;
+        bindings = used;
     }
     if (last.pipeline != pipeline) { vk.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); }
-    const bool unchanged = vk.has_vk13_dynamic_state && last.dynamic_valid &&
-        !(dirty & (kDirtyDynamicState | kDirtyTargets)) && last.mode == draw.mode && last.indexed == indexed &&
-        last.read_only == targets.depth_read_only && last.discard == bool(state.pipeline.raster.discard) &&
-        last.extent.width == area.extent.width && last.extent.height == area.extent.height;
-    if (!unchanged) { set_dynamic(vk, cb, state, raster, area.extent, targets.depth_read_only, last); }
+    if (update) { dynamic(raster, area.extent); }
     last.pipeline = pipeline;
     last.layout = layout;
     last.mode = draw.mode;
@@ -746,8 +813,8 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
     last.discard = state.pipeline.raster.discard;
     last.read_only = targets.depth_read_only;
     last.topology = raster.topology;
-    for (size_t i = 0; i < shaders.size(); ++i) { last.shader_uids[i] = key.shaders[i].uid; }
-    bindings = last.bindings = used;
+    for (size_t i = 0; i < shaders.size(); ++i) { last.shader_uids[i] = shaders[i] ? shaders[i]->uid : 0; }
+    last.bindings = bindings;
     return true;
 }
 

@@ -39,6 +39,7 @@ ImageViewKey sampled_range(const asagiri_tex::DecodedTic& tic, uint32_t base_lay
 
 struct TextureImage {
     uint64_t pinned_serial = 0, touched_serial = 0; // Recorder only.
+    uint64_t layout_rev = 1; // Recorder only.
     TextureImage() = default;
     ~TextureImage();
     TextureImage(const TextureImage&) = delete;
@@ -59,6 +60,8 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
+    std::atomic<uint64_t>* destroy_gen_ = nullptr;
+    void evict();
     MemorySlice allocation_;
     std::map<ImageViewKey, VkImageView> views_;
 };
@@ -76,6 +79,7 @@ private:
     friend class TextureCache;
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
+    std::atomic<uint64_t>* destroy_gen_ = nullptr;
     uint64_t last_use_ = 0;
 };
 
@@ -86,7 +90,8 @@ struct Span;
 class TextureCache {
 public:
     std::shared_ptr<TextureImage> existing(const asagiri_texture_desc& desc, uint64_t generation);
-    void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator);
+    void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
+              std::atomic<uint64_t>* destroy_gen = nullptr);
     void shutdown();
 
     std::shared_ptr<TextureImage> create_private(const asagiri_texture_desc& desc, std::string& error);
@@ -127,6 +132,7 @@ private:
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
     std::multimap<uint64_t, Entry> by_gva_;
+    std::atomic<uint64_t>* destroy_gen_ = nullptr;
     uint64_t max_storage_size_ = 0, generation_ = 0;
     std::map<std::pair<VkFormat, VkImageType>, std::shared_ptr<TextureImage>> fallbacks_;
     std::map<asagiri_tex::SamplerKey, std::shared_ptr<TextureSampler>> samplers_;

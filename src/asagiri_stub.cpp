@@ -139,6 +139,7 @@ struct asagiri {
     std::condition_variable record_done_cv;
     uint64_t recorded_serial = 0;
     uint32_t readers = 0;
+    std::atomic<uint32_t> mapping_readers{0};
     std::atomic<bool> sticky_device_error{false};
     std::atomic<bool> closing{false};
     uint32_t range_fence_waiters = 0;
@@ -751,15 +752,47 @@ bool is_inline_immediate(const RangeEntry& entry) {
     return entry.inline_immediate && entry.inline_len && entry.inline_len == entry.end - entry.start;
 }
 
+// A small read maps before taking range_mutex. Pin the instance through the
+// callback and the snapshot's destruction, without taking a second lock on
+// the immediate path. Only shutdown needs a locked wakeup from the last pin.
+constexpr uint32_t kMappingsClosed = 1u << 31;
 struct ReaderGuard {
     asagiri* instance;
     bool active = false;
+    bool mapping = false;
 
+    bool begin_mapping() {
+        auto count = instance->mapping_readers.load(std::memory_order_relaxed);
+        while (count < kMappingsClosed - 1) {
+            if (instance->mapping_readers.compare_exchange_weak(count, count + 1, std::memory_order_acquire)) {
+                mapping = true;
+                return true;
+            }
+        }
+        return false;
+    }
+    void unpin_locked() {
+        if (instance->mapping_readers.fetch_sub(1, std::memory_order_release) == kMappingsClosed + 1) {
+            instance->range_fence_cv.notify_all();
+        }
+        mapping = false;
+    }
     void leave_locked() {
         if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
         active = false;
     }
     ~ReaderGuard() {
+        if (mapping) {
+            auto count = instance->mapping_readers.load(std::memory_order_relaxed);
+            while (!(count & kMappingsClosed)) {
+                if (instance->mapping_readers.compare_exchange_weak(count, count - 1, std::memory_order_release)) {
+                    return;
+                }
+            }
+            std::lock_guard lock(instance->range_mutex);
+            unpin_locked();
+            return;
+        }
         if (!active) { return; }
         std::lock_guard lock(instance->range_mutex);
         leave_locked();
@@ -776,7 +809,8 @@ ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range
     ++instance->readers;
     reader.active = true;
     auto* profile = instance->profile.get();
-    if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
+    if (reader.mapping) { reader.unpin_locked(); }
+    else if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
     ProfileTimer timer(profile, &Profile::rb_wait);
     {
         for (;;) {
@@ -907,14 +941,15 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         total_bytes += std::min(submission.command_lists[i].length, SIZE_MAX - total_bytes);
     }
-    stream.reserve_bytes(total_bytes);
+    auto* reallocs = instance->profile ? &snapshot.batch->prof_decode_reallocs : nullptr;
+    stream.reserve_bytes(total_bytes, reallocs);
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
         std::string error;
         {
             asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
-                                                           stream, error)) {
+                                                           stream, error, reallocs)) {
                 if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
                     return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
                 }
@@ -1014,7 +1049,7 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
         if (!check(vk.resetCommandPool(device, slot.pool, 0), "asagiri thread: vkResetCommandPool failed")) {
             return false;
         }
-        if (!slot.descriptors.reset(vk, device)) {
+        if (!slot.descriptors.reset(vk, device, instance->backend.resource_destroy_gen())) {
             batch.error = "vkResetDescriptorPool failed";
             return false;
         }
@@ -1077,7 +1112,7 @@ void asagiri_thread_main(asagiri* instance) {
                 // The failed recording never reached the GPU. Discard it here.
                 auto& slot = instance->slots[snapshot.slot_id];
                 instance->loader.resetCommandPool(instance->device, slot.pool, 0);
-                slot.descriptors.reset(instance->loader, instance->device);
+                slot.descriptors.reset(instance->loader, instance->device, instance->backend.resource_destroy_gen());
                 snapshot.slot_id = kNoSlot;
             }
             if (!recorded && !batch.error.empty()) {
@@ -1208,7 +1243,7 @@ asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return insta
 
 bool asagiri_test_has_reader(asagiri* instance) {
     std::lock_guard lock(instance->range_mutex);
-    return instance->readers != 0;
+    return instance->readers != 0 || (instance->mapping_readers.load() & ~kMappingsClosed);
 }
 #endif
 
@@ -1348,6 +1383,10 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
     if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     {
         std::unique_lock lock(instance->range_mutex);
+        instance->mapping_readers.fetch_or(kMappingsClosed, std::memory_order_acq_rel);
+        instance->range_fence_cv.wait(lock, [&] {
+            return instance->mapping_readers.load(std::memory_order_acquire) == kMappingsClosed;
+        });
         instance->stop.store(true, std::memory_order_release);
         instance->record_done_cv.notify_all();
         instance->range_fence_cv.wait(lock, [&] { return instance->readers == 0; });
@@ -1468,16 +1507,25 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             }
         }
         ProfileTimer commit_timer(instance->profile.get(), &Profile::submit_commit);
-        {
+        // Whole input pages exclude earlier GPU owners. A concurrent guest
+        // invalidation either reaches the prepare log or dirties the new entry.
+        try {
+            backend.buffers.commit_clean_digests(batch->plan);
+        } catch (const std::bad_alloc&) {
+            // The digest table is optional. Discard any partial insertion.
+            backend.buffers.erase_digests(0, UINT64_MAX);
+        }
+        try {
             std::lock_guard lock(instance->range_mutex);
             if (!snapshot.writes.empty()) { instance->range_table.mark_gpu_written_batch(snapshot.writes); }
-            // Invalidate before publishing the submission. A fast readback may already refresh these pages.
-            try {
-                backend.buffers.commit(batch->plan);
-                guard.active = false;
-            } catch (const std::bad_alloc&) {
-                backend.buffers.erase_digests(0, UINT64_MAX);
-            }
+            // No readback of an older writer can reseed between publication and erasure.
+            backend.buffers.commit_writes(batch->plan);
+            guard.active = false;
+        } catch (const std::bad_alloc&) {
+            // Range publication failed before changing the table. Uploads
+            // will be discarded, so their speculative digests must go too.
+            backend.buffers.erase_digests(0, UINT64_MAX);
+            throw;
         }
         if (instance->profile) {
             batch->flush_profile_ticks();
@@ -1523,6 +1571,40 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
     ReaderGuard reader{instance};
     try {
         ReadSnapshot snapshot;
+        if (copy.length <= kRangeInlineMaxBytes) {
+            if (!reader.begin_mapping()) { return ASAGIRI_RESULT_UNSUPPORTED; }
+            auto* profile = instance->profile.get();
+            if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
+            uint64_t run = 0;
+            auto* host = static_cast<uint8_t*>(instance->callbacks.memory_find_run(
+                instance->user_data, copy.address, copy.length, &run));
+            if (host && run == copy.length) {
+                std::unique_lock lock(instance->range_mutex);
+                if (instance->stop.load(std::memory_order_acquire) ||
+                    instance->sticky_device_error.load(std::memory_order_acquire)) { return ASAGIRI_RESULT_UNSUPPORTED; }
+                const auto written = instance->range_table.query_gpu_written(copy.address, copy.length,
+                                                                              snapshot.local, snapshot.overflow);
+                if (written.empty()) { return ASAGIRI_RESULT_OK; }
+                if (std::all_of(written.begin(), written.end(), is_inline_immediate)) {
+                    ProfileTimer timer(profile, &Profile::rb_copy);
+                    uint64_t bytes = 0;
+                    for (const auto& entry : written) {
+                        std::memcpy(host + (entry.start - copy.address), entry.inline_data.data(), entry.inline_len);
+                        bytes += entry.inline_len;
+                    }
+                    instance->range_table.mark_read_back(written);
+                    if (profile) {
+                        profile->rb_entries.fetch_add(written.size(), std::memory_order_relaxed);
+                        profile->rb_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                        profile->rb_inline.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // lock dies before snapshot, which in turn dies before reader.
+                    return ASAGIRI_RESULT_OK;
+                }
+                lock.unlock();
+                snapshot.clear();
+            }
+        }
         const auto wait = wait_for_range_writers(instance, copy, snapshot, reader);
         if (wait.vk != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait.vk);

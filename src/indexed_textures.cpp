@@ -43,6 +43,7 @@ Span indexed_bank(const Batch& batch, const Stage& stage, const State& state, ui
 
 bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
                               const std::function<uint32_t(uint32_t, uint64_t)>& word, std::string& error) {
+    BatchTimer timer(batch.plan.profile != nullptr, batch.prof_stage_indexed_ticks);
     const auto& tables = stage.shader->bindings.indexed_tables;
     if (tables.empty()) { return true; }
     if (tables.size() > kMaxTables) {

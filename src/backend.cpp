@@ -46,9 +46,9 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     callbacks_ = info.callbacks;
     objects_ = &cache;
     memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent);
-    staging.init(device, &vk, &memory_);
-    buffers.init(device, &vk, &memory_, &staging);
-    textures_.init(device, &vk, &memory_);
+    staging.init(device, &vk, &memory_, &resource_destroy_gen_);
+    buffers.init(device, &vk, &memory_, &staging, &resource_destroy_gen_);
+    textures_.init(device, &vk, &memory_, &resource_destroy_gen_);
     shaders_.init(device, &vk);
     pipelines_.init(vk, device);
 }
@@ -484,6 +484,7 @@ Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDevic
         const VkDeviceSize capacity = storage_ ? 2 * storage_->end : 256 * 1024;
         auto next = cache.scratch(plan, std::max(capacity, bytes), error);
         if (!next) { return {}; }
+        if (storage_) { storage_->evict(); }
         storage_ = std::move(next);
         offset = 0;
     } else if (!used_) {
@@ -497,6 +498,13 @@ void Batch::flush_profile_ticks() const {
     auto& p = *plan.profile;
     p.decode.fetch_add(prof_decode_ticks, std::memory_order_relaxed);
     p.prep_stage.fetch_add(prof_prep_stage_ticks, std::memory_order_relaxed);
+    p.stage_hit.fetch_add(prof_stage_hit_ticks, std::memory_order_relaxed);
+    p.stage_miss.fetch_add(prof_prep_stage_ticks - prof_stage_hit_ticks, std::memory_order_relaxed);
+    p.stage_handle.fetch_add(prof_stage_handle_ticks, std::memory_order_relaxed);
+    p.stage_indexed.fetch_add(prof_stage_indexed_ticks, std::memory_order_relaxed);
+    p.prep_validate.fetch_add(prof_validate_ticks, std::memory_order_relaxed);
+    p.subpage_uploads.fetch_add(plan.prof_subpage_uploads, std::memory_order_relaxed);
+    p.decode_reallocs.fetch_add(prof_decode_reallocs, std::memory_order_relaxed);
     p.stage_ubo.fetch_add(prof_stage_ubo_ticks, std::memory_order_relaxed);
     p.stage_ssbo.fetch_add(prof_stage_ssbo_ticks, std::memory_order_relaxed);
     p.texture_prepare.fetch_add(prof_texture_prepare_ticks, std::memory_order_relaxed);
@@ -554,6 +562,8 @@ void Batch::reset() noexcept {
     layout_mutated.clear();
     prof_decode_ticks = prof_prep_stage_ticks = prof_texture_prepare_ticks = 0;
     prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
+    prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
+    prof_validate_ticks = prof_decode_reallocs = 0;
     prof_set_hit = prof_set_miss = 0;
     prof_memo_hit = prof_memo_miss = 0;
     ++render_rev;
@@ -563,6 +573,10 @@ void Batch::reset() noexcept {
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
     record_.pass.starts = 0;
+    record_.upload_ticks = record_.access_ticks = record_.sets_ticks = record_.pipe_draw_ticks = 0;
+    record_.miss_first_use = record_.miss_no_id = record_.miss_layout = 0;
+    record_.miss_dyn_backing = record_.miss_other = 0;
+    batch.initial.state_epoch = ++record_.state_epoch;
     {
         std::lock_guard lock(target_mutex_);
         for (const auto& target : target_table_) {
@@ -575,6 +589,7 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
             }
         }
     }
+    batch.storage_images.clear();
     if (batch.arena) { batch.arena->updates = 0; }
     record_.resolved_samples.clear();
     record_.resolved_samples.resize(size_t(batch.samples.max_id()) + 1);
@@ -584,6 +599,7 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
     shaders_.collect();
+    BatchTimer timer(batch.plan.profile != nullptr, record_.upload_ticks);
     if (!init_constants(error) || !buffers.upload(batch.plan, cb, error)) { return false; }
     if (batch.counter_slices && !init_feedback(batch, cb, error)) { return false; }
     return hoist_uploads(batch, cb, error);
@@ -603,11 +619,18 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
         const auto index = compact.work_index;
         bool changed;
         switch (compact.code) {
-            case kNvnOpBindBuffer:
-                apply_buffer(state, compact_binding(compact));
+            case kNvnOpBindBuffer: {
+                const auto b = compact_binding(compact);
+                if (b.kind == 2 || b.kind == 3) { apply_buffer(state, b); }
                 continue;
+            }
+            // Only the submitter publishes queue state. Work already owns
+            // the shaders and descriptor inputs for this private replay.
+            case kNvnOpBindTexture:
+            case kNvnOpBindImage:
+            case kNvnOpSetTexturePool:
+            case kNvnOpSetSamplerPool:
             case kNvnOpBindProgram:
-                apply_program(state, compact.program(stream));
                 continue;
             case kNvnOpBindState:
                 if (apply_compact_bind_state(state, compact, stream, changed, error)) { continue; }
@@ -695,6 +718,7 @@ bool Backend::record_expanded(Batch& batch, VkCommandBuffer cb, State& state, co
         fire_effect_point(batch, cb, std::get<EffectPoint>(op.value));
         // A reentrant release can import a new image layout without going through move().
         ++record_.image_layout_rev;
+        ++record_.effect_point_rev;
         return true;
     }
     if (buffer_op(op.code)) {
@@ -731,6 +755,15 @@ void Backend::finish(Batch& batch, bool submitted) {
         p->upload_bytes.fetch_add(batch.plan.upload_bytes, std::memory_order_relaxed);
         p->vk_updates.fetch_add(batch.arena ? batch.arena->updates : 0, std::memory_order_relaxed);
         p->rec_passes.fetch_add(record_.pass.starts, std::memory_order_relaxed);
+        p->rec_upload.fetch_add(record_.upload_ticks, std::memory_order_relaxed);
+        p->rec_access.fetch_add(record_.access_ticks, std::memory_order_relaxed);
+        p->rec_sets.fetch_add(record_.sets_ticks, std::memory_order_relaxed);
+        p->rec_pipe_draw.fetch_add(record_.pipe_draw_ticks, std::memory_order_relaxed);
+        p->miss_first_use.fetch_add(record_.miss_first_use, std::memory_order_relaxed);
+        p->miss_no_id.fetch_add(record_.miss_no_id, std::memory_order_relaxed);
+        p->miss_layout.fetch_add(record_.miss_layout, std::memory_order_relaxed);
+        p->miss_dyn_backing.fetch_add(record_.miss_dyn_backing, std::memory_order_relaxed);
+        p->miss_other.fetch_add(record_.miss_other, std::memory_order_relaxed);
     }
     textures_.finish_recording(submitted);
     if (!submitted && batch.recording_started) {

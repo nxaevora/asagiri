@@ -572,7 +572,7 @@ struct DecodedStream {
     std::vector<DecodedListRange> lists;
     DecodeResultCode status = DecodeResultCode::Ok;
 
-    void reserve_bytes(size_t bytes);
+    void reserve_bytes(size_t bytes, uint64_t* reallocs = nullptr);
     void clear() noexcept {
         ops.clear();
         arena.clear();
@@ -582,7 +582,8 @@ struct DecodedStream {
 };
 
 // Appends one list atomically. On failure prior lists stay valid and status describes the error.
-bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error);
+bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
+                                  uint64_t* reallocs = nullptr);
 
 struct DecodeResult {
     DecodeResultCode code = DecodeResultCode::Ok;

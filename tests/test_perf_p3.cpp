@@ -92,7 +92,11 @@ void frames(bool templates) {
     const asagiri_command_list extra{sizeof(extra), kVersion, last.data(), last.size() * 4};
     const void* pooled = nullptr;
     for (int i = 0; i < 200; ++i) {
-        if (i == 24) { counts = {}; resets = set_resets = 0; }
+        if (i == 24) {
+            check(counts.update && (template_updates != 0) == (update != nullptr), "template and fallback updates");
+            counts = {};
+            resets = set_resets = 0;
+        }
         check(f.submit(list, kTarget, {extra, extra, extra}) && verify(f, 0), "multi-list output");
         check(f.ready_count == 1, "one primary");
         if (i < 6) {
@@ -102,7 +106,7 @@ void frames(bool templates) {
             pooled = batch;
         }
     }
-    check(counts.update && (template_updates != 0) == (update != nullptr), "template and fallback updates");
+    check(counts.update == 0, "reuse warm descriptors");
     check(counts.begin == 176 && counts.end == 176, "one pass per four lists");
     check(!counts.pools && !counts.buffers && !counts.freed && !counts.sets && !counts.destroyed &&
           !counts.images && !counts.released, "steady-state allocation");

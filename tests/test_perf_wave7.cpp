@@ -239,8 +239,8 @@ void dynamic_ubo(bool templates) {
     copy = vk.cmdCopyBuffer;
     vk.cmdBindDescriptorSets = [](VkCommandBuffer cb, VkPipelineBindPoint point, VkPipelineLayout pl, uint32_t first,
                                   uint32_t n, const VkDescriptorSet* sets, uint32_t count, const uint32_t* offsets) {
-        check(first < 2 && n == 1 && count == 4, "four dynamic offsets per stage");
-        ++binds[first];
+        check(first + n <= 2 && n && count == 4 * n, "four dynamic offsets per stage");
+        for (uint32_t i = first; i < first + n; ++i) { ++binds[i]; }
         bind(cb, point, pl, first, n, sets, count, offsets);
     };
     vk.cmdCopyBuffer = [](VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy* regions) {

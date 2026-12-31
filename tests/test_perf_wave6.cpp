@@ -41,7 +41,10 @@ void compact_ops(Backend& backend, const VulkanLoader& vk) {
         check(batch.pipe_rev == rev + (code == kNvnOpSetRaster && std::get<SetRaster>(op.value).which <= 3),
               "fixed state revision");
         for (auto* s : {&q.state, &recorded}) {
-            check(s->dirty_mask == ref.dirty_mask &&
+            static const asagiri_vk::BindingTable unbound;
+            const auto& cb2 = s == &recorded ? unbound : ref.bindings;
+            const bool skipped = s == &recorded && code == kNvnOpBindTexture;
+            check(s->dirty_mask == (skipped ? 0u : ref.dirty_mask) &&
                   std::equal(std::begin(s->viewports), std::end(s->viewports), ref.viewports,
                              [](const auto& a, const auto& b) {
                                  return a.has_viewport == b.has_viewport && a.x == b.x && a.y == b.y &&
@@ -54,8 +57,8 @@ void compact_ops(Backend& backend, const VulkanLoader& vk) {
                   !std::memcmp(s->scissors, ref.scissors, sizeof(ref.scissors)) &&
                   !std::memcmp(s->stencil, ref.stencil, sizeof(ref.stencil)) &&
                   !std::memcmp(s->blend_constants, ref.blend_constants, sizeof(ref.blend_constants)) &&
-                  !std::memcmp(s->bindings.cb2_words, ref.bindings.cb2_words, sizeof(ref.bindings.cb2_words)) &&
-                  !std::memcmp(s->bindings.cb2_rev, ref.bindings.cb2_rev, sizeof(ref.bindings.cb2_rev)) &&
+                  !std::memcmp(s->bindings.cb2_words, cb2.cb2_words, sizeof(ref.bindings.cb2_words)) &&
+                  !std::memcmp(s->bindings.cb2_rev, cb2.cb2_rev, sizeof(ref.bindings.cb2_rev)) &&
                   s->pipeline.alpha_ref == ref.pipeline.alpha_ref &&
                   !std::memcmp(&s->pipeline.raster, &ref.pipeline.raster, sizeof(ref.pipeline.raster)), "state parity");
         }
@@ -120,7 +123,7 @@ void rendered_target() {
     counts = {};
     descriptor_reads = 0;
     check(f.submit(pair(10), dest) && f.pixels == expected, "repeat rendered sample pixels");
-    check(updates && counts.update == updates && descriptor_reads == 4, "reuse across repeated targets");
+    check(updates && counts.update == 0 && descriptor_reads == 4, "reuse across repeated targets");
 
     auto list = pair(1);
     for (unsigned i = 0; i < 20; ++i) {

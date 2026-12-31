@@ -1860,6 +1860,39 @@ void test_deferred_compaction() {
     }
 }
 
+void test_repeated_pending_writes() {
+    RangeTable table;
+    for (unsigned i = 0; i < 32; ++i) {
+        table.mark_gpu_written(0x1000 + 16 * i, 16, i, 1, kDeviceBufferA, 16 * i);
+    }
+    const auto* storage = table.raw_entries().data();
+    table.invalidate(0x1000, 16);
+    const RangeWrite writes[] = {
+        {0x11f0, 16, 4, 8, 0, 0, {}, 10},
+        {0x1000, 16, 5, 9, 0, 0, {}, 11, 16, true, {7}},
+        {0x11f0, 16, 6, 10, 0, 0, {}, 12, 16, true, {8}},
+    };
+    table.mark_gpu_written_batch(writes);
+    const auto& e = table.entries();
+    expect_true("replace exact writers in place", e.data() == storage && e.size() == 32 &&
+                e.front().inline_data[0] == 7 && e.front().writer_serial == 11 &&
+                e[1].device_buffer == kDeviceBufferA && e[1].device_offset == 16 &&
+                !e.back().device_buffer && !e.back().device_offset && e.back().inline_immediate &&
+                e.back().inline_data[0] == 8 && e.back().writer_serial == 12 && e.back().writer_fence == 10);
+    // A late partial overlap needs the ordinary split sweep, even when
+    // every earlier address matched an existing pending write.
+    const RangeWrite overlap[] = {
+        {0x1000, 16, 7, 11, 0, 0, {}, 13, 16, true, {1, 2, 3, 4, 5}},
+        {0x1004, 4, 8, 12, 0, 0, {}, 14, 4, false, {9}},
+    };
+    table.mark_gpu_written_batch(overlap);
+    const auto& pieces = table.entries();
+    expect_true("overlap fallback preserves inline bytes and latest writer", pieces.size() == 34 &&
+                pieces[0].end == 0x1004 && pieces[0].inline_len == 4 && pieces[0].inline_data[3] == 4 &&
+                pieces[1].writer_serial == 14 && !pieces[1].inline_immediate && pieces[1].inline_data[0] == 9 &&
+                pieces[2].start == 0x1008 && pieces[2].writer_serial == 13 && pieces[2].inline_len == 8);
+}
+
 void test_invalidation_gaps() {
     RangeTable table;
     const RangeWrite spans[] = {{100, 10, 1, 0, kDeviceBufferA, 0, {}, 1},
@@ -2220,6 +2253,7 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
 
 int main() {
     test_deferred_compaction();
+    test_repeated_pending_writes();
     test_invalidation_gaps();
     test_interface_contract();
     test_submission_snapshots();
