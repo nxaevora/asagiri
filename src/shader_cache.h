@@ -29,7 +29,15 @@ inline constexpr uint32_t kStorageBase[] = {0x110, 0x510, 0x410, 0x210, 0x310, 0
 
 inline constexpr uint32_t kMaxDynamicCb = 4;
 inline constexpr uint32_t kEntryLimit = 128;
+inline constexpr size_t kMaxMemoTex = 16;
 struct StageBindingMeta {
+    struct MemoTexSource {
+        uint32_t bank = 0, offset = 0, aux_bank = 0, aux_off = 0;
+        bool combined = false;
+    };
+    bool uses_cb2_ubo = false, memo_tex_handles = false;
+    uint8_t memo_tex_count = 0;
+    MemoTexSource memo_tex[kMaxMemoTex]{};
     uint8_t dyn_cb_count = 0;
     uint8_t dyn_cb_entries[kMaxDynamicCb]{};
     std::array<uint8_t, kEntryLimit> dynamic_cb_slot = [] {

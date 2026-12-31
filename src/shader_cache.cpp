@@ -101,6 +101,7 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
                     h.entry_count * h.entry_size);
     }
     meta.memo_eligible = true;
+    size_t tex_total = 0;
     const auto base = kStorageBase[h.stage];
     bool seen[kTexMap + 1]{};
     for (const auto& e : meta.entries) {
@@ -109,20 +110,26 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         const auto off = e.source_offset;
         if (e.kind == ASAGIRI_BINDING_CB) {
             meta.uses_bank0 |= bank == 0;
-            meta.uses_bank2 |= bank == 2;
+            meta.uses_cb2_ubo |= bank == 2;
             if (bank >= 3) { meta.ubo_mask |= 1u << (bank - 3); }
         } else if (e.kind == ASAGIRI_BINDING_SSBO) {
             if (bank || off < base || off >= base + 256 || (e.aux_flags & 1)) { meta.memo_eligible = false; }
             else { meta.ssbo_mask |= 1u << ((off - base) / 16); }
         } else if (e.kind == ASAGIRI_BINDING_TEX) {
             meta.uses_tex = true;
-            meta.uses_bank2 = true;
+            if (!(e.aux_flags & kSharedBinding) && e.binding != kTexArray && e.binding != kTexDepth) {
+                if (tex_total < kMaxMemoTex) {
+                    const bool combined = e.aux_flags & (1u << 21);
+                    meta.memo_tex[tex_total] = {e.aux_flags & (1u << 20) ? bank : 2u, off,
+                                                combined ? e.aux_bank : 0u, e.aux_flags & 0xffffu, combined};
+                }
+                ++tex_total;
+            }
             auto handle_bank = [&](uint32_t source) {
                 meta.uses_indirect_tex = true;
                 if (source >= 3 && source <= 17) {
                     const auto bit = uint16_t(1u << (source - 3));
                     meta.tex_handle_ubo_mask |= bit;
-                    meta.ubo_mask |= bit;
                 }
             };
             if (e.aux_flags & (1u << 20)) { handle_bank(bank); }
@@ -139,6 +146,9 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
         }
     }
     if (!meta.indexed_tables.empty()) { meta.memo_eligible = false; }
+    meta.memo_tex_handles = tex_total && tex_total <= kMaxMemoTex;
+    meta.memo_tex_count = meta.memo_tex_handles ? uint8_t(tex_total) : 0;
+    meta.uses_bank2 = meta.uses_cb2_ubo || (meta.uses_tex && !meta.memo_tex_handles);
     meta.static_ubo_mask = meta.ubo_mask;
     if (h.stage < 2) {
         // Vulkan consumes offsets in layout binding order, independent of shader entry order.
@@ -160,9 +170,9 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
             meta.dynamic_cb_slot[i] = d;
             meta.static_ubo_mask &= ~(1u << (meta.entries[i].source_bank - 3));
         }
-        // A dynamic offset alone cannot identify the texture selected by a handle.
-        meta.static_ubo_mask |= meta.tex_handle_ubo_mask;
     }
+    // Large texture tables still key on the addresses of their handle sources.
+    if (!meta.memo_tex_handles) { meta.static_ubo_mask |= meta.tex_handle_ubo_mask; }
     shader.spirv.assign(raw.spirv_words, raw.spirv_words + raw.spirv_word_count);
     shader.stage = kStages[h.stage];
     if (h.stage == 0) { reflect_feedback(shader); }

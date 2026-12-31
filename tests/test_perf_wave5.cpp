@@ -138,9 +138,24 @@ struct PrepareTest {
         auto changed = prepare();
         check(stage(changed, 0).memo_id == stage(first, 0).memo_id &&
               stage(changed, 0).dyn_cb[0].address == kUniform + 256, "changed uniform");
-        asagiri_vk::update_queue_state(state, {kNvnOpBindTexture, BindTexture{1, 0, (1 << 20) | 1}});
+        auto texture = [&](uint32_t handle) {
+            asagiri_vk::update_queue_state(state, {kNvnOpBindTexture, BindTexture{1, 0, handle}});
+        };
+        constexpr uint32_t original = (1 << 20) | 1;
+        auto& rev = state.bindings.cb2_rev[1];
+        const auto before = rev;
+        texture(original);
+        check(rev == before, "unchanged texture keeps CB2 revision");
+        texture(1);
+        auto alternate = prepare();
+        texture(original);
         auto rebound = prepare();
-        check(stage(rebound).memo_id != id, "CB2 revision");
+        check(rev == before + 2 && stage(alternate).memo_id && stage(alternate).memo_id != id &&
+              stage(rebound).memo_id == id, "CB2 handle round trip");
+        const Op image_bind{kNvnOpBindImage, BindImage{1, 0, 1, 0, {17}}};
+        asagiri_vk::update_queue_state(state, image_bind);
+        asagiri_vk::update_queue_state(state, image_bind);
+        check(rev == before + 3 && state.bindings.image_bound(1, 0), "unchanged image keeps revision");
         b.mark_rendered(kTexture);
         auto written = prepare();
         b.mark_rendered(kTexture);
@@ -186,6 +201,14 @@ struct PrepareTest {
         backend.writes_.clear();
         render(third);
         check(set && hit.set == set && updates == count && backend.writes_.empty(), "reuse recorded set");
+        render(alternate);
+        const auto before_return = updates;
+        Profile profile;
+        b.plan.profile = &profile;
+        const auto hits = b.prof_set_hit;
+        render(rebound);
+        check(b.prof_set_hit == hits + 2 && updates == before_return, "restore both recorded sets without updates");
+        b.plan.profile = nullptr;
         check(copies == 1, "upload exactly once");
         r.pass.end(vk, cb);
         auto found = std::find_if(b.images.begin(), b.images.end(), [](auto& i) { return i->gva == kTexture; });

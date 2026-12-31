@@ -172,8 +172,10 @@ struct StageMemo {
     uint32_t tex_span_begin = 0, tex_span_count = 0;
     uint8_t key_words = 0;
     bool has_host_ubo = false;
-    // Shader, dynamic mask, draw bases, CB2, image revisions, pools and 31 bindings.
-    using Key = std::array<uint64_t, 9 + 2 * (15 + 16)>;
+    // Shader, dynamic mask, draw bases, CB2, image revisions, pools, packed handles and 31 bindings.
+    using Key = std::array<uint64_t, 9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16)>;
+    static_assert(9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16) <= Key{}.size());
+    static_assert(Key{}.size() <= UINT8_MAX);
     Key key{};
     Slice<Descriptor> descriptors;
     asagiri_vk::InterfaceKey interface_key;
@@ -217,6 +219,7 @@ struct Batch {
     }
     // Allocate each table on first use and keep it outside the per-batch reset.
     std::vector<StageMemo> stage_memo[2];
+    uint8_t stage_memo_rr[2][512]{};
     uint32_t stage_memo_epoch = 1;
     std::vector<Span> memo_tex_spans;
     PrepareCache prep_cache;

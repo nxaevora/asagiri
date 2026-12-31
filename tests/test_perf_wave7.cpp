@@ -110,7 +110,7 @@ void bindless_material() {
     Fixture f;
     check(f.init(), "material fixture");
     setup(f);
-    // Both handle banks also have dynamic descriptors. Their addresses must stay in the memo key.
+    // Both handle banks also have dynamic descriptors. Only their handle words select the texture.
     constexpr Bindings<4> fs{
         {sizeof(asagiri_binding_layout), kVersion, 1, 1, 4, sizeof(asagiri_binding_entry), 1, 1},
         {{3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 16, 0, 0},
@@ -129,11 +129,12 @@ void bindless_material() {
     for (unsigned i = 3; i < 64; i += 4) { f.memory[second][i] = 255; }
 
     constexpr uint32_t red = 0x600000, green = red + 256, m1 = green + 256, m2 = m1 + 256, sampler = m2 + 256;
-    for (auto addr : {red, green, m1, m2, sampler}) { f.memory[addr].resize(256); }
+    constexpr uint32_t same = sampler + 256;
+    for (auto addr : {red, green, m1, m2, sampler, same}) { f.memory[addr].resize(256); }
     const float colors[][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}};
     std::memcpy(f.memory[red].data(), colors[0], 16);
     std::memcpy(f.memory[green].data(), colors[1], 16);
-    f.memory[m1][8] = 1;
+    f.memory[m1][8] = f.memory[same][8] = 1;
     f.memory[sampler][14] = 16;
 
     auto list = draw(0, kFloat);
@@ -152,6 +153,7 @@ void bindless_material() {
     issue(0); // First use uploads the texture.
     issue(16);
     bind(0, green);
+    bind(1, same);
     issue(32);
     const auto original = list;
     bind(1, m2);
@@ -166,9 +168,16 @@ void bindless_material() {
         const Pixel expected = x < 32 ? Pixel{255, 0, 0, 255} : x < 48 ? Pixel{0, 255, 0, 255} : Pixel{0, 0, 0, 255};
         check(!std::memcmp(f.pixels.data() + 4 * i, expected.data(), 4), "material address or tint changed");
     }
-    for (auto addr : {m1, sampler}) {
+    for (auto addr : {same, sampler, m2}) {
         list = original;
-        const auto offset = addr == m1 ? 8u : 12u;
+        if (addr == m2) {
+            // The primary word is already zero. A stale read returns the same
+            // bits, so only the pre-lookup ownership check can reject this hit.
+            bind(1, m2);
+            issue(32);
+            issue(32);
+        }
+        const auto offset = addr == sampler ? 12u : 8u;
         list.insert(list.end(), {kNvnOpUpdateUniform, 32, 32, 0, addr, 0, 256, offset, 1, 0, 0, 0});
         issue(48);
         check(!f.submit(list), "reject GPU-written bindless handle");
@@ -290,13 +299,14 @@ struct PrepareTest {
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.uses_bank0 = shader->bindings.memo_eligible = true;
         shader->bindings.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0}};
-        auto issue = [&](uint32_t base) {
+        auto issue = [&](uint32_t base, bool reused = false) {
             Work work;
             asagiri_op::Draw d{};
             d.kind = asagiri_vk::kDrawKindBaseVertex;
             d.base_vertex = base;
             std::string error;
             check(backend.prepare_stage(b, work, state, 0, &d, error), "prepare driver constants");
+            if (reused) { return b.stages.back().memo_id; }
             uint32_t value;
             std::memcpy(&value, b.prep_cache.driver_cb.slice.mapped + 0x640, sizeof(value));
             check(value == base, "base vertex in bank zero");
@@ -312,6 +322,23 @@ struct PrepareTest {
         }), "pin cached");
         auto id = issue(4);
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
+        // Find two draw bases in one set without assuming a particular hash value.
+        auto& table = b.stage_memo[0];
+        check(table.size() == 1024, "two ways per set");
+        bool collided = false;
+        for (uint32_t base = 10; base < 524 && !collided; ++base) {
+            const auto fresh = issue(base);
+            for (size_t i = 0; i < table.size(); i += 2) {
+                const auto& a = table[i];
+                const auto& other = table[i + 1];
+                if (!a.id || other.id != fresh) { continue; }
+                const auto prior = a.id;
+                check(issue(uint32_t(a.key[2] >> 32), true) == prior && issue(base, true) == fresh, "both ways resident");
+                collided = true;
+                break;
+            }
+        }
+        check(collided, "exercise a memo collision");
         backend.finish(b, false);
         b.stage_memo_epoch = UINT32_MAX;
         b.reset();

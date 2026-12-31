@@ -320,6 +320,20 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     }
     // The shader fixes the number and order of the referenced slots. Compare
     // the complete packed key on a hit, including both halves of each binding.
+    bool stale = false;
+    auto word = [&](uint32_t bank, uint64_t index) {
+        if (bank == 2 && index < 512) { return state.bindings.cb2_words[stage][index]; }
+        const auto span = bank_span(bank);
+        uint32_t value = 0;
+        if (span.valid() && index < span.size / 4) {
+            const auto address = span.address + index * 4;
+            if (batch.plan.owned.overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
+            asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
+        }
+        return value;
+    };
+    uint32_t pre_handles[asagiri_vk::kMaxMemoTex];
+    bool have_pre_handles = false;
     StageMemo::Key key;
     size_t words = 0;
     StageMemo* cached = nullptr;
@@ -331,6 +345,22 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         key[words++] = dynamic_mask;
         if (meta.uses_bank0) { key[words++] = (uint64_t(base_v) << 32) | base_i; }
         if (meta.uses_bank2) { key[words++] = b.cb2_rev[stage]; }
+        if (meta.memo_tex_handles) {
+            for (uint8_t t = 0; t < meta.memo_tex_count; ++t) {
+                const auto& source = meta.memo_tex[t];
+                auto handle = word(source.bank, source.offset);
+                if (source.combined) { handle |= word(source.aux_bank, source.aux_off); }
+                pre_handles[t] = handle;
+            }
+            // A GPU-owned word returns zero, which may itself be a cached handle.
+            if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
+            have_pre_handles = true;
+            for (uint8_t t = 0; t < meta.memo_tex_count; t += 2) {
+                uint64_t packed = pre_handles[t];
+                if (t + 1 < meta.memo_tex_count) { packed |= uint64_t(pre_handles[t + 1]) << 32; }
+                key[words++] = packed;
+            }
+        }
         if (meta.uses_tex) {
             key[words++] = batch.render_rev;
             key[words++] = submit_tex_init_.generation();
@@ -351,9 +381,26 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
         auto& table = batch.stage_memo[stage];
         if (table.empty()) { table.resize(1024); }
-        cached = &table[hash >> 54];
-        bool hit = cached->epoch == batch.stage_memo_epoch && cached->id && cached->key_words == words &&
-                   std::equal(key.begin(), key.begin() + words, cached->key.begin());
+        const size_t set_idx = hash >> 55;
+        auto* ways = &table[set_idx * 2];
+        for (unsigned w = 0; w < 2; ++w) {
+            auto& way = ways[w];
+            if (way.epoch == batch.stage_memo_epoch && way.id && way.key_words == words &&
+                std::equal(key.begin(), key.begin() + words, way.key.begin())) {
+                cached = &way;
+                break;
+            }
+        }
+        bool hit = cached != nullptr;
+        if (!cached) {
+            if (ways[0].epoch != batch.stage_memo_epoch) { cached = &ways[0]; }
+            else if (ways[1].epoch != batch.stage_memo_epoch) { cached = &ways[1]; }
+            else {
+                auto& rr = batch.stage_memo_rr[stage][set_idx];
+                cached = &ways[rr];
+                rr ^= 1;
+            }
+        }
         if (hit && cached->writes != batch.plan.writes.size()) {
             hit = !cached->has_host_ubo;
             for (uint32_t k = 0; hit && k < cached->tex_span_count; ++k) {
@@ -390,18 +437,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return true;
     };
-    bool stale = false;
-    auto word = [&](uint32_t bank, uint64_t index) {
-        if (bank == 2 && index < 512) { return state.bindings.cb2_words[stage][index]; }
-        const auto span = bank_span(bank);
-        uint32_t value = 0;
-        if (span.valid() && index < span.size / 4) {
-            const auto address = span.address + index * 4;
-            if (batch.plan.owned.overlaps_gpu_written(address, 4)) { stale = true; return 0u; }
-            asagiri_mem::copy_from_guest(callbacks_, user_, address, &value, 4);
-        }
-        return value;
-    };
     if (!meta.indexed_tables.empty() && !prepare_indexed(batch, pass, state, word, error)) { return false; }
     if (stale) { error = "indexed table depends on GPU-written bytes"; return false; }
     auto add_sample = [&](Descriptor& dst) -> Sample& {
@@ -424,6 +459,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return word(bank, index);
     };
+    uint8_t pre_tex_idx = 0;
     bool has_host_ubo = false;
     StagingSlice formats;
     auto* descs = &pass.descriptors.append(batch.descriptors, uint32_t(meta.entries.size()));
@@ -537,8 +573,13 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
         } else if (entry.kind == ASAGIRI_BINDING_TEX) {
             const uint32_t flags = entry.aux_flags;
-            uint32_t handle = read_tex_handle_word(flags & (1u << 20) ? bank : 2, off);
-            if (flags & (1u << 21)) { handle |= read_tex_handle_word(entry.aux_bank, flags & 0xffff); }
+            uint32_t handle;
+            if (have_pre_handles) {
+                handle = pre_handles[pre_tex_idx++];
+            } else {
+                handle = read_tex_handle_word(flags & (1u << 20) ? bank : 2, off);
+                if (flags & (1u << 21)) { handle |= read_tex_handle_word(entry.aux_bank, flags & 0xffff); }
+            }
             auto& sample = add_sample(dst);
             if (!prepare_texture(batch, state, sample, handle, flags, error, false,
                                  cached ? &batch.memo_tex_spans : nullptr)) { return false; }
