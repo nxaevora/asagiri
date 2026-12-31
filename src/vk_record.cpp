@@ -116,13 +116,6 @@ bool invalid_op(uint32_t opcode, std::string detail, VkRecordResultCode& code, s
     return false;
 }
 
-bool valid_stencil_face(uint32_t face) {
-    return face == kStencilFaceFront || face == kStencilFaceBack || face == kStencilFaceBoth;
-}
-
-// ABI v3 does not expose support for VK_EXT_depth_range_unrestricted.
-bool valid_depth(float depth) { return depth >= 0.0f && depth <= 1.0f; }
-
 bool validate_viewport(const VkCommandFns& functions, uint32_t opcode, uint32_t index, VkRecordResultCode& code,
                        std::string& reason) {
     if (index >= kMaxViewports) {
@@ -345,19 +338,6 @@ void store_texture_binding(BindingTable& table, const BindTexture& op) {
     store_slot(table.textures, entry);
 }
 
-bool mark_bind_state_change(VkRecordState& state, uint32_t kind) {
-    if (kind <= 6 && kind != 1) {
-        state.dirty_mask |= kDirtyFixedState;
-        ++state.fixed_state_rev;
-    }
-    if (kind == 1 || kind == 3 || kind == 9) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynRasterDepth;
-        if (kind == 1) { state.dynamic_dirty_mask |= kDynStencil; }
-    }
-    return kind <= 6 || kind == 9;
-}
-
 // A blend bind updates one target. Also retain the last selected target in bind_state
 // even when the destination already contains these values.
 bool apply_bind_state(VkRecordState& state, uint32_t kind, const BindStateValues& value) {
@@ -421,114 +401,32 @@ void emit_viewport(const VkRecordContext& context, uint32_t index, const Viewpor
     context.functions.set_viewport(context.command_buffer, index, 1, &viewport);
 }
 
-void merge_raster(RasterValues& dest, const SetRaster& op) {
-    const auto& src = op.values;
-    dest.which = op.which;
-    switch (op.which) {
-        case 0:
-            dest.depth_bounds_enabled = src.depth_bounds_enabled;
-            dest.min_depth = src.min_depth;
-            dest.max_depth = src.max_depth;
-            break;
-        case 1: dest.discard = src.discard; break;
-        case 2:
-            dest.polygon_offset_factor = src.polygon_offset_factor;
-            dest.polygon_offset_units = src.polygon_offset_units;
-            dest.polygon_offset_clamp = src.polygon_offset_clamp;
-            break;
-        case 3: dest.depth_clamp_near = src.depth_clamp_near; break;
-        case 4: dest.line_width = src.line_width; break;
-        case 5: dest.point_size = src.point_size; break;
-    }
-}
-
-template <class T>
-void apply_state_value(VkRecordState& state, const T& value, const VkRecordContext* context, bool legacy) {
-    if constexpr (std::is_same_v<T, Viewport>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynViewportScissor;
-        ViewportState& vp = state.viewports[value.index];
-        vp.x = value.x;
-        vp.y = value.y;
-        vp.width = value.width;
-        vp.height = value.height;
-        vp.has_viewport = true;
-        if (context) { emit_viewport(*context, value.index, vp); }
-    } else if constexpr (std::is_same_v<T, Scissor>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynViewportScissor;
-        auto& scissor = state.scissors[value.index];
-        state.has_scissor[value.index] = true;
-        scissor.offset = {std::max(0, value.x), std::max(0, value.y)};
-        auto extent = [](int32_t origin, int32_t size) {
-            return static_cast<uint32_t>(std::max(0, size + std::min(0, origin)));
-        };
-        scissor.extent = {extent(value.x, value.width), extent(value.y, value.height)};
-        if (context) {
-            context->functions.set_scissor(context->command_buffer, value.index, 1, &scissor);
-        }
-    } else if constexpr (std::is_same_v<T, Stencil>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynStencil;
-        const VkStencilFaceFlags face_mask = static_cast<VkStencilFaceFlags>(value.face);
-        for (unsigned side = 0; side < 2; ++side) {
-            if (face_mask & (1u << side)) { state.stencil[value.which][side] = value.value; }
-        }
-        if (!context) { return; }
-        if (value.which == kStencilWhichReference) {
-            context->functions.set_stencil_reference(context->command_buffer, face_mask, value.value);
-        } else if (value.which == kStencilWhichCompareMask) {
-            context->functions.set_stencil_compare_mask(context->command_buffer, face_mask, value.value);
-        } else {
-            context->functions.set_stencil_write_mask(context->command_buffer, face_mask, value.value);
-        }
-    } else if constexpr (std::is_same_v<T, BlendColor>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynBlendConst;
-        auto& constants = state.blend_constants;
-        for (uint32_t i = 0; i < kColorComponentCount; ++i) { constants[i] = bits_to_float(value.color[i]); }
-        if (context) { context->functions.set_blend_constants(context->command_buffer, constants); }
-    } else if constexpr (std::is_same_v<T, AlphaRef>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.pipeline.alpha_ref = bits_to_float(value.bits);
-    } else if constexpr (std::is_same_v<T, DepthRange>) {
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynViewportScissor;
-        state.pipeline.depth_range_index = value.index;
-        state.pipeline.depth_range_mode = value.depth_mode;
-        ViewportState& vp = state.viewports[value.index];
-        vp.min_depth = bits_to_float(value.near_bits);
-        vp.max_depth = bits_to_float(value.far_bits);
-        if (context && vp.has_viewport) { emit_viewport(*context, value.index, vp); }
-    } else if constexpr (std::is_same_v<T, SetRaster>) {
-        if (value.which == 3) {
-            state.dirty_mask |= kDirtyFixedState;
-            ++state.fixed_state_rev;
-        }
-        state.dirty_mask |= kDirtyDynamicState;
-        state.dynamic_dirty_mask |= kDynRasterDepth;
-        merge_raster(state.pipeline.raster, value);
-        if (context && value.which == kRasterWhichDepthBounds) {
-            context->functions.set_depth_bounds(context->command_buffer, value.values.min_depth,
-                                               value.values.max_depth);
-        }
-    } else if constexpr (std::is_same_v<T, BindTexture>) {
-        state.dirty_mask |= kDirtyDescriptors;
-        if (legacy) { store_texture_binding(state.bindings, value); }
-        if (value.stage < kMaxProgramStages && value.slot < kMaxBindSlots) {
-            auto& slot = state.bindings.cb2_words[value.stage][8 + 2 * value.slot];
-            const auto handle = static_cast<uint32_t>(value.handle);
-            if (slot != handle) {
-                slot = handle;
-                ++state.bindings.cb2_rev[value.stage];
-            }
-        }
-    }
-}
-
 void apply_state(const VkRecordContext& context, VkRecordState& state, const auto& op, bool legacy) {
     auto apply = [&](const auto& value) {
-        apply_state_value(state, value, context.command_buffer ? &context : nullptr, legacy);
+        using T = std::decay_t<decltype(value)>;
+        apply_state_value(state, value);
+        if constexpr (std::is_same_v<T, BindTexture>) {
+            if (legacy) { store_texture_binding(state.bindings, value); }
+        }
+        if (!context.command_buffer) { return; }
+        const auto& f = context.functions;
+        if constexpr (std::is_same_v<T, Viewport> || std::is_same_v<T, DepthRange>) {
+            const auto& vp = state.viewports[value.index];
+            if (vp.has_viewport) { emit_viewport(context, value.index, vp); }
+        } else if constexpr (std::is_same_v<T, Scissor>) {
+            f.set_scissor(context.command_buffer, value.index, 1, &state.scissors[value.index]);
+        } else if constexpr (std::is_same_v<T, Stencil>) {
+            const auto set = value.which == kStencilWhichReference ? f.set_stencil_reference :
+                             value.which == kStencilWhichCompareMask ? f.set_stencil_compare_mask :
+                             f.set_stencil_write_mask;
+            set(context.command_buffer, value.face, value.value);
+        } else if constexpr (std::is_same_v<T, BlendColor>) {
+            f.set_blend_constants(context.command_buffer, state.blend_constants);
+        } else if constexpr (std::is_same_v<T, SetRaster>) {
+            if (value.which == kRasterWhichDepthBounds) {
+                f.set_depth_bounds(context.command_buffer, value.values.min_depth, value.values.max_depth);
+            }
+        }
     };
     switch (op.code) {
         case kNvnOpSetViewport: return apply(std::get<Viewport>(op.value));
@@ -661,19 +559,6 @@ VkViewport upper_left_viewport(const ViewportState& vp) {
             std::clamp(vp.max_depth, 0.0f, 1.0f)};
 }
 
-void BindingTable::set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size) {
-    auto bind = [&](auto& slots, auto& mask) {
-        if (slot >= std::size(slots)) { return; }
-        slots[slot] = {addr, size};
-        if (size) { mask |= 1u << slot; }
-        else { mask &= ~(1u << slot); }
-    };
-    if (kind == 0 && stage < kMaxProgramStages) { bind(ubo[stage], ubo_mask[stage]); }
-    if (kind == 1 && stage < kMaxProgramStages) { bind(ssbo[stage], ssbo_mask[stage]); }
-    if (kind == 2) { bind(vb, vb_mask); }
-    if (kind == 3 && !stage) { bind(xfb, xfb_mask); }
-}
-
 const HotBufferSlot* BindingTable::find_buffer(uint32_t kind, uint32_t stage, uint32_t slot) const {
     if (slot >= 16) { return nullptr; }
     const auto bit = 1u << slot;
@@ -690,15 +575,6 @@ bool BindingTable::image_bound(uint32_t stage, uint32_t slot) const {
     return (mask >> (slot % 32)) & 1;
 }
 
-void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
-    const auto previous = state.bindings.vb_mask;
-    state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
-    state.dirty_mask |= kDirtyBuffers;
-    if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
-    if (b.kind == 2 && b.slot < asagiri_op::kMaxVertexStreams) { state.vb_dirty_mask |= 1u << b.slot; }
-    if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
-}
-
 void apply_program(VkRecordState& state, const ProgramBinding& binding) {
     state.dirty_mask |= kDirtyProgram;
     for (uint32_t stage = 0; stage < kMaxProgramStages; ++stage) {
@@ -709,35 +585,15 @@ void apply_program(VkRecordState& state, const ProgramBinding& binding) {
     }
 }
 
-bool apply_compact_bind_state(VkRecordState& state, const CompactOp& op, const DecodedStream& stream,
-                              bool& fixed_changed, std::string& error) {
-    const auto value = op.bind_state(stream);
-    if (value.kind >= kBindStateKindCount) {
-        error = "op " + op_label(op.code) + ": state kind " + std::to_string(value.kind) + " is not 0.." +
-                std::to_string(kBindStateKindCount - 1);
-        return false;
-    }
-    // Each slot holds a single kind for its lifetime. Only the active fields
-    // can change, including the selected blend target and exact float bits.
-    auto& pipeline = state.pipeline;
-    uint32_t target = 0;
-    if (value.kind == 2) { std::memcpy(&target, value.data, sizeof(target)); }
-    auto& last = pipeline.bind_state[value.kind];
-    auto& old = value.kind == 2 ? pipeline.blend_targets[target & 7] : last;
-    const bool same = pipeline.has_bind_state[value.kind] &&
-                      (value.kind != 2 || pipeline.has_blend_target[target & 7]) &&
-                      old.sync == value.sync &&
-                      !std::memcmp(reinterpret_cast<const uint8_t*>(&old) + value.offset, value.data, value.size);
-    if (!same || (value.kind == 2 && last.target != target)) { value.store(last); }
-    if (!same) {
-        pipeline.has_bind_state[value.kind] = true;
-        if (value.kind == 2) {
-            value.store(old);
-            pipeline.has_blend_target[target & 7] = true;
-        }
-    }
-    fixed_changed = !same && mark_bind_state_change(state, value.kind);
-    return true;
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+bool invalid_bind_state(uint32_t kind, std::string& error) {
+    error = "op " + op_label(kNvnOpBindState) + ": state kind " + std::to_string(kind) + " is not 0.." +
+            std::to_string(kBindStateKindCount - 1);
+    return false;
 }
 
 bool apply_compact_vertex(VkRecordState& state, const CompactOp& op, const DecodedStream& stream,
@@ -785,31 +641,6 @@ void update_queue_state(VkRecordState& state, const asagiri_op::DecodedOp& op) {
     apply_op({}, state, op, false);
 }
 
-template <class T>
-static const char* invalid_extent(const T& v) {
-    if constexpr (std::is_same_v<T, Viewport>) {
-        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.width) ||
-            !std::isfinite(v.height) || v.width < 0.0f || !std::isfinite(v.y + v.height)) {
-            return "invalid viewport extent or origin";
-        }
-    } else if constexpr (std::is_same_v<T, Scissor>) {
-        if (v.index >= kMaxViewports || v.x > INT32_MAX - v.width || v.y > INT32_MAX - v.height) {
-            return "invalid scissor index or rectangle";
-        }
-    } else if constexpr (std::is_same_v<T, DepthRange>) {
-        if (!valid_depth(bits_to_float(v.near_bits)) || !valid_depth(bits_to_float(v.far_bits))) {
-            return "viewport depth outside [0, 1]";
-        }
-    } else if constexpr (std::is_same_v<T, SetRaster>) {
-        const auto& b = v.values;
-        if (v.which == kRasterWhichDepthBounds &&
-            (!valid_depth(b.min_depth) || !valid_depth(b.max_depth) || b.min_depth > b.max_depth)) {
-            return "invalid raster depth bounds";
-        }
-    }
-    return nullptr;
-}
-
 static VkRecordResult validate_extents(const auto& op) {
     const char* reason = nullptr;
     switch (op.code) {
@@ -823,54 +654,14 @@ static VkRecordResult validate_extents(const auto& op) {
     return {};
 }
 
-static bool update_inline(const InlineUpdate& update, uint32_t opcode, const auto& value) {
-    if (update.validate) {
-        VkRecordResultCode code = VkRecordResultCode::Ok;
-        if (!validate_state_value(*update.validate, opcode, value, code, update.error)) {
-            if (code == VkRecordResultCode::MissingFunction) {
-                update.error = op_label(opcode) + ": " + update.error;
-            }
-            return false;
-        }
-        if (const char* reason = invalid_extent(value)) {
-            update.error = op_label(opcode) + ": " + reason;
-            return false;
-        }
-    }
-    apply_state_value(update.state, value, nullptr, false);
-    return true;
-}
-
-bool InlineUpdate::apply(const Viewport& value) const {
-    return update_inline(*this, kNvnOpSetViewport, value);
-}
-
-bool InlineUpdate::apply(const Scissor& value) const {
-    return update_inline(*this, kNvnOpSetScissor, value);
-}
-
-bool InlineUpdate::apply(const Stencil& value) const {
-    return update_inline(*this, kNvnOpSetStencil, value);
-}
-
-bool InlineUpdate::apply(const BlendColor& value) const {
-    return update_inline(*this, kNvnOpSetBlendColor, value);
-}
-
-bool InlineUpdate::apply(const AlphaRef& value) const {
-    return update_inline(*this, kNvnOpSetAlphaRef, value);
-}
-
-bool InlineUpdate::apply(const DepthRange& value) const {
-    return update_inline(*this, kNvnOpSetDepthRange, value);
-}
-
-bool InlineUpdate::apply(const SetRaster& value) const {
-    return update_inline(*this, kNvnOpSetRaster, value);
-}
-
-bool InlineUpdate::apply(const BindTexture& value) const {
-    return update_inline(*this, kNvnOpBindTexture, value);
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline, cold))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+bool InlineUpdate::reject(const InlineStateOp& op) const {
+    error = validate_inline(*validate, op).error;
+    return false;
 }
 
 bool InlineStateOp::decode(const CompactOp& compact) {

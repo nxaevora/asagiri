@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <new>
 #include <string>
 #include <string_view>
@@ -399,6 +400,21 @@ struct BindStateValues {
     uint64_t sync = 0;
 };
 
+inline constexpr uint32_t kStateRenderEnable = 10;
+// All fields between adjacent offsets are contiguous 32-bit scalars or arrays.
+// Index in native state-kind order, ending before the gap preceding sync.
+inline constexpr uint16_t field_offsets[] = {
+    offsetof(BindStateValues, logic_op), offsetof(BindStateValues, depth_test_enable),
+    offsetof(BindStateValues, target), offsetof(BindStateValues, cull_face),
+    offsetof(BindStateValues, enable), offsetof(BindStateValues, channel_mask),
+    offsetof(BindStateValues, patches), offsetof(BindStateValues, inner_levels),
+    offsetof(BindStateValues, outer_levels), offsetof(BindStateValues, restart_enable),
+    offsetof(BindStateValues, form), offsetof(BindStateValues, condition) + sizeof(BindStateValues::condition)
+};
+static_assert(std::size(field_offsets) == kStateRenderEnable + 2);
+
+constexpr uint16_t field_size(uint32_t kind) { return field_offsets[kind + 1] - field_offsets[kind]; }
+
 // Active decoded fields within BindStateValues. Render-enable's sync follows
 // the payload separately so its alignment padding never participates in equality.
 struct BindStateFields {
@@ -560,6 +576,11 @@ struct alignas(8) CompactOp {
         std::byte data[48];
     };
     CompactOp() noexcept : data{} {}
+    // Stream decoder only. Begin the byte array lifetime without clearing its
+    // unused tail. Consumers read exactly the active payload or the arena ref.
+    CompactOp(uint16_t opcode, uint64_t position) noexcept : offset(position), code(opcode) {
+        data[0] = std::byte{};
+    }
     template<class T>
     T copy_inline() const noexcept {
         static_assert(sizeof(T) <= sizeof(data) && std::is_trivially_copyable_v<T>);
@@ -595,6 +616,17 @@ struct DecodedStream {
         status = DecodeResultCode::Ok;
     }
 };
+
+inline BindStateFields CompactOp::bind_state(const DecodedStream& stream) const noexcept {
+    const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
+    uint32_t kind;
+    std::memcpy(&kind, src + offsetof(BindState, kind), sizeof(kind));
+    if (kind > kStateRenderEnable) { return {kind, 0, 0, nullptr, 0}; }
+    const auto* data = src + offsetof(BindState, values);
+    uint64_t sync = 0;
+    if (kind == kStateRenderEnable) { std::memcpy(&sync, data + field_size(kind), sizeof(sync)); }
+    return {kind, field_offsets[kind], field_size(kind), data, sync};
+}
 
 // Appends one list atomically. On failure prior lists stay valid and status describes the error.
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,

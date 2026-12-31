@@ -10,6 +10,9 @@
 
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -142,7 +145,18 @@ struct BindingTable {
     uint32_t cb2_rev[asagiri_op::kMaxProgramStages]{};
     uint32_t cb2_words[asagiri_op::kMaxProgramStages][512] = {};
 
-    void set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size);
+    void set_buffer(uint32_t kind, uint32_t stage, uint32_t slot, uint64_t addr, uint64_t size) {
+        auto bind = [&](auto& slots, auto& mask) {
+            if (slot >= std::size(slots)) { return; }
+            slots[slot] = {addr, size};
+            if (size) { mask |= 1u << slot; }
+            else { mask &= ~(1u << slot); }
+        };
+        if (kind == 0 && stage < asagiri_op::kMaxProgramStages) { bind(ubo[stage], ubo_mask[stage]); }
+        if (kind == 1 && stage < asagiri_op::kMaxProgramStages) { bind(ssbo[stage], ssbo_mask[stage]); }
+        if (kind == 2) { bind(vb, vb_mask); }
+        if (kind == 3 && !stage) { bind(xfb, xfb_mask); }
+    }
     void set_buffer(const BufferBinding& b) { set_buffer(b.kind, b.stage, b.slot, b.addr, b.size); }
     const HotBufferSlot* find_buffer(uint32_t kind, uint32_t stage, uint32_t slot) const;
     bool image_bound(uint32_t stage, uint32_t slot) const;
@@ -199,10 +213,64 @@ struct VkRecordState {
 };
 
 // Preflight and recording share the same logical state transitions.
-void apply_buffer(VkRecordState&, const asagiri_op::BindBuffer&);
+inline void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
+    const auto previous = state.bindings.vb_mask;
+    state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
+    state.dirty_mask |= kDirtyBuffers;
+    if (b.kind <= 1) { state.dirty_mask |= kDirtyDescriptors; }
+    if (b.kind == 2 && b.slot < asagiri_op::kMaxVertexStreams) { state.vb_dirty_mask |= 1u << b.slot; }
+    if (previous != state.bindings.vb_mask) { state.dirty_mask |= kDirtyVertexLayout; }
+}
 void apply_program(VkRecordState&, const ProgramBinding&);
-bool apply_compact_bind_state(VkRecordState&, const asagiri_op::CompactOp&, const asagiri_op::DecodedStream&,
-                              bool& fixed_changed, std::string& error);
+bool invalid_bind_state(uint32_t kind, std::string& error);
+
+inline bool mark_bind_state_change(VkRecordState& state, uint32_t kind) {
+    if (kind <= 6 && kind != 1) {
+        state.dirty_mask |= kDirtyFixedState;
+        ++state.fixed_state_rev;
+    }
+    if (kind == 1 || kind == 3 || kind == 9) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynRasterDepth;
+        if (kind == 1) { state.dynamic_dirty_mask |= kDynStencil; }
+    }
+    return kind <= 6 || kind == 9;
+}
+
+inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::BindStateFields& value,
+                              bool& fixed_changed, std::string& error) {
+    if (value.kind >= kBindStateKindCount) {
+        return invalid_bind_state(value.kind, error);
+    }
+    // Each slot holds a single kind for its lifetime. Only the active fields
+    // can change, including the selected blend target and exact float bits.
+    auto& pipeline = state.pipeline;
+    uint32_t target = 0;
+    if (value.kind == 2) { std::memcpy(&target, value.data, sizeof(target)); }
+    auto& last = pipeline.bind_state[value.kind];
+    auto& old = value.kind == 2 ? pipeline.blend_targets[target & 7] : last;
+    const bool same = pipeline.has_bind_state[value.kind] &&
+                      (value.kind != 2 || pipeline.has_blend_target[target & 7]) &&
+                      old.sync == value.sync &&
+                      !std::memcmp(reinterpret_cast<const uint8_t*>(&old) + value.offset, value.data, value.size);
+    if (!same || (value.kind == 2 && last.target != target)) { value.store(last); }
+    if (!same) {
+        pipeline.has_bind_state[value.kind] = true;
+        if (value.kind == 2) {
+            value.store(old);
+            pipeline.has_blend_target[target & 7] = true;
+        }
+    }
+    fixed_changed = !same;
+    if (fixed_changed) { mark_bind_state_change(state, value.kind); }
+    return true;
+}
+
+inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::CompactOp& op,
+                                     const asagiri_op::DecodedStream& stream, bool& changed, std::string& error) {
+    return apply_compact_bind_state(state, op.bind_state(stream), changed, error);
+}
+
 bool apply_compact_vertex(VkRecordState&, const asagiri_op::CompactOp&, const asagiri_op::DecodedStream&,
                           bool& changed, std::string& error);
 inline void apply_draw(VkRecordState& state, const asagiri_op::Draw& draw) {
@@ -273,22 +341,124 @@ struct VkRecordResult {
     std::string error;
 };
 
-// Submission checks and applies one concrete value. Private replay receives
-// only validated ops, so it passes nullptr for validate.
-struct InlineUpdate {
-    VkRecordState& state;
-    const VkCommandFns* validate;
-    std::string& error;
+inline bool valid_stencil_face(uint32_t face) {
+    return face == kStencilFaceFront || face == kStencilFaceBack || face == kStencilFaceBoth;
+}
 
-    bool apply(const asagiri_op::Viewport&) const;
-    bool apply(const asagiri_op::Scissor&) const;
-    bool apply(const asagiri_op::Stencil&) const;
-    bool apply(const asagiri_op::BlendColor&) const;
-    bool apply(const asagiri_op::AlphaRef&) const;
-    bool apply(const asagiri_op::DepthRange&) const;
-    bool apply(const asagiri_op::SetRaster&) const;
-    bool apply(const asagiri_op::BindTexture&) const;
-};
+inline bool valid_depth(float depth) { return depth >= 0.0f && depth <= 1.0f; }
+
+template <class T>
+inline const char* invalid_extent(const T& v) {
+    using namespace asagiri_op;
+    if constexpr (std::is_same_v<T, Viewport>) {
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.width) ||
+            !std::isfinite(v.height) || v.width < 0.0f || !std::isfinite(v.y + v.height)) {
+            return "invalid viewport extent or origin";
+        }
+    } else if constexpr (std::is_same_v<T, Scissor>) {
+        if (v.index >= kMaxViewports || v.x > INT32_MAX - v.width || v.y > INT32_MAX - v.height) {
+            return "invalid scissor index or rectangle";
+        }
+    } else if constexpr (std::is_same_v<T, DepthRange>) {
+        if (!valid_depth(std::bit_cast<float>(v.near_bits)) || !valid_depth(std::bit_cast<float>(v.far_bits))) {
+            return "viewport depth outside [0, 1]";
+        }
+    } else if constexpr (std::is_same_v<T, SetRaster>) {
+        const auto& b = v.values;
+        if (v.which == kRasterWhichDepthBounds &&
+            (!valid_depth(b.min_depth) || !valid_depth(b.max_depth) || b.min_depth > b.max_depth)) {
+            return "invalid raster depth bounds";
+        }
+    }
+    return nullptr;
+}
+
+inline void merge_raster(asagiri_op::RasterValues& dest, const asagiri_op::SetRaster& op) {
+    const auto& src = op.values;
+    dest.which = op.which;
+    switch (op.which) {
+        case 0:
+            dest.depth_bounds_enabled = src.depth_bounds_enabled;
+            dest.min_depth = src.min_depth;
+            dest.max_depth = src.max_depth;
+            break;
+        case 1: dest.discard = src.discard; break;
+        case 2:
+            dest.polygon_offset_factor = src.polygon_offset_factor;
+            dest.polygon_offset_units = src.polygon_offset_units;
+            dest.polygon_offset_clamp = src.polygon_offset_clamp;
+            break;
+        case 3: dest.depth_clamp_near = src.depth_clamp_near; break;
+        case 4: dest.line_width = src.line_width; break;
+        case 5: dest.point_size = src.point_size; break;
+    }
+}
+
+template <class T>
+inline void apply_state_value(VkRecordState& state, const T& value) {
+    using namespace asagiri_op;
+    if constexpr (std::is_same_v<T, Viewport>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynViewportScissor;
+        ViewportState& vp = state.viewports[value.index];
+        vp.x = value.x;
+        vp.y = value.y;
+        vp.width = value.width;
+        vp.height = value.height;
+        vp.has_viewport = true;
+    } else if constexpr (std::is_same_v<T, Scissor>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynViewportScissor;
+        auto& scissor = state.scissors[value.index];
+        state.has_scissor[value.index] = true;
+        scissor.offset = {std::max(0, value.x), std::max(0, value.y)};
+        auto extent = [](int32_t origin, int32_t size) {
+            return static_cast<uint32_t>(std::max(0, size + std::min(0, origin)));
+        };
+        scissor.extent = {extent(value.x, value.width), extent(value.y, value.height)};
+    } else if constexpr (std::is_same_v<T, Stencil>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynStencil;
+        const VkStencilFaceFlags face_mask = static_cast<VkStencilFaceFlags>(value.face);
+        for (unsigned side = 0; side < 2; ++side) {
+            if (face_mask & (1u << side)) { state.stencil[value.which][side] = value.value; }
+        }
+    } else if constexpr (std::is_same_v<T, BlendColor>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynBlendConst;
+        auto& constants = state.blend_constants;
+        for (uint32_t i = 0; i < kColorComponentCount; ++i) { constants[i] = std::bit_cast<float>(value.color[i]); }
+    } else if constexpr (std::is_same_v<T, AlphaRef>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.pipeline.alpha_ref = std::bit_cast<float>(value.bits);
+    } else if constexpr (std::is_same_v<T, DepthRange>) {
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynViewportScissor;
+        state.pipeline.depth_range_index = value.index;
+        state.pipeline.depth_range_mode = value.depth_mode;
+        ViewportState& vp = state.viewports[value.index];
+        vp.min_depth = std::bit_cast<float>(value.near_bits);
+        vp.max_depth = std::bit_cast<float>(value.far_bits);
+    } else if constexpr (std::is_same_v<T, SetRaster>) {
+        if (value.which == 3) {
+            state.dirty_mask |= kDirtyFixedState;
+            ++state.fixed_state_rev;
+        }
+        state.dirty_mask |= kDirtyDynamicState;
+        state.dynamic_dirty_mask |= kDynRasterDepth;
+        merge_raster(state.pipeline.raster, value);
+    } else if constexpr (std::is_same_v<T, BindTexture>) {
+        state.dirty_mask |= kDirtyDescriptors;
+        if (value.stage < kMaxProgramStages && value.slot < kMaxBindSlots) {
+            auto& slot = state.bindings.cb2_words[value.stage][8 + 2 * value.slot];
+            const auto handle = static_cast<uint32_t>(value.handle);
+            if (slot != handle) {
+                slot = handle;
+                ++state.bindings.cb2_rev[value.stage];
+            }
+        }
+    }
+}
 
 // Checks the submission path without emitting commands or changing recording state.
 struct InlineStateOp {
@@ -297,6 +467,51 @@ struct InlineStateOp {
                  asagiri_op::BlendColor, asagiri_op::AlphaRef, asagiri_op::DepthRange, asagiri_op::SetRaster> value;
     bool decode(const asagiri_op::CompactOp& compact);
 };
+
+// Private replay passes nullptr for validate. The submitter takes the same
+// fast path on valid values and formats diagnostics only on failure.
+struct InlineUpdate {
+    VkRecordState& state;
+    const VkCommandFns* validate;
+    std::string& error;
+
+    template<class T>
+    bool apply(const T& value) const {
+        using namespace asagiri_op;
+        if (validate) {
+            const auto& f = *validate;
+            if constexpr (std::is_same_v<T, Viewport> || std::is_same_v<T, DepthRange>) {
+                if (value.index >= kMaxViewports || !f.set_viewport || invalid_extent(value)) {
+                    constexpr auto code = std::is_same_v<T, Viewport> ? kNvnOpSetViewport : kNvnOpSetDepthRange;
+                    return reject({code, value});
+                }
+            } else if constexpr (std::is_same_v<T, Scissor>) {
+                if (value.width < 0 || value.height < 0 || !f.set_scissor || invalid_extent(value)) {
+                    return reject({kNvnOpSetScissor, value});
+                }
+            } else if constexpr (std::is_same_v<T, Stencil>) {
+                const auto set = value.which == kStencilWhichReference ? f.set_stencil_reference :
+                                 value.which == kStencilWhichCompareMask ? f.set_stencil_compare_mask :
+                                 f.set_stencil_write_mask;
+                if (value.which > kStencilWhichWriteMask || !valid_stencil_face(value.face) || !set) {
+                    return reject({kNvnOpSetStencil, value});
+                }
+            } else if constexpr (std::is_same_v<T, BlendColor>) {
+                if (!f.set_blend_constants) { return reject({kNvnOpSetBlendColor, value}); }
+            } else if constexpr (std::is_same_v<T, SetRaster>) {
+                if (value.which > kMaxRasterWhich || (value.which == kRasterWhichDepthBounds && !f.set_depth_bounds) ||
+                    invalid_extent(value)) { return reject({kNvnOpSetRaster, value}); }
+            } else {
+                static_assert(std::is_same_v<T, AlphaRef> || std::is_same_v<T, BindTexture>);
+            }
+        }
+        apply_state_value(state, value);
+        return true;
+    }
+
+    bool reject(const InlineStateOp& op) const;
+};
+
 bool validate_barrier(const VkCommandFns&, std::string& error);
 bool record_barrier(const VkRecordContext&, const asagiri_op::Barrier&, std::string& error);
 VkRecordResult validate_inline(const VkCommandFns&, const InlineStateOp&);

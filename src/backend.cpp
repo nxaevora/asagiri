@@ -238,9 +238,10 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
             return update.apply(tex);
         }
         case kNvnOpBindState: {
-            bool fixed_changed;
-            if (!apply_compact_bind_state(state, compact, stream, fixed_changed, error)) { return false; }
-            if (fixed_changed) { ++batch.pipe_rev; }
+            const auto value = compact.bind_state(stream);
+            bool changed;
+            if (!apply_compact_bind_state(state, value, changed, error)) { return false; }
+            if (changed && (value.kind <= 6 || value.kind == 9)) { ++batch.pipe_rev; }
             return true;
         }
         case kNvnOpBindVertexAttrib:
@@ -607,6 +608,9 @@ void Batch::flush_profile_ticks() const {
     p.stage_ssbo.fetch_add(prof_stage_ssbo_ticks, std::memory_order_relaxed);
     p.texture_prepare.fetch_add(prof_texture_prepare_ticks, std::memory_order_relaxed);
     p.buffer_stage.fetch_add(plan.prof_buffer_stage_ticks, std::memory_order_relaxed);
+    p.buf_find.fetch_add(plan.prof_buf_find_ticks, std::memory_order_relaxed);
+    p.buf_subpage.fetch_add(plan.prof_buf_subpage_ticks, std::memory_order_relaxed);
+    p.buf_defer.fetch_add(plan.prof_buf_defer_ticks, std::memory_order_relaxed);
     p.hash_wait.fetch_add(plan.prof_hash_wait_ticks, std::memory_order_relaxed);
 }
 

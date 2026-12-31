@@ -3,7 +3,9 @@
 #include "op_decode.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <string>
 #include <utility>
@@ -78,7 +80,6 @@ constexpr uint32_t kStatePatchSize = 6;
 constexpr uint32_t kStateInnerTessellation = 7;
 constexpr uint32_t kStateOuterTessellation = 8;
 constexpr uint32_t kStatePrimitiveRestart = 9;
-constexpr uint32_t kStateRenderEnable = 10;
 
 constexpr uint32_t kRasterDepthBounds = 0;
 constexpr uint32_t kRasterDiscard = 1;
@@ -161,6 +162,17 @@ uint64_t read_u64(const uint8_t* p) {
     const uint64_t low = read_u32(p);
     const uint64_t high = read_u32(p + 4);
     return low | (high << 32);
+}
+
+void copy_words(void* dst, const uint8_t* src, size_t bytes) {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(dst, src, bytes);
+    } else {
+        for (size_t i = 0; i < bytes; i += 4) {
+            const auto word = read_u32(src + i);
+            std::memcpy(static_cast<uint8_t*>(dst) + i, &word, sizeof(word));
+        }
+    }
 }
 
 int32_t read_i32(const uint8_t* p) {
@@ -288,14 +300,20 @@ void read_target(const uint8_t* p, Target& out) {
     out.view.target = read_u32(view + 32);
 }
 
+bool check_render_targets(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, EntryError& err) {
+    if (!require_typed(raw_bytes, native_bytes, kLegacyRenderTargetsBytes, err)) { return false; }
+    const auto count = read_u32(p + 0);
+    if (count > kMaxRenderTargets) {
+        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
+                         "render target count " + std::to_string(count) + " is greater than 8");
+    }
+    return true;
+}
+
 bool decode_render_targets(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, RenderTargets& out,
                            EntryError& err) {
-    if (!require_typed(raw_bytes, native_bytes, kLegacyRenderTargetsBytes, err)) { return false; }
-    out.count = read_u32(p + 0);
-    if (out.count > kMaxRenderTargets) {
-        return set_error(err, DecodeResultCode::InvalidLegacyPayload,
-                         "render target count " + std::to_string(out.count) + " is greater than 8");
-    }
+    if (!check_render_targets(p, raw_bytes, native_bytes, err)) { return false; }
+    out.count = read_u32(p);
     for (uint32_t i = 0; i < kMaxRenderTargets; ++i) {
         read_target(p + kRenderTargetsColorOffset + i * kTargetBytes, out.color[i]);
     }
@@ -363,17 +381,23 @@ bool decode_barrier(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes,
     return true;
 }
 
-template <typename Binding>
-bool decode_bind_object(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Binding& out,
-                        uint64_t& object, EntryError& err) {
-    if (native_bytes == 0) { return true; }
-    NativeView native;
+bool check_bind_object(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, NativeView& native,
+                       EntryError& err) {
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
     if (native.size != kBindObjectNativeBytes) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native_bytes " + std::to_string(native.size) + " is not " +
                              std::to_string(kBindObjectNativeBytes) + " for an object binding");
     }
+    return true;
+}
+
+template <typename Binding>
+bool decode_bind_object(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Binding& out,
+                        uint64_t& object, EntryError& err) {
+    if (native_bytes == 0) { return true; }
+    NativeView native;
+    if (!check_bind_object(p, raw_bytes, native_bytes, native, err)) { return false; }
     object = read_u64(native.data + 8);
     out.generation = read_u32(native.data + 16);
     out.resolved = read_u32(native.data + 20);
@@ -447,20 +471,6 @@ bool decode_clear_depth_stencil(const uint8_t* p, uint32_t raw_bytes, uint32_t n
     out.stencil_mask = read_u32(p + 12);
     return true;
 }
-
-// All fields between adjacent offsets are contiguous 32-bit scalars or arrays.
-// Index in native state-kind order, ending before the gap preceding sync.
-constexpr uint16_t field_offsets[] = {
-    offsetof(BindStateValues, logic_op), offsetof(BindStateValues, depth_test_enable),
-    offsetof(BindStateValues, target), offsetof(BindStateValues, cull_face),
-    offsetof(BindStateValues, enable), offsetof(BindStateValues, channel_mask),
-    offsetof(BindStateValues, patches), offsetof(BindStateValues, inner_levels),
-    offsetof(BindStateValues, outer_levels), offsetof(BindStateValues, restart_enable),
-    offsetof(BindStateValues, form), offsetof(BindStateValues, condition) + sizeof(BindStateValues::condition)
-};
-static_assert(std::size(field_offsets) == kStateRenderEnable + 2);
-
-constexpr uint16_t field_size(uint32_t kind) { return field_offsets[kind + 1] - field_offsets[kind]; }
 
 constexpr size_t compact_state_size(uint32_t kind) {
     return kind > kStateRenderEnable ? 0 : field_size(kind) + (kind == kStateRenderEnable ? sizeof(uint64_t) : 0);
@@ -566,35 +576,43 @@ bool decode_bind_state_values(const uint8_t* n, uint32_t kind, BindStateValues& 
     return true;
 }
 
-bool decode_bind_state(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindState& out,
-                       EntryError& err) {
+bool check_bind_state(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, NativeView& native,
+                      EntryError& err) {
     if (!require_raw(raw_bytes, native_bytes, kLegacyBindStateBytes, err)) { return false; }
-    out.kind = read_u32(p + 0);
-    out.words = read_u32(p + 4);
-    for (uint32_t i = 0; i < kBindStateMaxWords; ++i) { out.w[i] = read_u32(p + 8 + i * 4); }
-    if (out.kind > kStateRenderEnable) {
+    const auto kind = read_u32(p), words = read_u32(p + 4);
+    if (kind > kStateRenderEnable) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
-                         "state kind " + std::to_string(out.kind) + " is greater than 10");
+                         "state kind " + std::to_string(kind) + " is greater than 10");
     }
-    if (out.words < 1 || out.words > kBindStateMaxWords) {
+    if (words < 1 || words > kBindStateMaxWords) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
-                         "state words " + std::to_string(out.words) + " is not 1..5");
+                         "state words " + std::to_string(words) + " is not 1..5");
     }
-    NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
-    const uint32_t expected = bind_state_native_size(out.kind);
+    const uint32_t expected = bind_state_native_size(kind);
     if (native.size != expected) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
-                             " for state kind " + std::to_string(out.kind));
+                             " for state kind " + std::to_string(kind));
     }
     const uint8_t* n = native.data;
     const uint32_t native_kind = read_u32(n + 8);
-    if (native_kind != out.kind) {
+    if (native_kind != kind) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native state kind " + std::to_string(native_kind) + " is not legacy kind " +
-                             std::to_string(out.kind));
+                             std::to_string(kind));
     }
+    return true;
+}
+
+bool decode_bind_state(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindState& out,
+                       EntryError& err) {
+    NativeView native;
+    if (!check_bind_state(p, raw_bytes, native_bytes, native, err)) { return false; }
+    out.kind = read_u32(p + 0);
+    out.words = read_u32(p + 4);
+    for (uint32_t i = 0; i < kBindStateMaxWords; ++i) { out.w[i] = read_u32(p + 8 + i * 4); }
+    const auto* n = native.data;
     out.values.kind = out.kind;
     return decode_bind_state_values(n, out.kind, out.values, err);
 }
@@ -659,23 +677,30 @@ bool decode_set_raster(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
     return true;
 }
 
-bool decode_bind_vertex_attrib(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes,
-                               BindVertexAttrib& out, EntryError& err) {
+bool check_bind_vertex_attrib(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, NativeView& native,
+                              EntryError& err) {
     if (!require_raw(raw_bytes, native_bytes, kLegacyBindVertexAttribBytes, err)) { return false; }
-    out.count = read_u32(p + 0);
-    for (uint32_t i = 0; i < kMaxVertexAttribs; ++i) { out.w[i] = read_u32(p + 4 + i * 4); }
-    if (out.count > kMaxVertexAttribs) {
+    const auto count = read_u32(p);
+    if (count > kMaxVertexAttribs) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
-                         "vertex attrib count " + std::to_string(out.count) + " is greater than 16");
+                         "vertex attrib count " + std::to_string(count) + " is greater than 16");
     }
-    NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
-    const uint32_t expected = kNativeHeaderBytes + out.count * 16;
+    const uint32_t expected = kNativeHeaderBytes + count * 16;
     if (native.size != expected) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock,
                          "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
-                             " for count " + std::to_string(out.count));
+                             " for count " + std::to_string(count));
     }
+    return true;
+}
+
+bool decode_bind_vertex_attrib(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes,
+                               BindVertexAttrib& out, EntryError& err) {
+    NativeView native;
+    if (!check_bind_vertex_attrib(p, raw_bytes, native_bytes, native, err)) { return false; }
+    out.count = read_u32(p + 0);
+    for (uint32_t i = 0; i < kMaxVertexAttribs; ++i) { out.w[i] = read_u32(p + 4 + i * 4); }
     for (uint32_t i = 0; i < out.count; ++i) {
         const uint8_t* a = native.data + kNativeHeaderBytes + i * 16;
         out.attribs[i].enabled = read_u32(a + 0);
@@ -686,20 +711,18 @@ bool decode_bind_vertex_attrib(const uint8_t* p, uint32_t raw_bytes, uint32_t na
     return true;
 }
 
-bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindProgram& out,
-                         EntryError& err) {
+bool decode_program_header(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, auto& out,
+                           NativeView& native, EntryError& err) {
     if (!require_raw(raw_bytes, native_bytes, kLegacyBindProgramBytes, err)) { return false; }
     out.program = read_u64(p + 0);
     out.set_ns = read_u64(p + 8);
     out.stage_mask = read_u32(p + 16);
     out.program_mask = read_u32(p + 20);
     out.word_count = read_u32(p + 24);
-    for (uint32_t i = 0; i < kMaxProgramWords; ++i) { out.words[i] = read_u32(p + 32 + i * 4); }
     if (out.word_count > kMaxProgramWords) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload,
                          "program word_count " + std::to_string(out.word_count) + " is greater than 178");
     }
-    NativeView native;
     if (!open_native(p, raw_bytes, native_bytes, native, err)) { return false; }
     if (native.size < kProgramStageHeaderBytes) {
         return set_error(err, DecodeResultCode::InvalidNativeBlock, "truncated native program header");
@@ -731,9 +754,13 @@ bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
                          "native_bytes " + std::to_string(native.size) + " is not " + std::to_string(expected) +
                              " for stage_count " + std::to_string(out.stage_count));
     }
-    for (uint32_t s = 0; s < out.stage_count; ++s) {
+    return true;
+}
+
+bool decode_program_stages(const uint8_t* n, uint32_t stage_count, auto store, EntryError& err) {
+    for (uint32_t s = 0; s < stage_count; ++s) {
         const uint8_t* r = n + kProgramStageHeaderBytes + s * kProgramStageRecordBytes;
-        ProgramStage& stage = out.stages[s];
+        ProgramStage stage{};
         stage.stage = read_u32(r + 0);
         stage.kind = read_u32(r + 4);
         if (stage.stage >= kMaxProgramStages) {
@@ -787,8 +814,18 @@ bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
             return set_error(err, DecodeResultCode::InvalidNativeBlock,
                              "stage record kind " + std::to_string(stage.kind) + " is not 0 or 1");
         }
+        store(s, stage);
     }
     return true;
+}
+
+bool decode_bind_program(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, BindProgram& out,
+                         EntryError& err) {
+    NativeView native;
+    if (!decode_program_header(p, raw_bytes, native_bytes, out, native, err)) { return false; }
+    for (uint32_t i = 0; i < kMaxProgramWords; ++i) { out.words[i] = read_u32(p + 32 + i * 4); }
+    return decode_program_stages(native.data, out.stage_count,
+                                 [&](uint32_t i, const ProgramStage& stage) { out.stages[i] = stage; }, err);
 }
 
 bool decode_pool(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, Pool& out, EntryError& err) {
@@ -1042,7 +1079,7 @@ bool decode_clear_buffer(const uint8_t* p, uint32_t raw_bytes, uint32_t native_b
     return true;
 }
 
-bool decode_update_uniform(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, UpdateUniform& out,
+bool decode_uniform_header(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, auto& out,
                            EntryError& err) {
     if (!require_typed(raw_bytes, native_bytes, kUpdateUniformHeaderBytes, err)) { return false; }
     out.address = read_u64(p);
@@ -1059,6 +1096,12 @@ bool decode_update_uniform(const uint8_t* p, uint32_t raw_bytes, uint32_t native
     if (out.offset > UINT32_MAX - data_bytes || out.address > UINT64_MAX - out.offset - data_bytes) {
         return set_error(err, DecodeResultCode::InvalidLegacyPayload, "uniform update range overflows");
     }
+    return true;
+}
+
+bool decode_update_uniform(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, UpdateUniform& out,
+                           EntryError& err) {
+    if (!decode_uniform_header(p, raw_bytes, native_bytes, out, err)) { return false; }
     for (uint32_t i = 0; i < out.words; ++i) { out.data[i] = read_u32(p + kUpdateUniformHeaderBytes + i * 4); }
     return true;
 }
@@ -1184,6 +1227,7 @@ DecodeResult walk(const uint8_t* data, size_t length, Visitor visit) {
         return fail(DecodeResultCode::InvalidArgument, "data is NULL with length " + std::to_string(length));
     }
     size_t offset = 0;
+    EntryError err;
     while (offset < length) {
         const size_t remaining = length - offset;
         const uint8_t* entry = data + offset;
@@ -1216,7 +1260,6 @@ DecodeResult walk(const uint8_t* data, size_t length, Visitor visit) {
                             std::to_string(remaining - kEntryHeaderBytes) + " remain");
         }
         const uint8_t* payload = entry + kEntryHeaderBytes;
-        EntryError err;
         if (!dispatch(code, [&]<class T>(auto decode) {
                 return visit.template operator()<T>(code, offset, payload, raw_bytes, native_bytes, decode, err);
             })) {
@@ -1228,10 +1271,9 @@ DecodeResult walk(const uint8_t* data, size_t length, Visitor visit) {
     return {};
 }
 
-// Only read a count if its field fits. Payload validation in pass two owns
-// the diagnostic, including when a later entry has a malformed header.
+// Compute the exact storage for a validated payload.
 template<class T>
-size_t arena_bytes(const uint8_t* p, size_t raw, size_t native) {
+size_t arena_bytes(const uint8_t* p, size_t raw) {
     auto count = [](const uint8_t* p, size_t size, size_t at, uint32_t limit) {
         return size >= at + 4 ? std::min(read_u32(p + at), limit) : 0u;
     };
@@ -1239,13 +1281,6 @@ size_t arena_bytes(const uint8_t* p, size_t raw, size_t native) {
         return offsetof(T, point_name) + read_u32(p);
     } else if constexpr (std::is_same_v<T, BindTargetName>) {
         return offsetof(T, name) + read_u32(p + 12);
-    } else if constexpr (std::is_same_v<T, BindProgram>) {
-        // The legacy feedback control packet takes precedence over native stream zero.
-        static_assert(offsetof(T, stages) == offsetof(T, generation) + 8);
-        return offsetof(T, words) + 4 * count(p, raw, 24, kMaxProgramWords) + 8 +
-               sizeof(ProgramStage) * count(p + raw, native, 36, kMaxProgramStages);
-    } else if constexpr (std::is_same_v<T, BindState>) {
-        return offsetof(T, values) + (raw >= 4 ? compact_state_size(read_u32(p)) : 0);
     } else if constexpr (std::is_same_v<T, RenderTargets>) {
         auto slots = count(p, raw, 0, kMaxRenderTargets);
         // Legacy lists can also carry nonempty inactive targets. Trim only the empty suffix.
@@ -1256,14 +1291,8 @@ size_t arena_bytes(const uint8_t* p, size_t raw, size_t native) {
             }
         }
         return offsetof(T, color) + sizeof(Target) * (1 + slots);
-    } else if constexpr (std::is_same_v<T, BindVertexAttrib>) {
-        return offsetof(T, attribs) + sizeof(VertexAttribValue) * count(p, raw, 0, kMaxVertexAttribs);
     } else if constexpr (std::is_same_v<T, BindImage>) {
         return offsetof(T, handle) + 8 * count(p, raw, 8, kMaxImageBinds);
-    } else if constexpr (std::is_same_v<T, UpdateUniform>) {
-        return offsetof(T, data) + 4 * count(p, raw, 16, kMaxUpdateUniformWords);
-    } else if constexpr (sizeof(T) <= 48 || std::is_same_v<T, BindBuffer> || std::is_same_v<T, SetRaster>) {
-        return 0;
     } else {
         return sizeof(T);
     }
@@ -1314,52 +1343,109 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             static_assert(std::is_trivially_copyable_v<T>);
-            T value{};
-            if (!decode(p, raw, native, value, err)) { return false; }
             if (out.ops.size() >= UINT32_MAX) { throw std::bad_alloc(); }
             if (out.ops.size() == out.ops.capacity() && reallocs) { ++*reallocs; }
-            auto& op = out.ops.emplace_back();
-            op.code = static_cast<uint16_t>(code);
-            op.offset = offset;
+            auto& op = out.ops.emplace_back(static_cast<uint16_t>(code), offset);
+            auto allocate = [&](size_t bytes) {
+                const size_t words_add = (bytes + 7) / 8;
+                if (words_add > UINT32_MAX - out.arena.size()) { throw std::bad_alloc(); }
+                op.arena = {uint32_t(out.arena.size()), uint32_t(bytes)};
+                if (out.arena.size() + words_add > out.arena.capacity() && reallocs) { ++*reallocs; }
+                // resize zeroes alignment gaps and the last partial word.
+                out.arena.resize(out.arena.size() + words_add);
+                return reinterpret_cast<uint8_t*>(out.arena.data() + op.arena.word);
+            };
             if constexpr (std::is_same_v<T, BindBuffer>) {
                 static_assert(offsetof(T, has_native) == sizeof(op.data));
-                std::memcpy(op.data, &value, sizeof(op.data));
-                op.flags = value.has_native;
+                if constexpr (std::endian::native != std::endian::little) {
+                    BindBuffer value{};
+                    if (!decode(p, raw, native, value, err)) { return false; }
+                    std::memcpy(op.data, &value, sizeof(op.data));
+                    op.flags = value.has_native;
+                    return true;
+                }
+                if (!require_legacy(raw, kLegacyBindBufferBytes, err)) { return false; }
+                NativeView object;
+                if (native && !check_bind_object(p, raw, native, object, err)) { return false; }
+                static_assert(offsetof(T, buffer) == kLegacyBindBufferBytes);
+                copy_words(op.data, p, kLegacyBindBufferBytes);
+                auto* fields = op.data + kLegacyBindBufferBytes;
+                if (native) { copy_words(fields, object.data + 8, 16); }
+                else { std::memset(fields, 0, 16); }
+                op.flags = native != 0;
             } else if constexpr (std::is_same_v<T, SetRaster>) {
-                // Validated raw words and the active native raster variant fit inline.
+                SetRaster value{};
+                if (!decode(p, raw, native, value, err)) { return false; }
                 // A forward-compatible raw payload can include trailing extension words.
                 std::memcpy(op.data, p, kLegacySetRasterBytes);
                 static_assert(kLegacySetRasterBytes + 24 <= sizeof(op.data));
                 std::memcpy(op.data + kLegacySetRasterBytes, p + raw, native);
             } else if constexpr (sizeof(T) <= sizeof(op.data)) {
-                std::memcpy(op.data, &value, sizeof(T));
-            } else {
-                const auto bytes = arena_bytes<T>(p, raw, native);
-                const size_t words_add = (bytes + 7) / 8;
-                if (words_add > UINT32_MAX - out.arena.size()) { throw std::bad_alloc(); }
-                op.arena = {uint32_t(out.arena.size()), uint32_t(bytes)};
-                if (out.arena.size() + words_add > out.arena.capacity() && reallocs) { ++*reallocs; }
-                out.arena.resize(out.arena.size() + words_add);
-                auto* dst = reinterpret_cast<uint8_t*>(out.arena.data() + op.arena.word);
-                if constexpr (std::is_same_v<T, BindProgram>) {
-                    const size_t prefix = offsetof(T, words) + value.word_count * 4;
-                    std::memcpy(dst, &value, prefix);
-                    std::memcpy(dst + prefix, reinterpret_cast<const uint8_t*>(&value) + offsetof(T, generation),
-                                bytes - prefix);
-                } else if constexpr (std::is_same_v<T, BindState>) {
-                    std::memcpy(dst, &value, offsetof(T, values));
-                    auto* payload = dst + offsetof(T, values);
-                    const auto* fields = reinterpret_cast<const uint8_t*>(&value.values);
-                    std::memcpy(payload, fields + field_offsets[value.kind], field_size(value.kind));
-                    if (value.kind == kStateRenderEnable) {
-                        std::memcpy(payload + field_size(value.kind), &value.values.sync, sizeof(value.values.sync));
-                    }
-                } else if constexpr (std::is_same_v<T, RenderTargets>) {
-                    std::memcpy(dst, &value.depth, sizeof(Target));
-                    std::memcpy(dst + sizeof(Target), &value, bytes - sizeof(Target));
-                } else {
-                    std::memcpy(dst, &value, bytes);
+                // The byte array provides storage for the decoded value. Value
+                // initialization also covers optional native fields on legacy ops.
+                static_assert(alignof(T) <= alignof(CompactOp) && offsetof(CompactOp, data) % alignof(T) == 0);
+                auto* value = std::construct_at(reinterpret_cast<T*>(op.data));
+                return decode(p, raw, native, *value, err);
+            } else if constexpr (std::is_same_v<T, BindProgram>) {
+                struct Header : ProgramBinding { uint32_t word_count, stage_count; } h;
+                NativeView view;
+                if (!decode_program_header(p, raw, native, h, view, err)) { return false; }
+                const auto words = h.word_count * sizeof(uint32_t);
+                const auto prefix = offsetof(T, words) + words;
+                auto* dst = allocate(prefix + 8 + h.stage_count * sizeof(ProgramStage));
+                static_assert(offsetof(ProgramBinding, generation) == offsetof(T, word_count));
+                std::memcpy(dst, static_cast<const ProgramBinding*>(&h), offsetof(T, word_count));
+                std::memcpy(dst + offsetof(T, word_count), &h.word_count, 4);
+                copy_words(dst + offsetof(T, words), p + 32, words);
+                std::memcpy(dst + prefix, &h.generation, 4);
+                std::memcpy(dst + prefix + 4, &h.stage_count, 4);
+                return decode_program_stages(view.data, h.stage_count, [&](uint32_t i, const ProgramStage& stage) {
+                    std::memcpy(dst + prefix + 8 + i * sizeof(stage), &stage, sizeof(stage));
+                }, err);
+            } else if constexpr (std::is_same_v<T, BindState>) {
+                NativeView view;
+                if (!check_bind_state(p, raw, native, view, err)) { return false; }
+                const auto kind = read_u32(p);
+                auto* dst = allocate(offsetof(T, values) + compact_state_size(kind));
+                copy_words(dst, p, kLegacyBindStateBytes);
+                const auto size = field_size(kind);
+                copy_words(dst + offsetof(T, values), view.data + 12, size);
+                if (kind == kStateRenderEnable) {
+                    const auto sync = read_u64(view.data + 24);
+                    std::memcpy(dst + offsetof(T, values) + size, &sync, sizeof(sync));
                 }
+            } else if constexpr (std::is_same_v<T, RenderTargets>) {
+                if (!check_render_targets(p, raw, native, err)) { return false; }
+                const auto bytes = arena_bytes<T>(p, raw);
+                auto* dst = allocate(bytes);
+                Target target;
+                read_target(p + kRenderTargetsDepthOffset, target);
+                std::memcpy(dst, &target, sizeof(target));
+                copy_words(dst + sizeof(Target), p, 4);
+                for (size_t offset = sizeof(Target) + offsetof(T, color), i = 0; offset < bytes;
+                     offset += sizeof(Target), ++i) {
+                    read_target(p + kRenderTargetsColorOffset + i * kTargetBytes, target);
+                    std::memcpy(dst + offset, &target, sizeof(target));
+                }
+            } else if constexpr (std::is_same_v<T, BindVertexAttrib>) {
+                NativeView view;
+                if (!check_bind_vertex_attrib(p, raw, native, view, err)) { return false; }
+                static_assert(offsetof(T, attribs) == kLegacyBindVertexAttribBytes && sizeof(VertexAttribValue) == 16);
+                auto* dst = allocate(kLegacyBindVertexAttribBytes + native - kNativeHeaderBytes);
+                copy_words(dst, p, kLegacyBindVertexAttribBytes);
+                copy_words(dst + kLegacyBindVertexAttribBytes, view.data + kNativeHeaderBytes, native - kNativeHeaderBytes);
+            } else if constexpr (std::is_same_v<T, UpdateUniform>) {
+                struct Header { uint64_t address; uint32_t size256, offset, words, reserved; } h;
+                if (!decode_uniform_header(p, raw, native, h, err)) { return false; }
+                static_assert(sizeof(h) == offsetof(T, data));
+                auto* dst = allocate(sizeof(h) + h.words * 4);
+                std::memcpy(dst, &h, sizeof(h));
+                copy_words(dst + sizeof(h), p + kUpdateUniformHeaderBytes, h.words * 4);
+            } else {
+                T value{};
+                if (!decode(p, raw, native, value, err)) { return false; }
+                const auto bytes = arena_bytes<T>(p, raw);
+                std::memcpy(allocate(bytes), &value, bytes);
             }
             return true;
         });
@@ -1375,17 +1461,6 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     out.ops.resize(begin);
     out.arena.resize(first_word);
     return false;
-}
-
-BindStateFields CompactOp::bind_state(const DecodedStream& stream) const noexcept {
-    const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
-    uint32_t kind;
-    std::memcpy(&kind, src + offsetof(BindState, kind), sizeof(kind));
-    if (kind > kStateRenderEnable) { return {kind, 0, 0, nullptr, 0}; }
-    const auto* data = src + offsetof(BindState, values);
-    uint64_t sync = 0;
-    if (kind == kStateRenderEnable) { std::memcpy(&sync, data + field_size(kind), sizeof(sync)); }
-    return {kind, field_offsets[kind], field_size(kind), data, sync};
 }
 
 ProgramBinding CompactOp::program(const DecodedStream& stream, uint32_t* feedback_stride) const noexcept {

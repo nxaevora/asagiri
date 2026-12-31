@@ -43,6 +43,7 @@ struct Span {
 // Linear probing with backward-shift deletion. Page addresses are always aligned.
 class PageSet {
 public:
+    bool empty() const noexcept { return !count_; }
     bool contains(uint64_t page) const;
     bool insert(uint64_t page);
     void erase(uint64_t page);
@@ -130,7 +131,7 @@ class OwnedSpans {
 public:
     struct Interval { uint64_t start, end; };
     bool erase_range(uint64_t address, uint64_t size);
-    void clear() noexcept { entries_.clear(); }
+    void clear() noexcept { entries_.clear(); last_hit_ = 0; }
     void copy_gpu_written(const RangeTable& table);
     bool contains_entire(uint64_t address, uint64_t size) const;
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
@@ -139,6 +140,8 @@ public:
     const std::vector<Interval>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
 private:
+    friend struct BufferCacheTest;
+    size_t last_hit_ = 0;
     std::vector<Interval> entries_;
 };
 
@@ -176,6 +179,7 @@ struct BufferPlan {
     };
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
+    uint64_t prof_buf_find_ticks = 0, prof_buf_subpage_ticks = 0, prof_buf_defer_ticks = 0;
     std::vector<uint64_t> erased_pages;
     std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
@@ -212,6 +216,7 @@ struct BufferPlan {
     void reset() noexcept {
         profile = nullptr;
         prof_buffer_stage_ticks = prof_hash_wait_ticks = prof_subpage_uploads = 0;
+        prof_buf_find_ticks = prof_buf_subpage_ticks = prof_buf_defer_ticks = 0;
         if (++staged_spans_epoch == 0) {
             for (auto& set : staged_spans) { set[0].epoch = set[1].epoch = 0; }
             staged_spans_epoch = 1;

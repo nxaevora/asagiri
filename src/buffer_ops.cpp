@@ -111,8 +111,10 @@ bool finish_write(uint32_t code, CounterState& counters, const BufferOp& data, B
     }
     // Invalidate any overlapping event shadow, even when another operation has the same submission serial.
     auto& events = counters.events;
-    const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);
-    events.erase(begin, events.lower_bound(data.dst.address + data.dst.size));
+    if (!events.empty()) {
+        const auto begin = events.lower_bound(data.dst.address > 3 ? data.dst.address - 3 : 0);
+        events.erase(begin, events.lower_bound(data.dst.address + data.dst.size));
+    }
     if (code == kNvnOpSignalEvent) { events[data.dst.address] = {plan.sync_token, data.words[0]}; }
     return true;
 }

@@ -371,6 +371,205 @@ struct Wave14Test {
 };
 } // namespace asagiri_res
 
+namespace asagiri_res {
+struct BufferCacheTest {
+    static size_t hint(const OwnedSpans& spans) { return spans.last_hit_; }
+    static void seed(BufferCache& cache, uint64_t address, const uint8_t* bytes) {
+        std::lock_guard lock(cache.digest_mutex_);
+        cache.subpage_digests_.insert({address, 64, asagiri_mem::hash_bytes_128(bytes, 64)});
+    }
+};
+} // namespace asagiri_res
+
+namespace wave14_ops {
+using namespace asagiri_op;
+using namespace asagiri_res;
+using namespace asagiri_vk;
+using Commands = std::vector<uint32_t>;
+
+void check(bool pass, const char* why) {
+    if (!pass) { std::fprintf(stderr, "wave14 T5: %s\n", why); std::abort(); }
+}
+
+void append(Commands& list, uint32_t code, const Commands& raw, const Commands& native = {}) {
+    const auto r = uint32_t(raw.size() * 4), n = uint32_t(native.size() * 4);
+    list.insert(list.end(), {code, r + n, r, n});
+    list.insert(list.end(), raw.begin(), raw.end());
+    list.insert(list.end(), native.begin(), native.end());
+}
+
+void rollback() {
+    Commands good;
+    append(good, kNvnOpBindState, {6, 1, 0, 0, 0, 0, 0, 0}, {1, 16, 6, 21});
+    DecodedStream stream;
+    std::string error;
+    auto decode = [&](const Commands& list) {
+        return decode_command_stream_append(reinterpret_cast<const uint8_t*>(list.data()), list.size() * 4,
+                                            stream, error);
+    };
+    check(decode(good), "seed valid list");
+    const auto saved = stream.arena;
+    auto reject = [&](const Commands& bad) {
+        const auto full = decode_command_list(reinterpret_cast<const uint8_t*>(bad.data()), bad.size() * 4);
+        check(full.code != DecodeResultCode::Ok && !decode(bad) && stream.status == full.code &&
+              !error.empty() && error == full.error, "exact diagnostic");
+        check(stream.arena == saved && stream.ops.size() == 1 && stream.lists.size() == 1 &&
+              stream.lists[0].op_count == 1, "atomic list rollback");
+        DecodedOp op;
+        stream.ops.front().expand(stream, op);
+        check(std::get<BindState>(op.value).values.patches == 21, "retained active fields");
+    };
+    auto bad = good;
+    append(bad, kNvnOpReportCounter, {17, 0, 0, 0});
+    reject(bad);
+    bad = good;
+    append(bad, kNvnOpBindState, {7, 1, 0, 0, 0, 0, 0, 0}, {1, 24, 6, 0, 0, 0});
+    reject(bad);
+    bad = good;
+    Commands native(152 / 4);
+    native[0] = 1;
+    native[1] = 152;
+    native[9] = 1;
+    native[10] = 6;
+    append(bad, kNvnOpBindProgram, Commands(744 / 4), native);
+    reject(bad);
+    bad = good;
+    append(bad, kNvnOpBindVertexAttrib, Commands(18), {1, 16, 0, 0});
+    reject(bad);
+    bad = good;
+    append(bad, UINT32_MAX, {});
+    reject(bad);
+    // Reuse previously occupied storage for smaller legacy forms.
+    Commands list;
+    append(list, kNvnOpBindBuffer, {1, 0, 3, 1, 128, 0, 64, 0});
+    append(list, kNvnOpBindTexture, {0, 3, 14, 0, 0, 0});
+    append(list, kNvnOpReportCounter, {2, 0, 16, 0});
+    append(list, kNvnOpResetCounter, {1, 0});
+    check(decode(list) && error.empty(), "append after errors");
+    DecodedOp op;
+    stream.ops[1].expand(stream, op);
+    const auto& buffer = std::get<BindBuffer>(op.value);
+    const auto texture = stream.ops[2].copy_inline<BindTexture>();
+    const auto report = stream.ops[3].copy_inline<ReportCounter>();
+    const auto reset = stream.ops[4].copy_inline<ResetCounter>();
+    check(buffer.addr == 128 && !buffer.has_native && !buffer.buffer && !buffer.generation && !buffer.resolved &&
+          texture.handle == 14 && !texture.has_native && !texture.texture && !texture.generation && !texture.resolved &&
+          !report.has_native && !report.query_kind && !report.report_count && !report.stride &&
+          !reset.has_native && !reset.reset_word_table_index, "absent native fields are reset");
+    for (const auto& item : stream.ops) { check(!item.flags && item.work_index == kNoWorkIndex, "fresh headers"); }
+}
+
+void bind_states() {
+    constexpr unsigned sizes[]{56, 64, 56, 32, 72, 144, 16, 24, 32, 24, 32};
+    constexpr unsigned active[]{40, 48, 44, 16, 56, 128, 4, 8, 16, 8, 8};
+    VkRecordState expected, actual;
+    std::string error;
+    auto same = [](const BindStateValues& a, const BindStateValues& b) {
+        return a.sync == b.sync && !std::memcmp(&a, &b, offsetof(BindStateValues, condition) + sizeof(a.condition));
+    };
+    for (uint32_t kind = 0; kind < std::size(sizes); ++kind) {
+        Commands native{1, sizes[kind], kind};
+        native.resize(sizes[kind] / 4);
+        auto apply = [&] {
+            Commands list;
+            append(list, kNvnOpBindState, {kind, 1, 0, 0, 0, 0, 0, 0}, native);
+            DecodedStream compact;
+            const auto* data = reinterpret_cast<const uint8_t*>(list.data());
+            const auto full = decode_command_list(data, list.size() * 4);
+            check(full.code == DecodeResultCode::Ok &&
+                  decode_command_stream_append(data, list.size() * 4, compact, error), "decode field mutation");
+            for (bool first : {true, false}) {
+                bool changed = !first;
+                actual.dirty_mask = expected.dirty_mask = 0;
+                actual.dynamic_dirty_mask = expected.dynamic_dirty_mask = 0;
+                update_queue_state(expected, full.ops.front());
+                check(apply_compact_bind_state(actual, compact.ops.front(), compact, changed, error) &&
+                      changed == first, "first mutation changes the state, duplicate does not");
+                check(actual.dirty_mask == expected.dirty_mask && actual.dynamic_dirty_mask == expected.dynamic_dirty_mask &&
+                      actual.fixed_state_rev == expected.fixed_state_rev &&
+                      same(actual.pipeline.bind_state[kind], expected.pipeline.bind_state[kind]), "exact state parity");
+                if (kind == 2) {
+                    for (unsigned i = 0; i < 8; ++i) {
+                        check(actual.pipeline.has_blend_target[i] == expected.pipeline.has_blend_target[i] &&
+                              same(actual.pipeline.blend_targets[i], expected.pipeline.blend_targets[i]), "blend target");
+                    }
+                }
+            }
+        };
+        apply();
+        for (unsigned i = 0; i < active[kind] + (kind == 10 ? 8u : 0u); ++i) {
+            // Render-enable skips the native alignment gap preceding its 64-bit sync.
+            const unsigned offset = i < active[kind] ? 12 + i : 24 + i - active[kind];
+            native[offset / 4] ^= 1u << (8 * (offset % 4));
+            apply();
+        }
+    }
+}
+
+void hints() {
+    OwnedSpans spans;
+    for (uint64_t start : {100, 200, 300}) { check(spans.mark_gpu_written(start, 10), "add new span"); }
+    for (unsigned i = 0; i < 64; ++i) {
+        check(!spans.mark_gpu_written(202, 8) && BufferCacheTest::hint(spans) == 1, "repeat contained span");
+    }
+    check(spans.mark_gpu_written(110, 190) && spans.entries().size() == 1 &&
+          spans.contains_entire(100, 210), "merge through both neighbors");
+    check(spans.mark_gpu_written(500, 16) && spans.erase_range(150, 20) && !BufferCacheTest::hint(spans) &&
+          spans.entries().size() == 3 && !spans.overlaps_gpu_written(150, 20), "split resets hint");
+    check(!spans.mark_gpu_written(500, 16) && BufferCacheTest::hint(spans) == 2, "hint after split");
+    RangeTable table;
+    table.mark_gpu_written(400, 16, 1, 0, 1, 0);
+    spans.copy_gpu_written(table);
+    check(!BufferCacheTest::hint(spans) && spans.contains_entire(400, 16), "copy resets hint");
+    spans.mark_gpu_written(500, 16);
+    spans.clear();
+    check(!BufferCacheTest::hint(spans) && spans.empty(), "clear resets hint");
+}
+
+void timers() {
+    constexpr uint64_t base = 0x700000;
+    std::array<uint8_t, 12288> bytes{};
+    BufferCache cache;
+    Profile profile;
+    auto batch = std::make_unique<Batch>();
+    auto& plan = batch->plan;
+    asagiri_callbacks cb{};
+    cb.memory_find = [](void* data, uint64_t address, uint64_t size) -> void* {
+        check(address >= base && address + size <= base + 12288, "bounded stage callback");
+        return static_cast<uint8_t*>(data) + (address - base);
+    };
+    std::string error;
+    BufferCacheTest::seed(cache, base + 16, bytes.data() + 16);
+    for (bool enabled : {false, true}) {
+        plan.profile = enabled ? &profile : nullptr;
+        cache.begin_prepare();
+        plan.owned.mark_gpu_written(base, 16);
+        check(cache.stage(plan, {base + 16, 64}, "ubo", cb, bytes.data(), error) &&
+              cache.stage(plan, {base + 4096, 8192}, "vertex", cb, bytes.data(), error), "timed buffer stage");
+        cache.end_prepare();
+        check(bool(plan.prof_buf_find_ticks) == enabled && bool(plan.prof_buf_subpage_ticks) == enabled &&
+              bool(plan.prof_buf_defer_ticks) == enabled, "opt-in stage slices");
+        if (enabled) { batch->flush_profile_ticks(); }
+        plan.reset();
+        check(!plan.prof_buf_find_ticks && !plan.prof_buf_subpage_ticks && !plan.prof_buf_defer_ticks, "timer reset");
+    }
+    std::string line;
+    check(profile.buf_find && profile.buf_subpage && profile.buf_defer, "stage slices published");
+    profile.report(profile.start + std::chrono::seconds(5), profile.start_fast + 5000000000ull, false,
+                   [](void* data, asagiri_log_level, const char* text) { *static_cast<std::string*>(data) = text; },
+                   &line);
+    check(line.contains(" buf_find_us=") && line.contains(" buf_subpage_us=") && line.contains(" buf_defer_us=") &&
+          !profile.buf_find && !profile.buf_subpage && !profile.buf_defer, "stage slices reported and drained");
+}
+
+void run() {
+    rollback();
+    bind_states();
+    hints();
+    timers();
+}
+} // namespace wave14_ops
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -382,4 +581,5 @@ int main() {
     asagiri_res::Wave14Test::driver();
     asagiri_res::Wave14Test::zeros();
     asagiri_res::Wave14Test::flushes();
+    wave14_ops::run();
 }

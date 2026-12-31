@@ -89,7 +89,10 @@ void segmented() {
                 auto op = split.ops[3 * i + j];
                 // Diagnostic offsets are relative to each list's first byte.
                 op.offset += one.ops[3 * i].offset;
-                check(!std::memcmp(&op, &one.ops[3 * i + j], sizeof(op)), "T7 byte-identical commands");
+                // The unused end of the inline byte array is not a decoded field.
+                const auto payload = j == 2 ? sizeof(Draw) : sizeof(CompactOp::Ref);
+                check(!std::memcmp(&op, &one.ops[3 * i + j], offsetof(CompactOp, data) + payload),
+                      "T7 byte-identical headers and payloads");
             }
         }
     };

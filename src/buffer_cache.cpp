@@ -348,7 +348,7 @@ bool BufferPlan::request(Span span, std::string& error) {
 }
 
 void OwnedSpans::copy_gpu_written(const RangeTable& table) {
-    entries_.clear();
+    clear();
     entries_.reserve(table.raw_entries().size());
     for (const auto& e : table.raw_entries()) {
         if (e.state != RangeState::GPU_WRITTEN) { continue; }
@@ -381,12 +381,18 @@ bool OwnedSpans::overlaps_gpu_written(uint64_t address, uint64_t size) const {
 bool OwnedSpans::mark_gpu_written(uint64_t address, uint64_t size) {
     const auto end = address + std::min(size, UINT64_MAX - address);
     if (end == address) { return false; }
+    if (last_hit_ < entries_.size()) {
+        const auto& hit = entries_[last_hit_];
+        if (hit.start <= address && hit.end >= end) { return false; }
+    }
     if (empty() || entries_.back().end < address) {
         entries_.push_back({address, end});
+        last_hit_ = entries_.size() - 1;
         return true;
     }
     auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
                                   [](Interval e, uint64_t at) { return e.end < at; });
+    last_hit_ = size_t(first - entries_.begin());
     if (first->start > end) { entries_.insert(first, {address, end}); return true; }
     if (first->start <= address && first->end >= end) { return false; }
     auto last = first + 1;
@@ -413,6 +419,7 @@ void OwnedSpans::mark_gap(size_t pos, uint64_t start, uint64_t end) {
 }
 
 bool OwnedSpans::erase_range(uint64_t address, uint64_t size) {
+    last_hit_ = 0;
     const auto end = address + std::min(size, UINT64_MAX - address);
     auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
                                   [](Interval e, uint64_t at) { return e.end <= at; });
@@ -445,18 +452,20 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, 
         w.inline_immediate = immediate;
         std::memcpy(w.inline_data.data(), bytes, w.inline_len);
     }
-    bool invalidated = staged_subpages.erase_range(span.address, span.size);
+    bool invalidated = !staged_subpages.empty() && staged_subpages.erase_range(span.address, span.size);
     if (span.size > 64 * kPage) {
         has_large_write = true;
         // Only boundary pages can have uncovered bytes after a large write.
-        for (auto p : {span.address & ~(kPage - 1), (span.address + span.size - 1) & ~(kPage - 1)}) {
-            if (staged_pages.contains(p)) { restaged_pages.insert(p); }
+        if (!staged_pages.empty()) {
+            for (auto p : {span.address & ~(kPage - 1), (span.address + span.size - 1) & ~(kPage - 1)}) {
+                if (staged_pages.contains(p)) { restaged_pages.insert(p); }
+            }
+            invalidated |= staged_pages.erase_range_and_check(span.address, span.address + span.size);
         }
-        invalidated |= staged_pages.erase_range_and_check(span.address, span.address + span.size);
     } else {
         for (auto p = span.address & ~(kPage - 1); p < span.address + span.size; p += kPage) {
             written_pages.insert(p);
-            if (staged_pages.erase_and_check(p)) {
+            if (!staged_pages.empty() && staged_pages.erase_and_check(p)) {
                 restaged_pages.insert(p);
                 invalidated = true;
             }
@@ -543,7 +552,8 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     };
     const auto end = span.address + span.size;
     const auto page_start = span.address & ~(kPage - 1);
-    if (((end - 1) & ~(kPage - 1)) == page_start && plan.staged_pages.contains(page_start)) { return true; }
+    if (((end - 1) & ~(kPage - 1)) == page_start && !plan.staged_pages.empty() &&
+        plan.staged_pages.contains(page_start)) { return true; }
     if (!plan.request(span, error)) { return false; }
     const auto& owned = plan.owned;
     // Keep the interval bordering each gap. Even a disjoint request can
@@ -568,9 +578,14 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     // Capture the old digests while testing the clean bits. The guest
     // mapping callback runs without the lock and may return just one page.
     auto* tracked = trust_write_notify_cached_ ? &tracked_scratch_ : nullptr;
+    auto mark_pages = [&](uint64_t address, uint64_t length) {
+        BatchTimer defer(plan.profile != nullptr, plan.prof_buf_defer_ticks);
+        for (uint64_t off = 0; off < length; off += kPage) { plan.staged_pages.insert(address + off); }
+    };
     auto mapped_pages = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         has_data = true;
         if (!tracked) {
+            BatchTimer defer(plan.profile != nullptr, plan.prof_buf_defer_ticks);
             defer_pages(plan, address, bytes, length);
             return true;
         }
@@ -584,10 +599,10 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
             unchanged[i] = snapshot.known[i] && snapshot.previous[i] == hashes[i];
             if (snapshot.trust && unchanged[i]) { plan.reverified_pages.push_back(address + i * kPage); }
         }
+        mark_pages(address, length);
         uint64_t run = 0;
         for (size_t i = 0; i < count; ++i) {
             const auto off = i * kPage;
-            plan.staged_pages.insert(address + off);
             if (unchanged[i]) {
                 if (!upload(address + run, bytes + run, off - run)) { return false; }
                 run = off + kPage;
@@ -624,19 +639,24 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
             }
         }
         has_data = true;
-        for (uint64_t off = 0; off < length; off += kPage) { plan.staged_pages.insert(page + off); }
+        mark_pages(page, length);
         if (plan.profile) {
             plan.clean_skip_bytes += length;
             plan.clean_fast_bytes += length;
         }
         return true;
     };
+    auto find = [&](uint64_t address, uint64_t length) {
+        BatchTimer timer(plan.profile != nullptr, plan.prof_buf_find_ticks);
+        return static_cast<const uint8_t*>(callbacks.memory_find(user, address, length));
+    };
     uint64_t fail_end = 0;
     auto copy_until = [&](uint64_t end) {
         while (cursor < end) {
             const auto page = cursor & ~(kPage - 1);
             const auto n = std::min(end - cursor, kPage - (cursor - page));
-            if (plan.staged_pages.contains(page)) {
+            const bool staged = !plan.staged_pages.empty();
+            if (staged && plan.staged_pages.contains(page)) {
                 has_data = true;
                 cursor += n;
                 continue;
@@ -645,18 +665,27 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 error = "invalid guest buffer read at " + std::to_string(cursor);
                 return false;
             }
-            if (n == kPage && !plan.written_pages.contains(page)) {
+            const bool written = !plan.written_pages.empty();
+            const bool can_widen = !written || !plan.written_pages.contains(page);
+            if (n == kPage && can_widen) {
                 uint64_t length = kPage;
-                const auto cap = cursor < fail_end ? kRegionSize : kUploadBatch;
-                while (length < cap && length + kPage <= end - cursor &&
-                       !plan.written_pages.contains(cursor + length) && !plan.staged_pages.contains(cursor + length)) {
-                    length += kPage;
+                const auto cap = std::min<uint64_t>(cursor < fail_end ? kRegionSize : kUploadBatch, end - cursor);
+                if (cap >= 2 * kPage) {
+                    BatchTimer scan(plan.profile != nullptr, plan.prof_buf_defer_ticks);
+                    if (!staged && !written) {
+                        length = cap & ~(kPage - 1);
+                    } else {
+                        while (length + kPage <= cap && (!written || !plan.written_pages.contains(cursor + length)) &&
+                               (!staged || !plan.staged_pages.contains(cursor + length))) {
+                            length += kPage;
+                        }
+                    }
                 }
                 if (skip_clean(cursor, length)) {
                     cursor += length;
                     continue;
                 }
-                const auto* direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, length));
+                const auto* direct = find(cursor, length);
                 if (direct) {
                     if (!mapped_pages(cursor, direct, length)) { return false; }
                     cursor += length;
@@ -666,7 +695,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 // physical pool granule until we leave the fragmented run.
                 if (length > kRegionSize) {
                     fail_end = cursor + length;
-                    direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, kRegionSize));
+                    direct = find(cursor, kRegionSize);
                     if (direct) {
                         if (!mapped_pages(cursor, direct, kRegionSize)) { return false; }
                         cursor += kRegionSize;
@@ -675,14 +704,14 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 }
                 // A discontiguous range can still contain fully mapped, reusable pages.
                 if (length > kPage) {
-                    direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, kPage));
+                    direct = find(cursor, kPage);
                     if (direct) {
                         if (!mapped_pages(cursor, direct, kPage)) { return false; }
                         cursor += kPage;
                         continue;
                     }
                 }
-            } else if (page && !plan.written_pages.contains(page) &&
+            } else if (page && can_widen &&
                        (next == entries.begin() || std::prev(next)->end <= page) &&
                        (next == entries.end() || next->start >= page + kPage)) {
                 uint64_t length = kPage;
@@ -690,7 +719,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                     cursor += n;
                     continue;
                 }
-                const auto* full = static_cast<const uint8_t*>(callbacks.memory_find(user, page, kPage));
+                const auto* full = find(page, kPage);
                 if (full) {
                     if (!mapped_pages(page, full, kPage)) { return false; }
                     cursor += n;
@@ -699,6 +728,8 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
             }
             // A sparse mapping or a GPU-owned neighbor forbids widening. Only update the requested bytes.
             const auto limit = cursor + n;
+            const auto find_start = plan.prof_buf_find_ticks;
+            BatchTimer subpage(plan.profile != nullptr, plan.prof_buf_subpage_ticks);
             while (cursor < limit) {
                 const auto& spans = plan.staged_subpages.entries();
                 auto it = spans.end();
@@ -714,7 +745,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 const auto len = (it == spans.end() ? limit : std::min(limit, it->start)) - cursor;
                 // Small writes already erase their own pages at commit.
                 if (plan.written_pages.insert(page)) { plan.erased_pages.push_back(page); }
-                const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, len));
+                const auto* bytes = find(cursor, len);
                 // The gap is contained in one page. A failed exact lookup is a
                 // sparse hole, so hash and copy zeros without an intermediate copy.
                 static constexpr uint8_t zeros[kPage]{};
@@ -745,7 +776,8 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 plan.staged_subpages.mark_gap(size_t(it - spans.begin()), cursor, cursor + len);
                 cursor += len;
             }
-
+            // Keep the three reported slices disjoint even for sparse mappings.
+            subpage.finish(plan.prof_buf_find_ticks - find_start);
         }
         return true;
     };
