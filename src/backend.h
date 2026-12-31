@@ -69,7 +69,7 @@ public:
         uint64_t tex_gen = 0;
         uint32_t epoch = 0, sample_index = UINT32_MAX;
         Span tic, tsc, image;
-        size_t writes = 0;
+        uint32_t writes = 0;
         bool valid = false;
     };
     Entry& lookup(Key key);
@@ -216,7 +216,7 @@ struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
         return plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
-               plan.hash_work.capacity() * sizeof(BufferPlan::HashPageWork) +
+               plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
                plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
                (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
                stage_memo_keys.capacity() * sizeof(uint64_t) +
@@ -246,7 +246,7 @@ struct Batch {
     struct UboPage {
         uint64_t page = 0;
         const uint8_t* host = nullptr;
-        size_t writes_checked = 0;
+        uint32_t writes_checked = 0;
         uint32_t epoch = 0;
         bool clean_page = false;
     };

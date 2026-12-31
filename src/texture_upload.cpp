@@ -282,9 +282,9 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
             if (span.size) { out_spans->push_back(span); }
         }
     };
-    const auto writes = batch.plan.writes.size();
+    const auto writes = batch.plan.batch_writes_rev;
     auto changed = [&](Span span) {
-        return span.size && batch.plan.owned.overlaps_gpu_written(span.address, span.size);
+        return span.size && batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size);
     };
     if (cached.valid && cached.tex_gen == submit_tex_init_.generation() &&
         (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {

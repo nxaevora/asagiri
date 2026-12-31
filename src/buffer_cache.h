@@ -7,7 +7,7 @@
 #include "range_table.h"
 #include "staging_ring.h"
 
-#include <atomic>
+#include <array>
 #include <condition_variable>
 #include <map>
 #include <memory>
@@ -40,7 +40,7 @@ struct Span {
 class PageSet {
 public:
     bool contains(uint64_t page) const;
-    void insert(uint64_t page);
+    bool insert(uint64_t page);
     void erase(uint64_t page);
     void clear() noexcept;
     bool erase_and_check(uint64_t page);
@@ -62,6 +62,7 @@ private:
 
 class PageDigestTable {
 public:
+    void prefetch(uint64_t page) const;
     bool is_clean(uint64_t page) const;
     const asagiri_mem::Digest128* find(uint64_t page, bool* clean = nullptr) const;
     void insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest, bool clean = false);
@@ -95,7 +96,7 @@ public:
     void copy_gpu_written(const RangeTable& table);
     bool contains_entire(uint64_t address, uint64_t size) const;
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
-    void mark_gpu_written(uint64_t address, uint64_t size);
+    bool mark_gpu_written(uint64_t address, uint64_t size);
     const std::vector<Interval>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
 private:
@@ -106,7 +107,7 @@ struct BufferPlan {
     struct StagedSpanSlot {
         uint64_t address = 0;
         uint64_t size = 0;
-        size_t writes = 0;
+        uint32_t writes = 0;
         uint32_t epoch = 0;
     };
     static constexpr size_t kStagedSpanSets = 1024;
@@ -126,8 +127,13 @@ struct BufferPlan {
     struct HashPageWork {
         uint64_t gva;
         const uint8_t* host;
-        asagiri_mem::Digest128 previous{}, computed{};
-        bool known = false, changed = false;
+        asagiri_mem::Digest128 computed{};
+        bool changed = false;
+    };
+    struct HashChunk {
+        static constexpr size_t kCap = 64;
+        std::array<HashPageWork, kCap> pages;
+        uint32_t count = 0;
     };
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0;
@@ -136,6 +142,9 @@ struct BufferPlan {
     uint64_t serial = 0;
     uint64_t sync_token = 0;
     OwnedSpans owned;
+    // Only newly covered bytes can invalidate a previous ownership check.
+    OwnedSpans batch_writes;
+    uint32_t batch_writes_rev = 0;
     OwnedSpans staged_subpages;
     std::vector<OwnedSpans::Interval> requests;
     uint64_t last_req_start = 0, last_req_end = 0;
@@ -144,7 +153,8 @@ struct BufferPlan {
     PageSet staged_pages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
-    std::vector<HashPageWork> hash_work;
+    std::vector<std::unique_ptr<HashChunk>> hash_chunks;
+    size_t hash_chunk_count = 0, hash_page_total = 0;
     std::vector<Upload> deferred_uploads;
     bool has_fallback = false, has_large_write = false;
     uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, clean_fast_bytes = 0, span_hits = 0;
@@ -172,6 +182,8 @@ struct BufferPlan {
         hash_bytes = upload_bytes = clean_skip_bytes = clean_fast_bytes = span_hits = 0;
         has_fallback = has_large_write = migrated = false;
         owned.clear();
+        batch_writes.clear();
+        batch_writes_rev = 0;
         staged_subpages.clear();
         requests.clear();
         digests.clear();
@@ -179,7 +191,8 @@ struct BufferPlan {
         staged_pages.clear();
         uploads.clear();
         deferred_runs.clear();
-        hash_work.clear();
+        for (size_t i = 0; i < hash_chunk_count; ++i) { hash_chunks[i]->count = 0; }
+        hash_chunk_count = hash_page_total = 0;
         deferred_uploads.clear();
         writes.clear();
         pins.clear();
@@ -246,14 +259,23 @@ private:
     std::vector<std::thread> workers_;
     std::mutex hash_mutex_;
     std::condition_variable hash_ready_, hash_done_;
-    std::span<BufferPlan::HashPageWork> hash_pages_;
-    std::atomic<size_t> next_index_{};
-    uint64_t generation_ = 0;
-    size_t remaining_ = 0;
+    using HashChunk = BufferPlan::HashChunk;
+    // Retain capacity across submissions. The queue owns no page storage.
+    std::vector<HashChunk*> pending_chunks_;
+    size_t next_chunk_ = 0, active_workers_ = 0;
     bool stopping_ = false;
     void hash_worker();
-    void hash_chunks();
-    void hash_pages(std::span<BufferPlan::HashPageWork> work);
+    void queue_chunk(HashChunk& chunk);
+    void drain_hash_workers(bool discard) noexcept;
+    void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
+
+    // Single submitter. Only the write-watch path touches this scratch.
+    static constexpr size_t kUploadBatch = 1024 * 1024;
+    struct TrackedScratch {
+        static constexpr size_t kPages = kUploadBatch / asagiri_mem::kGuestPageBytes;
+        asagiri_mem::Digest128 previous[kPages], hashes[kPages];
+        bool known[kPages], unchanged[kPages], trust;
+    } tracked_scratch_;
 
     // Recorder only. Keep the last region index valid across vector reallocations.
     struct PendingCopy {

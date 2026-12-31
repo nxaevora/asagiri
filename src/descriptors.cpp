@@ -260,14 +260,16 @@ const uint8_t* Backend::handle_slice(Batch& batch, uint64_t addr, uint64_t len) 
         auto& slot = batch.ubo_page_cache[(page * 0x9e3779b185ebca87ull) >> 59];
         if (slot.epoch != batch.stage_memo_epoch || slot.page != page) {
             if (const auto* host = find(page, kGuestPageBytes)) {
-                slot = {page, host, batch.plan.writes.size(), batch.stage_memo_epoch,
+                slot = {page, host, batch.plan.batch_writes_rev, batch.stage_memo_epoch,
                         !owned.overlaps_gpu_written(page, kGuestPageBytes)};
             } else {
                 return owned.overlaps_gpu_written(addr, len) ? nullptr : find(addr, len);
             }
-        } else if (slot.writes_checked != batch.plan.writes.size()) {
-            slot.clean_page = !owned.overlaps_gpu_written(page, kGuestPageBytes);
-            slot.writes_checked = batch.plan.writes.size();
+        } else if (slot.writes_checked != batch.plan.batch_writes_rev) {
+            if (slot.clean_page) {
+                slot.clean_page = !batch.plan.batch_writes.overlaps_gpu_written(page, kGuestPageBytes);
+            }
+            slot.writes_checked = batch.plan.batch_writes_rev;
         }
         if (!slot.clean_page && owned.overlaps_gpu_written(addr, len)) { return nullptr; }
         return slot.host + (addr - page);
@@ -301,8 +303,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto& pass = work.stages.append(batch.stages);
     pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
-    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw) &&
-                          batch.plan.writes.size() <= UINT32_MAX;
+    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
     if (!eligible && batch.plan.profile) {
         batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
     }
@@ -465,13 +466,13 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 rr ^= 1;
             }
         }
-        if (hit && cached->writes != batch.plan.writes.size()) {
+        if (hit && cached->writes != batch.plan.batch_writes_rev) {
             hit = !cached->has_host_ubo;
             for (uint32_t k = 0; hit && k < cached->tex_span_count; ++k) {
                 const auto span = batch.memo_tex_spans[cached->tex_span_begin + k];
-                if (batch.plan.owned.overlaps_gpu_written(span.address, span.size)) { hit = false; }
+                if (batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size)) { hit = false; }
             }
-            if (hit) { cached->writes = uint32_t(batch.plan.writes.size()); }
+            if (hit) { cached->writes = batch.plan.batch_writes_rev; }
         }
         if (hit) {
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
@@ -701,14 +702,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (!batch.plan.write(span, error)) { return false; }
         }
     }
-    if (cached && batch.prep_cache.next_memo_id != UINT32_MAX && batch.plan.writes.size() <= UINT32_MAX &&
+    if (cached && batch.prep_cache.next_memo_id != UINT32_MAX &&
         batch.memo_tex_spans.size() <= UINT32_MAX && batch.stage_memo_keys.size() <= UINT32_MAX - words) {
         cached->hash = hash;
         cached->key_begin = uint32_t(batch.stage_memo_keys.size());
         batch.stage_memo_keys.insert(batch.stage_memo_keys.end(), key.begin(), key.begin() + words);
         cached->epoch = batch.stage_memo_epoch;
         cached->key_words = uint8_t(words);
-        cached->writes = uint32_t(batch.plan.writes.size());
+        cached->writes = batch.plan.batch_writes_rev;
         cached->has_host_ubo = has_host_ubo;
         cached->tex_span_begin = uint32_t(rollback.begin);
         cached->tex_span_count = uint32_t(batch.memo_tex_spans.size() - rollback.begin);

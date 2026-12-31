@@ -130,6 +130,7 @@ void stage_spans(Backend& backend, Batch& batch, Fixture& f, const asagiri_callb
     check(plan.uploads.size() == n + 2 && plan.uploads[n].address == addr &&
           plan.uploads[n].source.size == 16 && plan.uploads.back().address == addr + 32,
           "stage around GPU middle");
+    backend.buffers.end_prepare(); // Direct staging may have published full hash chunks.
     plan.profile = nullptr;
 }
 } // namespace

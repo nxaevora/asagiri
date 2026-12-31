@@ -74,6 +74,18 @@ struct Digest128 {
     bool operator==(const Digest128&) const = default;
 };
 
+namespace detail {
+inline Digest128 finish_digest(uint64_t h0, uint64_t h1) {
+    h0 ^= h0 >> 33;
+    h0 *= 0xff51afd7ed558ccdull;
+    h0 ^= h0 >> 33;
+    h1 ^= h1 >> 30;
+    h1 *= 0xc4ceb9fe1a85ec53ull;
+    h1 ^= h1 >> 31;
+    return {h0, h1};
+}
+} // namespace detail
+
 // These fingerprints never leave the process. Choose the same implementation for
 // all callers for the lifetime of the cache.
 #if defined(__x86_64__) || defined(_M_X64)
@@ -91,11 +103,9 @@ inline bool avx2_supported() {
 }
 
 #if defined(__GNUC__) || defined(__clang__)
-__attribute__((target("avx2"), noinline))
-#elif defined(_MSC_VER)
-__declspec(noinline)
+__attribute__((target("avx2"), always_inline))
 #endif
-inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
+inline size_t hash_stripes(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
     const auto primes = _mm256_set_epi64x(0x2545f4914f6cdd1d, 0x165667b19e3779f9,
                                           0x27d4eb2fc2b2ae63, 0x517cc1b727220a95);
     // Vary the secret by stripe. A fixed secret and additive accumulators
@@ -120,6 +130,32 @@ inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1
         h1 = std::rotl(h1 + w, 31) * 0xc2b2ae3d27d4eb4full;
     }
     return i;
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2"), noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+inline size_t hash_blocks(const uint8_t* p, size_t n, uint64_t& h0, uint64_t& h1) {
+    return hash_stripes(p, n, h0, h1);
+}
+
+// Keep the AVX2 ABI boundary outside the page loop, including on Win64.
+template<class Page>
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2"), noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+inline void hash_blocks_batch(Page* pages, size_t count) {
+    static_assert(kGuestPageBytes % 128 == 0);
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t h0 = 0x9e3779b97f4a7c15ull ^ kGuestPageBytes;
+        uint64_t h1 = 0xbf58476d1ce4e5b9ull ^ (uint64_t{kGuestPageBytes} << 32);
+        hash_stripes(pages[i].host, kGuestPageBytes, h0, h1);
+        pages[i].computed = finish_digest(h0, h1);
+    }
 }
 } // namespace detail
 #endif
@@ -165,13 +201,16 @@ inline Digest128 hash_bytes_128(const uint8_t* p, size_t n) {
         h0 = (h0 ^ p[i]) * 0x100000001b3ull;
         h1 = (h1 ^ (static_cast<uint64_t>(p[i]) << ((i & 7u) * 8u))) * 0x94d049bb133111ebull;
     }
-    h0 ^= h0 >> 33;
-    h0 *= 0xff51afd7ed558ccdull;
-    h0 ^= h0 >> 33;
-    h1 ^= h1 >> 30;
-    h1 *= 0xc4ceb9fe1a85ec53ull;
-    h1 ^= h1 >> 31;
-    return {h0, h1};
+    return detail::finish_digest(h0, h1);
+}
+
+template<class Page>
+inline void hash_pages_128(Page* pages, size_t count) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool has_avx2 = detail::avx2_supported();
+    if (has_avx2) { return detail::hash_blocks_batch(pages, count); }
+#endif
+    for (size_t i = 0; i < count; ++i) { pages[i].computed = hash_bytes_128(pages[i].host, kGuestPageBytes); }
 }
 
 } // namespace asagiri_mem

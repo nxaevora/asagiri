@@ -53,7 +53,7 @@ void thread_config() {
         return BufferCacheTest::threads(cache);
     };
     const unsigned cores = std::thread::hardware_concurrency();
-    const auto expected = cores >= 4 ? std::min(4u, cores / 2) : 1u;
+    const auto expected = cores >= 4 ? std::min(6u, cores / 2) : 1u;
     check(configured(nullptr, nullptr) == expected && configured(nullptr, "4x") == expected, "thread default");
     check(configured("6", "2") == 6 && configured(nullptr, "2") == 2, "thread variable priority");
     check(configured(nullptr, "-1") == 1 && configured(nullptr, "99") == 8, "thread bounds");

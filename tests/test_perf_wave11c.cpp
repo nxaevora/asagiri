@@ -172,7 +172,37 @@ struct PrepareTest {
               use(handle) != view && b.desc_samples.size() == 81, "T9 epoch invalidation");
     }
 
+    void revalidation(Fixture& f) {
+        auto& meta = program(kProgram)->bindings;
+        meta.entries = {{34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX, 2, 8, 0, 1u << 16}};
+        meta.memo_eligible = meta.uses_tex = meta.uses_bank2 = true;
+        state.bindings.texture_pool = {kTexPool, 1};
+        state.bindings.sampler_pool = {kSamplerPool, 1};
+        state.bindings.cb2_words[0][8] = (1u << 20) | 1;
+        check(!issue().memo_id, "T4 upload");
+        const auto id = issue().memo_id;
+        const auto count = b.desc_samples.size();
+        check(id && b.plan.write({kBank, 4}, error) && issue().memo_id == id, "T4 disjoint memo hit");
+        ++state.bindings.cb2_rev[0]; // Force just the stage to miss.
+        const auto next = issue().memo_id;
+        check(next != id && b.desc_samples.size() == count, "T4 disjoint sample hit");
+        check(b.plan.write({kTexTable + 32, 4}, error) && issue().memo_id != next &&
+              b.desc_samples.size() == count + 1, "T4 recheck texture and stage on overlap");
+
+        auto& cb = program(kProgram + 1)->bindings;
+        cb.entries = {{3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 32, 0, 0}};
+        cb.memo_eligible = true;
+        cb.static_ubo_mask = 1;
+        f.memory[kBank].resize(4096);
+        state.bindings.set_buffer(0, 0, 0, kBank + 8, 32);
+        const auto host_id = issue(kProgram + 1).memo_id;
+        check(host_id && issue(kProgram + 1).memo_id == host_id &&
+              b.plan.write({kBank + 256, 4}, error) && issue(kProgram + 1).memo_id != host_id,
+              "T4 host UBO veto after new write");
+    }
+
     void pages(Fixture& f) {
+        page_calls = exact_calls = 0;
         auto& meta = program(kProgram)->bindings;
         meta.entries = {{34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX,
                          3, 3, 0, (1u << 16) | (1u << 20)}};
@@ -208,5 +238,6 @@ int main() {
     PrepareTest(f).programs();
     variants_and_dispatch(f);
     PrepareTest(f).samples();
+    PrepareTest(f).revalidation(f);
     PrepareTest(f).pages(f);
 }
