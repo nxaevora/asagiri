@@ -264,6 +264,8 @@ struct PrepareTest {
         depth_desc.address = 0x900000;
         depth_desc.format = 0x35;
         depth_desc.width = depth_desc.height = 32;
+        // This simulated attachment switch bypasses prepare() and its layout tracking.
+        b.mark_layout_mutated(depth_desc.address);
         auto z = backend.textures_.resolve(depth_desc, error);
         check(bool(z), "depth image");
         Sample sampled_depth{};

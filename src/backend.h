@@ -301,16 +301,27 @@ struct Batch {
     asagiri_objects::Identity bound_present_id{};
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
-    std::vector<uint64_t> rendered;
+    std::vector<uint64_t> rendered, layout_mutated;
     uint64_t prof_decode_ticks = 0, prof_prep_stage_ticks = 0, prof_texture_prepare_ticks = 0;
     uint64_t prof_stage_ubo_ticks = 0, prof_stage_ssbo_ticks = 0;
     void flush_profile_ticks() const;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;
+    // Copy sources and named targets can change layout without defining new contents.
+    void mark_layout_mutated(uint64_t address) {
+        const auto it = std::lower_bound(layout_mutated.begin(), layout_mutated.end(), address);
+        if (it == layout_mutated.end() || *it != address) { layout_mutated.insert(it, address); }
+    }
+    bool was_layout_mutated(uint64_t address) const {
+        return std::binary_search(layout_mutated.begin(), layout_mutated.end(), address);
+    }
     void mark_rendered(uint64_t address) {
-        auto it = std::lower_bound(rendered.begin(), rendered.end(), address);
-        if (it == rendered.end() || *it != address) { rendered.insert(it, address); ++render_rev; }
+        const auto it = std::lower_bound(rendered.begin(), rendered.end(), address);
+        if (it != rendered.end() && *it == address) { return; }
+        rendered.insert(it, address);
+        mark_layout_mutated(address);
+        ++render_rev;
     }
     bool was_rendered(uint64_t address) const {
         return std::binary_search(rendered.begin(), rendered.end(), address);
@@ -372,7 +383,7 @@ struct RecordContext {
         const TextureImage* depth = nullptr;
         uint8_t color_count = 0;
         std::array<const TextureImage*, 8> colors{};
-        bool depth_ro = false;
+        bool depth_ro = false, uses_dynamic_image = false;
         VkDescriptorSet set{};
     };
     uint64_t image_layout_rev = 1, barrier_serial = 1;
@@ -381,7 +392,7 @@ struct RecordContext {
         uint64_t layout_rev = 0;
         const TextureImage* raw_image = nullptr;
         VkDescriptorImageInfo info{};
-        bool is_depth = false, is_fallback = false, valid = false;
+        bool is_depth = false, is_fallback = false, valid = false, is_static = false;
     };
     std::vector<ResolvedSampleEntry> resolved_samples;
     struct Memo {
@@ -537,7 +548,7 @@ private:
                    uint8_t& color_general_mask, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
-                 VkDescriptorImageInfo& out, std::string& error);
+                 VkDescriptorImageInfo& out, std::string& error, bool* out_is_static = nullptr);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const Op& op,
                 std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);

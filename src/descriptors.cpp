@@ -668,6 +668,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (tic.gva && tic.tic0) {
                 if (!validate_storage(dst, sample, flags, error)) { return false; }
                 batch.mark_rendered(tic.gva);
+                // A TIC may point at a nonzero layer of a larger array image.
+                if (dst.storage_gva != tic.gva) { batch.mark_layout_mutated(dst.storage_gva); }
             }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
@@ -754,11 +756,12 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         auto* cached = !compute && stage.memo_id && batch.storage_images.empty()
                      ? &record_.stage_sets[stage.memo_id] : nullptr;
         uint32_t offsets[asagiri_vk::kMaxDynamicCb]{};
-        if (cached && cached->set && cached->layout_rev == record_.image_layout_rev &&
-            cached->shader_uid == stage.shader->uid && cached->depth == depth.get() &&
-            cached->color_count == attachments.size() &&
-            std::equal(attachments.begin(), attachments.end(), cached->colors.begin(),
-                       [](const Image& a, const TextureImage* b) { return a.get() == b; }) &&
+        const bool layout_ok = cached && (!cached->uses_dynamic_image ||
+            (cached->layout_rev == record_.image_layout_rev && cached->depth == depth.get() &&
+             cached->color_count == attachments.size() &&
+             std::equal(attachments.begin(), attachments.end(), cached->colors.begin(),
+                        [](const Image& a, const TextureImage* b) { return a.get() == b; })));
+        if (cached && cached->set && layout_ok && cached->shader_uid == stage.shader->uid &&
             cached->dyn_count == meta.dyn_cb_count) {
             bool same = true;
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
@@ -785,6 +788,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         VkDescriptorBufferInfo dynamic[asagiri_vk::kMaxDynamicCb];
         if (batch.plan.profile) { ++batch.prof_set_miss; }
         bool stage_ro = false;
+        bool stage_dynamic_image = !stage.table.empty() || !stage.shadows.empty();
         uint8_t stage_color_general = 0;
         VkDescriptorSet set{};
         auto& writes = writes_;
@@ -816,6 +820,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 write.descriptorType = type;
                 write.descriptorCount = e.descriptor_count;
             }
+            if (e.kind == ASAGIRI_BINDING_IMG) { stage_dynamic_image = true; }
             if (e.binding == kArray || e.binding == kDepth) {
                 const auto& array = e.binding == kDepth ? shadows : colors;
                 if (array.size() != e.descriptor_count) { error = "invalid indexed texture array"; return false; }
@@ -829,8 +834,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     auto& sample = batch.desc_samples[binding.sample_index];
                     if (sample.upload) { cached = nullptr; }
                     binding.image = {};
+                    bool tex_static = false;
                     if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general,
-                                 binding.image, error)) { return false; }
+                                 binding.image, error, &tex_static)) { return false; }
+                    stage_dynamic_image |= !tex_static;
                 }
                 if (tmpl) {
                     slots[n].image.sampler = binding.image.sampler;
@@ -905,6 +912,7 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             cached->shader_uid = stage.shader->uid;
             cached->depth = depth.get();
             cached->depth_ro = stage_ro;
+            cached->uses_dynamic_image = stage_dynamic_image;
             cached->dyn_count = meta.dyn_cb_count;
             std::copy_n(dynamic, meta.dyn_cb_count, cached->dyn_info);
             std::copy_n(offsets, meta.dyn_cb_count, cached->dyn_static_off);

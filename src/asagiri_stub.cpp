@@ -882,7 +882,11 @@ const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapsho
         return "present requires a final submission, signal semaphore and transfer source layout";
     }
     // A target-only present may reference an image written by an earlier flush.
-    return instance->objects.pin(target.texture, instance->callbacks, instance->user_data, snapshot.batch->objects);
+    const asagiri_objects::Payload* payload = nullptr;
+    if (const char* reason = instance->objects.pin(target.texture, instance->callbacks, instance->user_data,
+                                                    snapshot.batch->objects, &payload)) { return reason; }
+    snapshot.batch->mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
+    return nullptr;
 }
 
 asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& submission, Snapshot& snapshot,
@@ -1192,6 +1196,8 @@ const void* asagiri_test_pooled_batch(asagiri* instance) {
 }
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
+
+const asagiri_res::Backend& asagiri_test_backend(asagiri* instance) { return instance->backend; }
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
 

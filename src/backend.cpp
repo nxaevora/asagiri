@@ -250,6 +250,9 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
             const asagiri_objects::Payload* payload = nullptr;
             work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload) &&
                                    payload && std::holds_alternative<asagiri_texture_desc>(*payload);
+            if (work.target_resolved) {
+                batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
+            }
             if (bind.view() == ASAGIRI_TARGET_PRESENT) { batch.bound_present_id = id; }
         }
         return true;
@@ -283,8 +286,11 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         const auto* region = copy ? copy->dst_region : std::get<ClearTexture>(op.value).region;
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, dest.texture, dest.generation};
         if (!id.address || (copy && !copy->src.texture)) { return fail(error, "missing transfer texture"); }
-        if (copy && !prepare_upload(batch, {ASAGIRI_OBJECT_TEXTURE, copy->src.texture, copy->src.generation},
-                                    work.upload, error)) { return false; }
+        if (copy) {
+            const asagiri_objects::Identity src{ASAGIRI_OBJECT_TEXTURE, copy->src.texture, copy->src.generation};
+            if (!prepare_upload(batch, src, work.upload, error)) { return false; }
+            batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*batch.objects.at(src)).address);
+        }
         const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
         if ((region[0] || region[1] || region[2] || region[3] != desc.width || region[4] != desc.height ||
              region[5] != std::max(1u, desc.depth)) && !prepare_upload(batch, id, work.dst_upload, error)) {
@@ -521,6 +527,7 @@ void Batch::reset() noexcept {
     present.clear();
     display_upload = {};
     rendered.clear();
+    layout_mutated.clear();
     prof_decode_ticks = prof_prep_stage_ticks = prof_texture_prepare_ticks = 0;
     prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
     prof_set_hit = prof_set_miss = 0;
@@ -532,6 +539,18 @@ void Batch::reset() noexcept {
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
     record_.pass.starts = 0;
+    {
+        std::lock_guard lock(target_mutex_);
+        for (const auto& target : target_table_) {
+            if (target.owned_image) { batch.mark_layout_mutated(target.owned_image->gva); }
+            // refresh_targets can acquire a previously unresolved image at an effect point.
+            if (target.id.address) {
+                if (auto it = batch.objects.find(target.id); it != batch.objects.end()) {
+                    batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*it->second).address);
+                }
+            }
+        }
+    }
     if (batch.arena) { batch.arena->updates = 0; }
     record_.resolved_samples.clear();
     record_.resolved_samples.resize(size_t(batch.samples.max_id()) + 1);
@@ -587,6 +606,8 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             }
             if (work.is_effect_point) {
                 fire_effect_point(batch, cb, std::get<EffectPoint>(op.value));
+                // A reentrant release can import a new image layout without going through move().
+                ++record_.image_layout_rev;
                 continue;
             }
             if (op.code == kNvnOpTransformFeedback) {
