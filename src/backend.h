@@ -524,6 +524,13 @@ struct RecordContext {
     bool overlaps_any(Span);
     void defer_control(Span);
     void flush_xfb_control(const VulkanLoader&, VkCommandBuffer);
+    // The submission-wide filter survives barriers. The exact sets below
+    // contain only accesses since the most recent dependency.
+    alignas(64) uint64_t write_region_bloom[16]{};
+    uint64_t batch_write_min = UINT64_MAX, batch_write_max = 0;
+    bool write_region_all = false, write_regions_ready = false;
+    void index_batch_writes(const Batch&);
+    bool may_overlap_batch_write(const Batch&, Span) const;
     std::vector<Span> written, read;
     // Deferred XFB control words share the write bounds until the next barrier.
     uint64_t written_min = UINT64_MAX, written_max = 0;

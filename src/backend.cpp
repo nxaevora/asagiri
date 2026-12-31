@@ -590,6 +590,11 @@ void Batch::flush_profile_ticks() const {
     p.m_np_slice.fetch_add(prof_m_np_slice, std::memory_order_relaxed);
     p.m_np_tex.fetch_add(prof_m_np_tex, std::memory_order_relaxed);
     p.m_short_bytes.fetch_add(prof_m_short_bytes, std::memory_order_relaxed);
+    p.padded_upload_bytes.fetch_add(plan.padded_upload_bytes, std::memory_order_relaxed);
+    // The submitter is the only writer. Preserve the high water mark across reports.
+    if (plan.padded_slots > p.padded_slots.load(std::memory_order_relaxed)) {
+        p.padded_slots.store(plan.padded_slots, std::memory_order_relaxed);
+    }
     p.prep_stage.fetch_add(prof_prep_stage_ticks, std::memory_order_relaxed);
     p.stage_hit.fetch_add(prof_stage_hit_ticks, std::memory_order_relaxed);
     p.stage_miss.fetch_add(prof_prep_stage_ticks - prof_stage_hit_ticks, std::memory_order_relaxed);
@@ -704,6 +709,7 @@ void Batch::reset() noexcept {
 
 bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.memo = {};
+    record_.index_batch_writes(batch);
     record_.pass.starts = 0;
     record_.upload_ticks = record_.access_ticks = record_.sets_ticks = record_.pipe_draw_ticks = 0;
     record_.miss_first_use = record_.miss_no_id = record_.miss_layout = 0;

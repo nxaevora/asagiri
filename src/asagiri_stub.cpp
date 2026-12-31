@@ -1080,12 +1080,15 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
         (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
     if (!check(vk.endCommandBuffer(cb), "asagiri thread: vkEndCommandBuffer failed")) { return false; }
     if (!snapshot.writes.empty()) {
+        asagiri_res::Buffer last_owner;
         for (auto& w : snapshot.writes) {
-            auto owner = backend.buffers.resolve({w.address, w.length});
-            if (!owner) { batch.error = "missing output buffer"; return false; }
-            w.device_buffer = from_vulkan_handle(owner->buffer);
-            w.device_offset = w.address - owner->start;
-            w.owner = owner;
+            if (!last_owner || w.address < last_owner->start || w.address + w.length > last_owner->end) {
+                last_owner = backend.buffers.resolve({w.address, w.length});
+                if (!last_owner) { batch.error = "missing output buffer"; return false; }
+            }
+            w.device_buffer = from_vulkan_handle(last_owner->buffer);
+            w.device_offset = w.address - last_owner->start;
+            w.owner = last_owner;
         }
         std::lock_guard lock(instance->range_mutex);
         for (const auto& w : snapshot.writes) { instance->range_table.patch_device_binding(w); }

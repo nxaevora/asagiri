@@ -101,6 +101,47 @@ void RecordContext::transfer(Span dst, Span src) {
     if (src.valid()) { include(read, src, read_min, read_max); }
 }
 
+static uint64_t region_bit(uint64_t region) {
+    return (region * 0x9e3779b97f4a7c15ull) >> 54;
+}
+
+void RecordContext::index_batch_writes(const Batch& batch) {
+    std::fill_n(write_region_bloom, std::size(write_region_bloom), 0);
+    batch_write_min = UINT64_MAX;
+    batch_write_max = 0;
+    write_region_all = false;
+    write_regions_ready = true;
+    for (auto [start, end] : batch.plan.batch_writes.entries()) {
+        batch_write_min = std::min(batch_write_min, start);
+        batch_write_max = std::max(batch_write_max, end);
+        const auto first = start >> 20, last = (end - 1) >> 20;
+        if (last - first >= 64) { write_region_all = true; }
+        if (write_region_all) { continue; }
+        for (auto region = first; region <= last; ++region) {
+            const auto bit = region_bit(region);
+            write_region_bloom[bit >> 6] |= uint64_t{1} << (bit & 63);
+        }
+    }
+}
+
+bool RecordContext::may_overlap_batch_write(const Batch& batch, Span span) const {
+    // Standalone recording without begin() lacks a complete plan of future writes.
+    if (!write_regions_ready) { return true; }
+    const auto end = span.address + span.size;
+    if (batch.plan.writes.empty() || end <= batch_write_min || span.address >= batch_write_max) { return false; }
+    if (!write_region_all) {
+        auto has = [&](uint64_t region) {
+            const auto bit = region_bit(region);
+            return write_region_bloom[bit >> 6] & (uint64_t{1} << (bit & 63));
+        };
+        const auto first = span.address >> 20, last = (end - 1) >> 20;
+        if (first == last && !has(first)) { return false; }
+        if (last == first + 1 && !has(first) && !has(last)) { return false; }
+    }
+    // Region collisions and wide spans still need an exact byte-range test.
+    return batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size);
+}
+
 void RecordContext::access(Batch& batch, Work& work, const State& state, const asagiri_op::Draw* draw,
                            const VulkanLoader& vk, VkCommandBuffer cb) {
     BatchTimer timer(batch.plan.profile != nullptr, access_ticks);
@@ -177,6 +218,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     bool hazard = (work.feedback_mask && counters_written) || (work.storage && storage_written);
     if (!hazard && (written_max || ((work.buffer_writer || work.feedback_mask) && read_max))) {
         hazard = visit(false, [&](Span span, bool write, bool) {
+            if (!write && !work.storage && !may_overlap_batch_write(batch, span)) { return false; }
             const auto end = span.address + span.size;
             if (span.address < written_max && end > written_min) {
                 if (!write) {
@@ -189,17 +231,13 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
         });
     }
     if (hazard) { barrier(vk, cb); }
+    // Keep the execution dependency even if every read is filtered out.
+    sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     if (work.storage) {
         storage_written = true;
-        sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         writes |= VK_ACCESS_SHADER_WRITE_BIT;
     }
-    // In a read-only batch there can be no later buffer writer. Only the execution
-    // dependency across command buffers is needed, not a list of individual reads.
-    if (batch.plan.writes.empty()) {
-        sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-        return;
-    }
+    if (batch.plan.writes.empty()) { return; }
     // A writer and a reader in this draw may alias. Reads were checked
     // against the revision *before* any of this draw's writes were published.
     const auto checked_rev = written_rev;
@@ -208,6 +246,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             include(written, span, written_min, written_max);
             ++written_rev;
         } else {
+            if (!work.storage && !may_overlap_batch_write(batch, span)) { return false; }
             auto& seen = lookup(span);
             if (!published(seen, span)) { include(read, span, read_min, read_max); }
             seen = {span.address, span.size, barrier_serial, checked_rev};
@@ -216,9 +255,8 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             counters_written = true;
             sources |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
             writes |= VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
-        } else {
-            sources |= draw ? VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-            if (write) { writes |= VK_ACCESS_SHADER_WRITE_BIT; }
+        } else if (write) {
+            writes |= VK_ACCESS_SHADER_WRITE_BIT;
         }
         return false;
     });
@@ -494,7 +532,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                 key.integer |= memo.vs_integer;
                 key.sign |= memo.vs_sign;
             } else if (st == 1) {
-                key.dual_src = uses_dual_src_blend(state.pipeline, targets);
+                key.dual_src = targets.color_count == 1 && state.pipeline.bind_state[0].blend_enable[0] &&
+                               uses_dual_src_blend(state.pipeline, targets);
                 for (uint32_t i = 0; i < targets.color_count; ++i) {
                     classify(i, targets.color[i].format, key.integer, key.sign);
                 }
@@ -512,16 +551,20 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         }
         // Resolve descriptors first. Each image transition or scratch copy closes an
         // open scope before recording commands. This also establishes depth_read_only.
-        std::array<uint64_t, 5> uids{};
-        for (size_t i = 0; i < shaders.size(); ++i) {
-            if (shaders[i]) { uids[i] = shaders[i]->uid; }
-        }
-        if (memo.layout && memo.uids == uids) {
+        if (memo.layout && work.stages.count == 2 && shaders[0] && shaders[1] &&
+            memo.uids[0] == shaders[0]->uid && memo.uids[1] == shaders[1]->uid &&
+            !memo.uids[2] && !memo.uids[3] && !memo.uids[4]) {
             layout = memo.layout;
         } else {
-            if (!shaders_.graphics_layout(shaders, layout, error)) { return false; }
-            memo.layout = layout;
-            memo.uids = uids;
+            std::array<uint64_t, 5> uids{};
+            for (size_t i = 0; i < shaders.size(); ++i) {
+                if (shaders[i]) { uids[i] = shaders[i]->uid; }
+            }
+            if (!memo.layout || memo.uids != uids) {
+                if (!shaders_.graphics_layout(shaders, memo.layout, error)) { return false; }
+                memo.uids = uids;
+            }
+            layout = memo.layout;
         }
         if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only,
                        {images.data(), targets.color_count}, targets.color_general_mask, error)) { return false; }

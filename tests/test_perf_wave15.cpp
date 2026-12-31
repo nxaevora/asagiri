@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "increment_fixture.h"
 #include "record_counts.h"
+#include "xfb_shaders.h"
 #include "textured_fixture.h"
 
 #include <cstdlib>
@@ -693,6 +695,211 @@ void run() {
 }
 } // namespace wave15_pages
 
+namespace wave15_record {
+static void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "%s\n", why); std::abort(); }
+}
+
+static void regions() {
+    using namespace asagiri_res;
+    RecordContext ctx;
+    auto batch = std::make_unique<Batch>();
+    std::string error;
+    constexpr uint64_t first = 0x400100, second = 0xa00000;
+    auto& plan = batch->plan;
+    check(plan.write({first, 64}, error) && plan.write({second, 128}, error), "T9 plan writes");
+    ctx.index_batch_writes(*batch);
+    auto overlaps = [&](uint64_t at, uint64_t bytes) { return ctx.may_overlap_batch_write(*batch, {at, bytes}); };
+    constexpr uint32_t far_vb = 0x700000;
+    const auto bit = ((uint64_t(far_vb) >> 20) * 0x9e3779b97f4a7c15ull) >> 54;
+    check(!ctx.write_region_all && ctx.batch_write_min == first && ctx.batch_write_max == second + 128 &&
+          !(ctx.write_region_bloom[bit >> 6] & (uint64_t{1} << (bit & 63))) &&
+          !overlaps(far_vb, 64) && !overlaps(first + 64, 16), "T9 disjoint region and exact same-region gap");
+    VulkanLoader vk;
+    static unsigned barriers;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                               uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+                               uint32_t, const VkImageMemoryBarrier*) { ++barriers; };
+    State state;
+    asagiri_vk::apply_buffer(state, {2, 0, 0, 0, far_vb, 64});
+    asagiri_vk::CachedShader shader;
+    shader.bindings.dyn_cb_count = 1;
+    Work work;
+    work.used_streams = 1;
+    auto& stage = work.stages.append(batch->stages);
+    stage.shader = &shader;
+    stage.dyn_cb[0] = {first + 64, 16};
+    Draw draw{};
+    auto issue = [&] { ctx.access(*batch, work, state, &draw, vk, {}); };
+    ctx.transfer({first, 64}, {});
+    issue();
+    check(!barriers && ctx.read.empty() && (ctx.sources & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT),
+          "T9 filtered reads still publish graphics execution");
+    stage.dyn_cb[0] = {first + 63, 16};
+    issue();
+    check(barriers == 1 && ctx.read.size() == 1, "T9 one-byte RAW");
+    ctx.before_transfer(vk, {}, {first, 64}, true);
+    check(barriers == 2 && ctx.read.empty(), "T9 one-byte WAR");
+    check(overlaps(second - 1, 2) && !overlaps(second - 1, 1) && overlaps(first + 64, second - first) &&
+          !overlaps(first + 64, second - first - 64), "T9 two-region and wide intervals");
+    constexpr uint64_t wide = 64 * 1024 * 1024 + 1;
+    check(plan.write({second, wide}, error), "T9 large write");
+    ctx.index_batch_writes(*batch);
+    check(ctx.write_region_all && overlaps(second + wide - 1, 1) && !overlaps(second + wide, 1) &&
+          !overlaps(far_vb, 16), "T9 wide-write exact fallback");
+    plan.reset();
+    ctx.index_batch_writes(*batch);
+    check(!ctx.write_region_all && !overlaps(first, 64) && ctx.batch_write_min == UINT64_MAX && !ctx.batch_write_max,
+          "T9 clear filter for next batch");
+}
+
+static void append(Words& dst, const Words& src) { dst.insert(dst.end(), src.begin(), src.end()); }
+
+static Words compute_draw(Fixture& f) {
+    increment::setup(f);
+    // The compute shader computes x*3+17 at word zero, yielding the quad's
+    // exact depth input -0.5f. The subsequent copy restores the next seed.
+    constexpr uint32_t seed = 0x3faaaaa5, source = 0x420000;
+    static_assert(seed * 3u + 17u == std::bit_cast<uint32_t>(-0.5f));
+    auto& bytes = f.memory[increment::kBuffer];
+    std::memcpy(bytes.data(), &seed, 4);
+    f.memory[source] = bytes;
+    auto list = increment::commands(true);
+    append(list, draw(0, kFloat, increment::kBuffer));
+    append(list, {kNvnOpCopyBuffer, 24, 24, 0, source, 0, increment::kBuffer, 0, 16, 0});
+    return list;
+}
+
+static void hazards() {
+    Fixture f;
+    check(f.init(), "T9 fixture");
+    setup(f);
+    auto& vk = asagiri_test_loader(f.instance);
+    static PFN_vkCmdPipelineBarrier barrier;
+    static unsigned raw, war;
+    barrier = vk.cmdPipelineBarrier;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier* mem, uint32_t b,
+                               const VkBufferMemoryBarrier* buffers, uint32_t i, const VkImageMemoryBarrier* images) {
+        if (n && src == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT && (mem->srcAccessMask & VK_ACCESS_SHADER_WRITE_BIT) &&
+            (mem->dstAccessMask & VK_ACCESS_UNIFORM_READ_BIT)) { ++raw; }
+        if (n && src == VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT && !mem->srcAccessMask &&
+            (mem->dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT)) { ++war; }
+        barrier(cb, src, dst, flags, n, mem, b, buffers, i, images);
+    };
+    check(f.submit(compute_draw(f), kTarget) && verify(f, 0), "T9 compute SSBO to UBO pixels");
+    asagiri_test_wait_retired(f.instance);
+    check(raw == 1 && war == 1, "T9 SSBO-to-UBO RAW and UBO-to-copy WAR barriers");
+}
+
+constexpr uint32_t kCaptureOutput = 0xa00000, kControl = 0xa10000;
+
+static void capture(Fixture& f, Words& list) {
+    constexpr uint32_t program = 0x8800, input = 0x980000;
+    static constexpr asagiri_binding_layout xfb{sizeof(xfb), kVersion, 0, 0, 0, sizeof(asagiri_binding_entry), 1, 1};
+    f.programs[program] = f.programs[kProgram];
+    f.programs[program].stage_mask = 1;
+    f.program_shaders[{program, 0}] = {sizeof(asagiri_shader), kVersion, kCaptureVertex,
+                                       std::size(kCaptureVertex), &xfb, sizeof(xfb)};
+    // kCaptureVertex maps (x,y) to (x/2+1/4,y/2). Include the indexed
+    // quad's sentinel vertex and a final vertex to complete the triangle.
+    constexpr float vertices[][2] = {{-0.5f, 0}, {-2.5f, 2}, {1.5f, 2}, {1.5f, -2}, {-2.5f, -2}, {-0.5f, 0}};
+    f.memory[input].resize(sizeof(vertices));
+    std::memcpy(f.memory[input].data(), vertices, sizeof(vertices));
+    f.memory[kCaptureOutput].resize(sizeof(vertices));
+    f.memory[kControl].resize(20);
+    append(list, {kNvnOpSetRaster, 32, 16, 16, 1, 1, 0, 0, kNativeVersion, 16, 1, 1});
+    append(list, {kNvnOpBindProgram, 784, 744, 40, program, 0, 1, 0, 1, 1});
+    list.resize(list.size() + 744 / 4 - 6);
+    append(list, {kNativeVersion, 40, program, 0, 1, 1, 1, 0, 1, 0});
+    // The preceding quad established the same vec2 input format and stride.
+    append(list, {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, input, 0, sizeof(vertices), 0,
+                  kNvnOpBindBuffer, 32, 32, 0, 3, 0, 0, 0, kCaptureOutput, 0, sizeof(vertices), 0,
+                  kNvnOpTransformFeedback, 16, 16, 0, 0, 0, kControl, 0,
+                  kNvnOpDraw, 40, 40, 0, 0, 4, 0, 6, 0, 0, 0, 0, 0, 1,
+                  kNvnOpTransformFeedback, 16, 16, 0, 1, 0, kControl, 0,
+                  kNvnOpSetRaster, 32, 16, 16, 1, 0, 0, 0, kNativeVersion, 16, 1, 0});
+}
+
+static void stress() {
+    Fixture f;
+    check(f.init(), "T10 fixture");
+    setup(f);
+    observe(f.instance);
+    auto list = compute_draw(f);
+    VertexInput vb = kFloat;
+    if (f.ctx.transformFeedback) {
+        capture(f, list);
+        vb.address = kCaptureOutput;
+    }
+    // Counter writes share a 4 KiB page with the first dynamic UBO.
+    f.memory[kUniform].resize(128);
+    append(list, {kNvnOpReportCounter, 16, 16, 0, 1, 0, kUniform + 64, 0,
+                  kNvnOpReportValue, 16, 16, 0, 42, 0, kUniform + 80, 0});
+    append(list, draw(0, vb));
+    for (unsigned i = 0; i < 6; ++i) {
+        const auto address = 0xc00000u + 0x20000u * i;
+        f.memory[address] = f.memory[kUniform];
+        append(list, draw(0, vb, address));
+    }
+    constexpr uint32_t short_cb = 0x700024;
+    f.memory[short_cb].resize(4);
+    std::memcpy(f.memory[short_cb].data(), f.memory[kUniform].data(), 4);
+    append(list, draw(0, vb, short_cb, 4));
+    for (unsigned frame = 0; frame < 8; ++frame) {
+        if (frame == 3) {
+            auto rejected = list;
+            append(rejected, {kNvnOpReportCounter, 16, 16, 0, 1, 0, 0, 0});
+            const auto notifications = f.written.size();
+            f.memory[short_cb][3] = 0;
+            check(!f.submit(rejected) && f.written.size() == notifications, "T10 rejected batch stays unpublished");
+            f.memory[short_cb][3] = 0xbf;
+        }
+        counts = {};
+        check(f.submit(list, kTarget) && verify(f, 0), "T10 combined frame pixels");
+        asagiri_test_wait_retired(f.instance);
+        check(!counts.in_pass_barriers && (!f.ctx.transformFeedback || counts.feedback_barriers),
+              "T10 ordered XFB vertex fetch");
+        if (f.ctx.transformFeedback) {
+            const asagiri_range control{sizeof(control), kVersion, kControl, 20};
+            check(asagiri_range_need_read(f.instance, &control) == ASAGIRI_RESULT_OK, "T10 XFB control readback");
+            const uint32_t expected[] = {8, 48, 0, 0, 0};
+            check(!std::memcmp(f.memory[kControl].data(), expected, sizeof(expected)), "T10 captured six vertices");
+        }
+    }
+    const asagiri_range value{sizeof(value), kVersion, kUniform + 80, 4};
+    check(asagiri_range_need_read(f.instance, &value) == ASAGIRI_RESULT_OK &&
+          f.memory[kUniform][80] == 42, "T10 neighboring counter owner");
+}
+
+static void profile() {
+    using namespace asagiri_res;
+    Profile p;
+    auto batch = std::make_unique<Batch>();
+    batch->plan.profile = &p;
+    batch->plan.padded_slots = 7;
+    batch->plan.padded_upload_bytes = 3072;
+    batch->flush_profile_ticks();
+    batch->plan.padded_slots = 2;
+    batch->plan.padded_upload_bytes = 1024;
+    batch->flush_profile_ticks();
+    p.frames = 2;
+    std::string line;
+    p.report(Profile::Clock::now(), Profile::fast_now(), false,
+             [](void* data, asagiri_log_level, const char* message) { *static_cast<std::string*>(data) = message; },
+             &line);
+    check(line.find("padded_up_kb=2.0 padded_slots=7") != std::string::npos &&
+          !p.padded_upload_bytes && p.padded_slots == 7, "T10 padded upload average and slot high water mark");
+}
+
+void run() {
+    profile();
+    hazards();
+    regions();
+    stress();
+}
+} // namespace wave15_record
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -701,4 +908,5 @@ int main() {
 #endif
     wave15_ubo::run();
     wave15_pages::run();
+    wave15_record::run();
 }
