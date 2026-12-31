@@ -1824,6 +1824,34 @@ void test_two_chunk_readback(bool interrupt) {
     expect_result("destroy chunked reader", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_deferred_compaction() {
+    constexpr uint64_t base = 0x8000, count = 200, bytes = 16;
+    RangeTable table;
+    for (bool publish : {false, true}) {
+        table.clear();
+        for (uint64_t i = 0; i < count; ++i) {
+            table.mark_gpu_written(base + bytes * i, bytes, i + 1, 1, kDeviceBufferA, i * bytes);
+        }
+        for (uint64_t i = 0; i < count; ++i) {
+            const auto address = base + bytes * ((i * 73) % count);
+            table.invalidate(address, bytes);
+            expect_true("immediate invalidation", !table.overlaps_gpu_written(address, bytes));
+        }
+        expect_true("no shifts during sweep", table.raw_entries().size() == count &&
+                    !table.overlaps_gpu_written(base, count * bytes));
+        if (publish) {
+            RangeWrite next{base + count * bytes, bytes, 1, 0, kDeviceBufferA, 0, {}, 3};
+            table.mark_gpu_written_batch(std::span(&next, 1));
+            expect_true("publication folds invalidations", table.raw_entries().size() == 2 &&
+                        table.matches_gpu_written(next.address, bytes, 1, 3));
+        }
+        const auto& entries = table.entries();
+        expect_true("canonical invalidated range", entries.size() == (publish ? 2u : 1u) &&
+                    entries.front().start == base && entries.front().end == base + count * bytes &&
+                    entries.front().state == RangeState::INVALIDATED);
+    }
+}
+
 void test_invalidation_gaps() {
     RangeTable table;
     const RangeWrite spans[] = {{100, 10, 1, 0, kDeviceBufferA, 0, {}, 1},
@@ -2183,6 +2211,7 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
 }
 
 int main() {
+    test_deferred_compaction();
     test_invalidation_gaps();
     test_interface_contract();
     test_submission_snapshots();

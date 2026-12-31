@@ -106,6 +106,12 @@ size_t PageDigestTable::locate(uint64_t page) const {
     return i;
 }
 
+bool PageDigestTable::is_clean(uint64_t page) const {
+    if (!count_) { return false; }
+    const auto raw = slots_[locate(page)].page;
+    return raw != kEmpty && slot_clean(raw);
+}
+
 const asagiri_mem::Digest128* PageDigestTable::find(uint64_t page, bool* clean) const {
     if (clean) { *clean = false; }
     if (!count_) { return nullptr; }
@@ -222,8 +228,8 @@ bool BufferPlan::request(Span span, std::string& error) {
 
 void OwnedSpans::copy_gpu_written(const RangeTable& table) {
     entries_.clear();
-    entries_.reserve(table.entries().size());
-    for (const auto& e : table.entries()) {
+    entries_.reserve(table.raw_entries().size());
+    for (const auto& e : table.raw_entries()) {
         if (e.state != RangeState::GPU_WRITTEN) { continue; }
         if (!empty() && entries_.back().end == e.start) { entries_.back().end = e.end; }
         else { entries_.push_back({e.start, e.end}); }
@@ -417,6 +423,26 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         return upload(address + run, bytes + run, length - run);
     };
     uint64_t cursor = span.address;
+    // Bound both clean and dirty runs so a single dirty page cannot force
+    // a host lookup for clean neighbors. Never call the guest under the lock.
+    auto skip_clean = [&](uint64_t page, uint64_t& length) {
+        {
+            std::lock_guard lock(digest_mutex_);
+            if (!trust_write_notify_) { return false; }
+            const bool clean = digests_.is_clean(page);
+            uint64_t run = kPage;
+            while (run < length && digests_.is_clean(page + run) == clean) { run += kPage; }
+            length = run;
+            if (!clean) { return false; }
+        }
+        has_data = true;
+        for (uint64_t off = 0; off < length; off += kPage) { plan.staged_pages.insert(page + off); }
+        if (plan.profile) {
+            plan.clean_skip_bytes += length;
+            plan.clean_fast_bytes += length;
+        }
+        return true;
+    };
     auto copy_until = [&](uint64_t end) {
         while (cursor < end) {
             const auto page = cursor & ~(kPage - 1);
@@ -436,6 +462,10 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                        !plan.written_pages.contains(cursor + length) && !plan.staged_pages.contains(cursor + length)) {
                     length += kPage;
                 }
+                if (skip_clean(cursor, length)) {
+                    cursor += length;
+                    continue;
+                }
                 const auto* direct = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, length));
                 if (direct) {
                     if (!mapped_pages(cursor, direct, length)) { return false; }
@@ -452,6 +482,11 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                     }
                 }
             } else if (page && !plan.written_pages.contains(page) && !owned.overlaps_gpu_written(page, kPage)) {
+                uint64_t length = kPage;
+                if (skip_clean(page, length)) {
+                    cursor += n;
+                    continue;
+                }
                 const auto* full = static_cast<const uint8_t*>(callbacks.memory_find(user, page, kPage));
                 if (full) {
                     if (!mapped_pages(page, full, kPage)) { return false; }

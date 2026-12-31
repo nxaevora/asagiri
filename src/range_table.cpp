@@ -182,11 +182,19 @@ void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, 
 
 } // namespace
 
+void RangeTable::compact_if_needed() const noexcept {
+    if (!needs_compact_) { return; }
+    auto out = compact(entries_.begin(), entries_.end(), [](RangeEntry&) {});
+    entries_.erase(out, entries_.end());
+    needs_compact_ = false;
+}
+
 void RangeTable::mark_gpu_written(uint64_t address, uint64_t length, uint64_t writer_sync_token,
                                   asagiri_vulkan_handle writer_fence, asagiri_vulkan_handle device_buffer,
                                   uint64_t device_offset, RangeOwner owner) {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
+    compact_if_needed();
     RangeEntry write{address, end, RangeState::GPU_WRITTEN, writer_sync_token, writer_fence, device_buffer,
                      device_buffer ? device_offset : 0, std::move(owner)};
     if (entries_.empty() || entries_.back().end <= address) {
@@ -286,6 +294,7 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     }
     keep_until(UINT64_MAX);
     entries_.swap(merged_);
+    needs_compact_ = false;
     merged_.clear();
     sorted_.clear();
 }
@@ -339,6 +348,7 @@ void RangeTable::clear_writer_fence(uint64_t writer_sync_token, uint64_t serial)
         }
     });
     entries_.erase(out, entries_.end());
+    needs_compact_ = false;
 }
 
 void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial) {
@@ -352,6 +362,7 @@ void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writ
 }
 
 void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
+    compact_if_needed();
     // Reconcile the snapshot with live ownership in one pass. A concurrent CPU
     // invalidation or a newer submission can split or replace any old writer.
     if (completed.size() <= 16) {
@@ -384,7 +395,33 @@ void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
 
 void RangeTable::invalidate(uint64_t address, uint64_t length) {
     if (!range_ok(address, length)) { return; }
-    transition(entries_, address, address + length, nullptr);
+    const auto end = address + length;
+    if (entries_.empty() || end <= entries_.front().start || address >= entries_.back().end) { return; }
+    auto first = first_after(entries_, address);
+    if (first == entries_.end() || first->start >= end) { return; }
+    auto last = std::lower_bound(first, entries_.end(), end,
+                                 [](const RangeEntry& e, uint64_t at) { return e.start < at; });
+    if ((first->start < address && first->state != RangeState::INVALIDATED) ||
+        (last[-1].end > end && last[-1].state != RangeState::INVALIDATED)) {
+        transition(entries_, address, end, nullptr);
+        return;
+    }
+
+    // Release owners immediately. Folding adjacent holes here would move
+    // the same suffix once per notification during a write-watch sweep.
+    bool changed = false;
+    for (auto it = first; it != last; ++it) {
+        if (it->state == RangeState::INVALIDATED) { continue; }
+        *it = {it->start, it->end, RangeState::INVALIDATED, 0, 0, 0, 0, {}};
+        changed = true;
+    }
+    if (changed && (last - first > 1 || (first != entries_.begin() && can_merge(first[-1], *first)) ||
+                    (last != entries_.end() && can_merge(last[-1], *last)))) {
+        needs_compact_ = true;
+    }
 }
 
-void RangeTable::clear() { entries_.clear(); }
+void RangeTable::clear() {
+    entries_.clear();
+    needs_compact_ = false;
+}

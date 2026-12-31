@@ -472,6 +472,44 @@ void staging(Fixture& f) {
         stage(watched, 0);
         check(watched.hash_bytes == bytes && watched.uploads.size() == uploads, why);
     };
+    static unsigned calls;
+    static uint64_t mapped_address, mapped_size;
+    callbacks.memory_find = [](void* user, uint64_t address, uint64_t size) {
+        ++calls;
+        mapped_address = address;
+        mapped_size = size;
+        return Fixture::find(user, address, size);
+    };
+    auto request = [&](uint64_t offset, uint64_t length) {
+        calls = 0;
+        check(cache.stage(watched, {base + offset, length}, "clean run", callbacks, &f, error), "stage run");
+    };
+    cache.erase_digests(base, 16384);
+    start();
+    request(0, 16384);
+    check(calls && watched.hash_bytes == 16384, "cold pages are mapped");
+    cache.commit(watched);
+    start();
+    request(0, 16384);
+    check(!calls && watched.clean_fast_bytes == 16384 && !watched.hash_bytes, "skip clean run without mapping");
+    cache.commit(watched);
+    cache.invalidate(base + 4096, 4096);
+    start();
+    request(0, 16384);
+    check(calls == 1 && mapped_address == base + 4096 && mapped_size == 4096 &&
+          watched.clean_fast_bytes == 12288 && watched.hash_bytes == 4096, "map only the dirty page");
+    cache.commit(watched);
+    start();
+    request(64, 32);
+    check(!calls && watched.clean_fast_bytes == 4096, "clean partial skips mapping");
+    cache.commit(watched);
+    start();
+    check(watched.write({base + 128, 65 * 4096}, error), "large write shares first page");
+    request(64, 32);
+    check(calls == 1 && mapped_address == base + 64 && mapped_size == 32 && !watched.clean_fast_bytes,
+          "never widen across GPU-owned neighbor");
+    cache.end_prepare();
+    callbacks.memory_find = Fixture::find;
     cache.erase_digests(base, 4096);
     probe(4096, 1, "initial watched page");
     cache.commit(watched);

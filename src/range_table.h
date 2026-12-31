@@ -72,10 +72,17 @@ public:
     // Sets [address, address + length) to INVALIDATED and clears its writer metadata.
     void invalidate(uint64_t address, uint64_t length);
     void clear();
-    const std::vector<RangeEntry>& entries() const { return entries_; }
+    const std::vector<RangeEntry>& entries() const {
+        compact_if_needed();
+        return entries_;
+    }
+    // Sorted and disjoint. Adjacent invalidated entries may still be separate.
+    const std::vector<RangeEntry>& raw_entries() const noexcept { return entries_; }
 
 private:
-    std::vector<RangeEntry> entries_;
+    void compact_if_needed() const noexcept;
+    mutable bool needs_compact_ = false;
+    mutable std::vector<RangeEntry> entries_;
     // Empty between calls so a submission snapshot only copies live intervals.
     std::vector<RangeEntry> merged_;
     std::vector<size_t> sorted_, active_;

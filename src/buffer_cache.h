@@ -53,6 +53,7 @@ private:
 
 class PageDigestTable {
 public:
+    bool is_clean(uint64_t page) const;
     const asagiri_mem::Digest128* find(uint64_t page, bool* clean = nullptr) const;
     void insert_or_assign(uint64_t page, asagiri_mem::Digest128 digest, bool clean = false);
     void mark_clean(uint64_t page);
@@ -121,7 +122,7 @@ struct BufferPlan {
     PageSet staged_pages;
     std::vector<Upload> uploads;
     bool has_fallback = false, has_large_write = false;
-    uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, span_hits = 0;
+    uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, clean_fast_bytes = 0, span_hits = 0;
     struct Write {
         Span span;
         uint8_t inline_len = 0;
@@ -142,7 +143,7 @@ struct BufferPlan {
         erased_pages.clear();
         reverified_pages.clear();
         serial = sync_token = last_req_start = last_req_end = 0;
-        hash_bytes = upload_bytes = clean_skip_bytes = span_hits = 0;
+        hash_bytes = upload_bytes = clean_skip_bytes = clean_fast_bytes = span_hits = 0;
         has_fallback = has_large_write = migrated = false;
         owned.clear();
         staged_subpages.clear();

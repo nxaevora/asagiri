@@ -1353,7 +1353,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             std::lock_guard lock(instance->range_mutex);
             batch->plan.owned.copy_gpu_written(instance->range_table);
             // Event ADD needs the original writer, which the coverage union deliberately drops.
-            const auto& entries = instance->range_table.entries();
+            const auto& entries = instance->range_table.raw_entries();
             std::erase_if(candidate.counters.events, [&](const auto& event) {
                 const auto address = event.first;
                 auto it = std::lower_bound(entries.begin(), entries.end(), address,
@@ -1415,6 +1415,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         if (instance->profile) {
             instance->profile->uploads.fetch_add(batch->plan.uploads.size(), std::memory_order_relaxed);
             instance->profile->clean_skip_bytes.fetch_add(batch->plan.clean_skip_bytes, std::memory_order_relaxed);
+            instance->profile->clean_fast_bytes.fetch_add(batch->plan.clean_fast_bytes, std::memory_order_relaxed);
             instance->profile->span_hits.fetch_add(batch->plan.span_hits, std::memory_order_relaxed);
         }
         // No allocation or refusal is possible after the range table commits.
