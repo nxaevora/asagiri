@@ -30,6 +30,7 @@ struct Profile {
     Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
     Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
     Counter bind_runs{}, run_binds{}, bind_state{}, bind_program{}, bind_tex{}, bind_vertex{};
+    Counter lsh_miss_uid{}, lsh_miss_write{}, lsh_miss_cb2{}, lsh_miss_dyn{}, lsh_miss_other{};
     Counter prep_ops{}, prep_expanded{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
@@ -135,7 +136,8 @@ struct Profile {
                       "fin_drain_work_us=%.1f fin_drain_wait_us=%.1f fin_lookup_copy_us=%.1f "
                       "padded_unaligned=%.1f padded_short=%.1f digest_absent=%.1f digest_changed=%.1f digest_forced=%.1f "
                       "prep_ops=%.1f prep_expanded=%.1f "
-                      "bind_runs=%.1f run_binds=%.1f bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f",
+                      "bind_runs=%.1f run_binds=%.1f bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
+                      "lsh_miss_uid=%.1f lsh_miss_write=%.1f lsh_miss_cb2=%.1f lsh_miss_dyn=%.1f lsh_miss_other=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -161,7 +163,9 @@ struct Profile {
                       micros(fin_drain_wait), micros(fin_lookup_copy), average(padded_unaligned), average(padded_short),
                       average(digest_absent), average(digest_changed), average(digest_forced), average(prep_ops),
                       average(prep_expanded),
-                      average(bind_runs), average(run_binds), average(bind_state), average(bind_program), average(bind_tex), average(bind_vertex));
+                      average(bind_runs), average(run_binds), average(bind_state), average(bind_program), average(bind_tex), average(bind_vertex),
+                      average(lsh_miss_uid), average(lsh_miss_write), average(lsh_miss_cb2), average(lsh_miss_dyn),
+                      average(lsh_miss_other));
         frames = 0;
         start = now;
         start_fast = now_fast;

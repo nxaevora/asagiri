@@ -247,10 +247,37 @@ struct PrepareCache {
 // Snapshot of the inputs to one validated memo entry. A new batch expires
 // all snapshots, and a table clear or replacement invalidates the index.
 struct LastStageHit {
+    static constexpr unsigned kMaxStagePages = 16;
+    uint16_t buckets[kMaxStagePages]{};
+    uint32_t epochs[kMaxStagePages]{};
+    size_t write_count = 0;
+    uint32_t large_gen = 0;
+    uint8_t bucket_count = 0;
+    bool overflow = false;
+
+    void track(const BufferPlan& plan, Span span) {
+        if (!span.size || overflow) { return; }
+        if (!span.valid()) { overflow = true; return; }
+        for (auto p = span.address >> 16; p <= (span.address + span.size - 1) >> 16; ++p) {
+            const auto bucket = uint16_t(p & 1023);
+            if (std::find(buckets, buckets + bucket_count, bucket) != buckets + bucket_count) { continue; }
+            if (bucket_count == kMaxStagePages) { overflow = true; return; }
+            buckets[bucket_count] = bucket;
+            epochs[bucket_count++] = plan.page_write_epoch_[bucket];
+        }
+    }
+    bool unchanged(const BufferPlan& plan) const {
+        if (overflow || large_gen != plan.large_write_gen_) { return false; }
+        for (unsigned i = 0; i < bucket_count; ++i) {
+            if (epochs[i] != plan.page_write_epoch_[buckets[i]]) { return false; }
+        }
+        return true;
+    }
+
     uint32_t epoch = 0, memo_index = 0, memo_id = 0, key_words = 0;
     uint64_t memo_gen = 0, shader_uid = 0;
     uint64_t bank0_key = 0, ssbo_key = 0, ssbo_bind_rev = 0, tex_gen = 0;
-    uint32_t dynamic_mask = 0, batch_writes_rev = 0, cb2_rev = 0, pool_rev = 0, ubo_rev = 0;
+    uint32_t dynamic_mask = 0, cb2_rev = 0, pool_rev = 0, ubo_rev = 0;
     Span regular_inputs[asagiri_vk::kMaxDynamicCb]{};
     Span handle_ubos[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks]{};
     asagiri_vk::HotBufferSlot static_ubos[15]{};
@@ -279,7 +306,9 @@ struct Batch {
     struct PaddedHit {
         Span span;
         uint64_t serial = 0;
-        uint32_t writes = 0, slot = 0;
+        size_t writes = 0;
+        uint32_t slot = 0;
+        BufferPlan::WriteStamp stamp{};
     };
     std::array<PaddedHit, 16> padded_hit_cache{};
     uint32_t stage_memo_epoch = 1;
@@ -365,6 +394,7 @@ struct Batch {
     uint64_t prof_validate_ticks = 0, prof_decode_reallocs = 0;
     uint64_t prof_draws = 0, prof_xfb_draws = 0;
     uint64_t prof_bind_runs = 0, prof_run_binds = 0, prof_bind_state = 0, prof_bind_program = 0, prof_bind_tex = 0, prof_bind_vertex = 0;
+    uint64_t prof_lsh_miss_uid = 0, prof_lsh_miss_write = 0, prof_lsh_miss_cb2 = 0, prof_lsh_miss_dyn = 0, prof_lsh_miss_other = 0;
     uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;

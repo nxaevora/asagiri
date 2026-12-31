@@ -651,6 +651,11 @@ void Batch::flush_profile_ticks() const {
     p.bind_program.fetch_add(prof_bind_program, std::memory_order_relaxed);
     p.bind_tex.fetch_add(prof_bind_tex, std::memory_order_relaxed);
     p.bind_vertex.fetch_add(prof_bind_vertex, std::memory_order_relaxed);
+    p.lsh_miss_uid.fetch_add(prof_lsh_miss_uid, std::memory_order_relaxed);
+    p.lsh_miss_write.fetch_add(prof_lsh_miss_write, std::memory_order_relaxed);
+    p.lsh_miss_cb2.fetch_add(prof_lsh_miss_cb2, std::memory_order_relaxed);
+    p.lsh_miss_dyn.fetch_add(prof_lsh_miss_dyn, std::memory_order_relaxed);
+    p.lsh_miss_other.fetch_add(prof_lsh_miss_other, std::memory_order_relaxed);
     p.prep_ops.fetch_add(prof_prep_ops, std::memory_order_relaxed);
     p.prep_expanded.fetch_add(prof_prep_expanded, std::memory_order_relaxed);
     p.prep_state.fetch_add(prof_state_ticks, std::memory_order_relaxed);
@@ -768,6 +773,7 @@ void Batch::reset() noexcept {
     prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
     prof_validate_ticks = prof_decode_reallocs = 0;
     prof_bind_runs = prof_run_binds = prof_bind_state = prof_bind_program = prof_bind_tex = prof_bind_vertex = 0;
+    prof_lsh_miss_uid = prof_lsh_miss_write = prof_lsh_miss_cb2 = prof_lsh_miss_dyn = prof_lsh_miss_other = 0;
     prof_prep_ops = prof_prep_expanded = 0;
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
     prof_draws = prof_xfb_draws = 0;

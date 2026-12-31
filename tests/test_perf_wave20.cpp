@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "record_counts.h"
 #include "textured_fixture.h"
 
 #include <cstdlib>
 
+const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { \
     std::fprintf(stderr, "wave20 line %d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
@@ -80,9 +82,101 @@ void dense_binds(Fixture& f) {
     b.clear();
     CHECK(b.binds.empty());
 }
+
+void stamps() {
+    constexpr uint64_t base = 0x800000, region = 65536;
+    auto storage = std::make_unique<BufferPlan>();
+    auto& plan = *storage;
+    auto guest = std::make_unique<Fixture>();
+    guest->memory[base].resize(region);
+    auto cache = std::make_unique<BufferCache>();
+    auto profile = std::make_unique<Profile>();
+    asagiri_callbacks cb{};
+    cb.memory_find = Fixture::find;
+    std::string error;
+    plan.serial = 1;
+    plan.profile = profile.get();
+    plan.defer_subpages = true;
+    cache->begin_prepare();
+    constexpr Span a{base + 32, 16};
+    auto stage = [&] { CHECK(cache->stage(plan, a, "ubo", cb, guest.get(), error)); };
+    stage();
+    CHECK(plan.write({base + region, 4}, error));
+    CHECK(stage_fast_hit(plan, a) && plan.span_hits == 1);
+    CHECK(plan.write({base + region * 1024, 4}, error));
+    CHECK(!stage_fast_hit(plan, a));
+    stage();
+    CHECK(plan.write({base + region - 1, 2}, error));
+    CHECK(!stage_fast_hit(plan, a));
+    stage();
+    CHECK(plan.write(a, error) && !stage_fast_hit(plan, a));
+    auto hit = std::make_unique<LastStageHit>();
+    hit->track(plan, a);
+    CHECK(hit->unchanged(plan));
+    CHECK(plan.write({base + 2 * region, 64 * region + 1}, error));
+    CHECK(!hit->unchanged(plan) && !stage_fast_hit(plan, a));
+    plan.reset();
+    CHECK(!plan.stamp(base).page && !plan.stamp(base).large);
+    plan.stamp_write({base, 0});
+    CHECK(!plan.write_stamp_gen_);
+    plan.stamp_write({UINT64_MAX - 1, 4});
+    CHECK(plan.large_write_gen_ == 1);
+    plan.write_stamp_gen_ = UINT32_MAX;
+    plan.stamp_write(a);
+    CHECK(plan.large_write_gen_ == 2 && plan.stamp(base).page == 1);
+    hit->track(plan, {base, region * 17});
+    CHECK(hit->overflow);
+    cache->end_prepare();
+}
+
+void stage_writes() {
+    // The VS samples from a handle-only bank distinct from its dynamic UBO.
+    Bindings<2> vs{kVs.header, {kVs.entries[0], kFs.entries[1]}};
+    vs.header.entry_count = 2;
+    vs.entries[1].source_bank = 4;
+    vs.entries[1].source_offset = 0;
+    vs.entries[1].aux_flags |= 1u << 20;
+    auto guest = std::make_unique<Fixture>();
+    auto& f = *guest;
+    CHECK(f.init());
+    setup(f);
+    f.shaders[0].binding_layout = &vs;
+    f.shaders[0].binding_layout_size = sizeof(vs);
+    constexpr uint32_t bank = 0x600000, handle = (1u << 20) | 1;
+    f.memory[bank].resize(256);
+    std::memcpy(f.memory[bank].data(), &handle, 4);
+    auto start = draw(0, kFloat);
+    const Words issue(start.end() - 14, start.end());
+    start.insert(start.end() - 14, {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 1, 0, bank, 0, 16, 0});
+    CHECK(f.submit(start, kTarget) && verify(f, 0));
+    asagiri_test_wait_retired(f.instance);
+    const auto& p = *asagiri_test_profile(f.instance);
+    auto check = [&](uint32_t address, unsigned expected) {
+        auto list = start;
+        const auto hits = p.last_stage_hits.load();
+        list.insert(list.end(), {kNvnOpReportValue, 16, 16, 0, 77, 0, address, 0});
+        list.insert(list.end(), issue.begin(), issue.end());
+        CHECK(f.submit(list, kTarget) && verify(f, 0));
+        asagiri_test_wait_retired(f.instance);
+        CHECK(p.last_stage_hits == hits + expected);
+    };
+    // The FS has storage bindings and must always use full validation.
+    check(0xd00000, 1);
+    check(bank + 64, 0);
+    check(kUniform + 64, 0);
+    check(kUniform + 1024 * 65536, 0);
+    CHECK(p.lsh_miss_write >= 7);
+}
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    _putenv_s("ASAGIRI_PROFILE", "1");
+#else
+    setenv("ASAGIRI_PROFILE", "1", 1);
+#endif
+    stamps();
+    stage_writes();
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
     setup(*f);

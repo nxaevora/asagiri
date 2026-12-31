@@ -440,8 +440,9 @@ void OwnedSpans::mark_gap(size_t pos, uint64_t start, uint64_t end) {
 }
 
 bool OwnedSpans::erase_range(uint64_t address, uint64_t size) {
-    last_hit_ = 0;
     const auto end = address + std::min(size, UINT64_MAX - address);
+    if (entries_.empty() || address >= entries_.back().end || end <= entries_.front().start) { return false; }
+    last_hit_ = 0;
     auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
                                   [](Interval e, uint64_t at) { return e.end <= at; });
     if (end == address || first == entries_.end() || first->start >= end) { return false; }
@@ -461,6 +462,22 @@ bool OwnedSpans::erase_range(uint64_t address, uint64_t size) {
     return true;
 }
 
+void BufferPlan::stamp_write(Span span) {
+    if (!span.size) { return; }
+    if (!++write_stamp_gen_) {
+        ++large_write_gen_;
+        std::fill_n(page_write_epoch_, 1024, 0u);
+        write_stamp_gen_ = 1;
+    }
+    const auto first = span.address >> 16;
+    const auto last = (span.address + span.size - 1) >> 16;
+    if (span.size > UINT64_MAX - span.address || last - first >= 64) {
+        ++large_write_gen_;
+        return;
+    }
+    for (auto p = first; p <= last; ++p) { page_write_epoch_[p & 1023] = write_stamp_gen_; }
+}
+
 bool BufferPlan::write(Span span, std::string& error) {
     return write_inline(span, nullptr, error);
 }
@@ -468,6 +485,7 @@ bool BufferPlan::write(Span span, std::string& error) {
 bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, bool immediate) {
     if (!request(span, error)) { return false; }
     auto& w = writes.emplace_back(Write{span});
+    stamp_write(span);
     if (bytes && span.size && span.size <= kRangeInlineMaxBytes) {
         w.inline_len = uint8_t(span.size);
         w.inline_immediate = immediate;
@@ -596,6 +614,7 @@ bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, cons
         if (way.writes == plan.batch_writes_rev || !plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
             way.writes = plan.batch_writes_rev;
             way.write_rev = plan.writes.size();
+            way.stamp = plan.stamp(span.address);
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
@@ -607,9 +626,10 @@ bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, cons
     auto remember = [&](bool covered) {
         // Only a whole CPU page implies a valid backing for every contained span.
         if (single && covered) {
-            plan.page_slot(page) = {plan.batch_writes_rev, page, plan.writes.size()};
+            plan.page_slot(page) = {plan.batch_writes_rev, page, plan.writes.size(), plan.stamp(span.address)};
         }
-        ways[victim] = {span.address, span.size, plan.batch_writes_rev, plan.staged_spans_epoch, plan.writes.size()};
+        ways[victim] = {span.address, span.size, plan.batch_writes_rev, plan.staged_spans_epoch,
+                        plan.writes.size(), plan.stamp(span.address)};
         victim ^= 1;
     };
     // Coalesced staged pages can straddle independently allocated buffers.

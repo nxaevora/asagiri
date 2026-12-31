@@ -260,15 +260,33 @@ struct BufferPlan {
     uint64_t padded_upload_bytes = 0;
     uint32_t padded_slots = 0;
 
+    // A collision only forces an ownership recheck. Epoch zero means
+    // untouched since reset or the last generation wrap.
+    struct WriteStamp {
+        uint32_t page, large;
+        bool operator==(const WriteStamp&) const = default;
+    };
+    uint32_t page_write_epoch_[1024]{};
+    uint32_t write_stamp_gen_ = 0, large_write_gen_ = 0;
+    void stamp_write(Span span);
+    WriteStamp stamp(uint64_t address) const {
+        return {page_write_epoch_[(address >> 16) & 1023], large_write_gen_};
+    }
+    bool unchanged(Span span, WriteStamp snapshot) const {
+        return (span.address >> 16) == ((span.address + span.size - 1) >> 16) && stamp(span.address) == snapshot;
+    }
+
     struct StagedBinding {
         Span span;
         uint64_t serial = 0;
         size_t write_rev = 0;
+        WriteStamp stamp{};
     };
     struct StagedPageCacheEntry {
         uint32_t writes = 0;
         uint64_t page = UINT64_MAX;
         size_t write_rev = 0;
+        WriteStamp stamp{};
     };
     static constexpr size_t kLastStagedPages = 64;
     std::array<StagedPageCacheEntry, kLastStagedPages> last_staged_page{};
@@ -279,6 +297,7 @@ struct BufferPlan {
         uint32_t writes = 0;
         uint32_t epoch = 0;
         size_t write_rev = 0;
+        WriteStamp stamp{};
     };
     static constexpr size_t kStagedSpanSets = 2048;
     static size_t span_index(Span span) {
@@ -379,6 +398,8 @@ struct BufferPlan {
         prof_padded_unaligned = prof_padded_short = 0;
         prof_digest_absent = prof_digest_changed = prof_digest_forced = 0;
         last_staged_page.fill({});
+        if (write_stamp_gen_) { std::fill_n(page_write_epoch_, 1024, 0u); }
+        write_stamp_gen_ = large_write_gen_ = 0;
         if (++staged_spans_epoch == 0) {
             for (auto& set : staged_spans) { set[0].epoch = set[1].epoch = 0; }
             staged_spans_epoch = 1;
@@ -428,8 +449,7 @@ struct BufferPlan {
     bool write_inline(Span span, const void* bytes, std::string& error, bool immediate = false);
 };
 
-// A changed write sequence always takes the slow path. Only there can we
-// revalidate a previously staged span against newly GPU-owned intervals.
+// Revalidate only if a write could have touched the cached region.
 // stage() supplies its own inclusive timer around the probe and any fallback.
 inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
     BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
@@ -439,14 +459,14 @@ inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
     const auto page = span.address / page_bytes;
     if (page == (span.address + span.size - 1) / page_bytes) {
         const auto& cached = plan.page_slot(page);
-        if (cached.page == page && cached.write_rev == plan.writes.size() && cached.writes == plan.batch_writes_rev) {
+        if (cached.page == page && cached.stamp == plan.stamp(span.address)) {
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
     }
     for (const auto& way : plan.staged_spans[BufferPlan::span_index(span)]) {
         if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size &&
-            way.write_rev == plan.writes.size() && way.writes == plan.batch_writes_rev) {
+            (way.write_rev == plan.writes.size() || plan.unchanged(span, way.stamp))) {
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
@@ -472,12 +492,13 @@ public:
                        const asagiri_callbacks& callbacks, void* user, std::string& error) {
         BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
         if (!plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
-            last.serial == plan.serial && last.write_rev == plan.writes.size()) {
+            last.serial == plan.serial &&
+            (last.write_rev == plan.writes.size() || plan.unchanged(span, last.stamp))) {
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
         if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) { return false; }
-        last = {span, plan.serial, plan.writes.size()};
+        last = {span, plan.serial, plan.writes.size(), plan.stamp(span.address)};
         return true;
     }
     bool stage_padded_ubo(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
