@@ -171,7 +171,7 @@ struct PrepareTest {
             check(backend.prepare_stage(b, work, state, index, &d, error), "prepare stage");
             return b.stages.back().memo_id;
         };
-        check(b.desc_samples.size() == 1 && b.desc_samples.front().upload && !b.stages.back().memo_id,
+        check(b.desc_samples.size() == 2 && b.desc_samples.front().upload && !b.stages.back().memo_id,
               "first upload uncached");
         const auto fs = issue(1);
         check(fs && !b.desc_samples.back().upload, "one upload");
@@ -202,7 +202,7 @@ struct PrepareTest {
         shader->uid = 100;
         shader->bindings.uses_bank0 = shader->bindings.memo_eligible = true;
         shader->bindings.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0}};
-        cache.programs[0].shader = shader;
+        b.program_slot({kProgram, 1, 0, 1}).shader = shader.get();
         bind(1, bank, 64);
         const auto vs = issue(0);
         const auto rev = b.ssbo_bind_rev;
@@ -241,13 +241,14 @@ struct PrepareTest {
         const auto id = issue(1);
         check(id && lookups == 1, "one bank mapping");
         sparse = true;
+        b.ubo_page_cache.fill({}); // Force a cold probe against the synthetic sparse mapping.
         lookups = 0;
-        check(issue(1) == id && lookups == 9, "sparse words match");
+        check(issue(1) == id && lookups == 10, "sparse words match");
         sparse = false;
-        b.plan.owned.mark_gpu_written(bank + 4, 4);
+        check(b.plan.write({bank + 4, 4}, error), "write between handles");
         lookups = 0;
-        check(issue(1) == id && lookups == 8, "write between handles");
-        b.plan.owned.mark_gpu_written(bank + 8, 4);
+        check(issue(1) == id && lookups == 9, "write between handles");
+        check(b.plan.write({bank + 8, 4}, error), "write handle");
         Work work;
         check(!backend.prepare_stage(b, work, state, 1, &d, error) &&
               error == "indirect descriptor depends on GPU-written bytes", "stale handle");
@@ -258,7 +259,7 @@ struct PrepareTest {
                                              ASAGIRI_BINDING_TEX, 3, 0, 0, 1u << 19}};
         for (unsigned i = 0; i < 260; ++i) { bytes[i] = uint8_t(i); }
         auto indexed = [&](Stage& stage, bool ok) {
-            stage.shader = shader;
+            stage.shader = shader.get();
             unsigned calls = 0;
             auto word = [&](uint32_t, uint64_t off) {
                 ++calls;

@@ -249,15 +249,41 @@ VkDescriptorBufferInfo host_info(const StagingSlice& slice, uint64_t size) {
 }
 } // namespace
 
+const uint8_t* Backend::handle_slice(Batch& batch, uint64_t addr, uint64_t len) const {
+    using namespace asagiri_mem;
+    const auto page = addr & ~kGuestPageMask;
+    auto& owned = batch.plan.owned;
+    auto find = [&](uint64_t address, uint64_t size) {
+        return static_cast<const uint8_t*>(callbacks_.memory_find(user_, address, size));
+    };
+    if (len <= kGuestPageBytes - (addr - page) && page <= UINT64_MAX - kGuestPageBytes) {
+        auto& slot = batch.ubo_page_cache[(page * 0x9e3779b185ebca87ull) >> 59];
+        if (slot.epoch != batch.stage_memo_epoch || slot.page != page) {
+            if (const auto* host = find(page, kGuestPageBytes)) {
+                slot = {page, host, batch.plan.writes.size(), batch.stage_memo_epoch,
+                        !owned.overlaps_gpu_written(page, kGuestPageBytes)};
+            } else {
+                return owned.overlaps_gpu_written(addr, len) ? nullptr : find(addr, len);
+            }
+        } else if (slot.writes_checked != batch.plan.writes.size()) {
+            slot.clean_page = !owned.overlaps_gpu_written(page, kGuestPageBytes);
+            slot.writes_checked = batch.plan.writes.size();
+        }
+        if (!slot.clean_page && owned.overlaps_gpu_written(addr, len)) { return nullptr; }
+        return slot.host + (addr - page);
+    }
+    return owned.overlaps_gpu_written(addr, len) ? nullptr : find(addr, len);
+}
+
 bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32_t stage,
                             const asagiri_op::Draw* draw, std::string& error) {
     const auto& active = state.bindings.active_program[stage];
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_PROGRAM, active.program, active.generation};
     if (!id.address) { error = "no bound shader for stage " + std::to_string(stage); return false; }
     BatchTimer timer(batch.plan.profile != nullptr, batch.prof_prep_stage_ticks);
-    auto& memo = batch.prep_cache.programs[stage];
-    if (!memo.desc || !memo.shader || memo.binding.program != active.program ||
-        memo.binding.generation != active.generation || memo.binding.set_ns != active.set_ns) {
+    const asagiri_vk::ShaderKey shader_key{id.address, id.generation, stage, active.set_ns};
+    auto& memo = batch.program_slot(shader_key);
+    if (!memo.desc) {
         const auto* payload = pin_payload(batch, id, error);
         if (!payload) { return false; }
         const auto& program = std::get<asagiri_program_desc>(*payload);
@@ -265,17 +291,18 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             error = "stale program binding";
             return false;
         }
-        const asagiri_vk::ShaderKey key{id.address, id.generation, stage, active.set_ns};
-        memo.shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
-        if (!memo.shader) { return false; }
+        if (!memo.shader) {
+            memo.shader = shaders_.capture(shader_key, callbacks_, user_, batch.shaders, error).get();
+            if (!memo.shader) { return false; }
+        }
         memo.desc = &program;
-        memo.binding = active;
     }
     const auto& program = *memo.desc;
     auto& pass = work.stages.append(batch.stages);
     pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
-    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
+    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw) &&
+                          batch.plan.writes.size() <= UINT32_MAX;
     if (!eligible && batch.plan.profile) {
         batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
     }
@@ -339,6 +366,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     uint32_t pre_handles[asagiri_vk::kMaxMemoTex];
     bool have_pre_handles = false;
     StageMemo::Key key;
+    uint64_t hash = 0;
     size_t words = 0;
     StageMemo* cached = nullptr;
     auto stage_ubo = [&](Span span) {
@@ -369,9 +397,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 if (!span.valid() || mb.max_word >= span.size / 4) { continue; }
                 const auto addr = span.address + uint64_t(mb.min_word) * 4;
                 const auto len = (uint64_t(mb.max_word) - mb.min_word + 1) * 4;
-                if (batch.plan.owned.overlaps_gpu_written(addr, len)) { continue; }
-                if (auto* ptr = callbacks_.memory_find(user_, addr, len)) {
-                    slices[count++] = {static_cast<const uint8_t*>(ptr), mb.min_word, mb.max_word, mb.bank};
+                if (const auto* ptr = handle_slice(batch, addr, len)) {
+                    slices[count++] = {ptr, mb.min_word, mb.max_word, mb.bank};
                 }
             }
             auto handle_word = [&](uint32_t bank, uint32_t index) {
@@ -415,16 +442,15 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         };
         pack(static_mask, b.ubo[stage]);
         pack(meta.ssbo_mask, b.ssbo[stage]);
-        uint64_t hash = 0;
         for (size_t i = 0; i < words; ++i) { hash = (hash ^ key[i]) * 0x9e3779b185ebca87ull; }
         auto& table = batch.stage_memo[stage];
-        if (table.empty()) { table.resize(1024); }
-        const size_t set_idx = hash >> 55;
+        if (table.empty()) { table.resize(2048); }
+        const size_t set_idx = hash >> 54;
         auto* ways = &table[set_idx * 2];
         for (unsigned w = 0; w < 2; ++w) {
             auto& way = ways[w];
-            if (way.epoch == batch.stage_memo_epoch && way.id && way.key_words == words &&
-                std::equal(key.begin(), key.begin() + words, way.key.begin())) {
+            if (way.epoch == batch.stage_memo_epoch && way.hash == hash && way.id && way.key_words == words &&
+                std::equal(key.begin(), key.begin() + words, batch.stage_memo_keys.begin() + way.key_begin)) {
                 cached = &way;
                 break;
             }
@@ -445,7 +471,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 const auto span = batch.memo_tex_spans[cached->tex_span_begin + k];
                 if (batch.plan.owned.overlaps_gpu_written(span.address, span.size)) { hit = false; }
             }
-            if (hit) { cached->writes = batch.plan.writes.size(); }
+            if (hit) { cached->writes = uint32_t(batch.plan.writes.size()); }
         }
         if (hit) {
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
@@ -476,11 +502,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     if (!meta.indexed_tables.empty() && !prepare_indexed(batch, pass, state, word, error)) { return false; }
     if (stale) { error = "indexed table depends on GPU-written bytes"; return false; }
-    auto add_sample = [&](Descriptor& dst) -> Sample& {
-        if (batch.desc_samples.size() >= UINT32_MAX) { throw std::bad_alloc(); }
-        dst.sample_index = uint32_t(batch.desc_samples.size());
-        return batch.desc_samples.emplace_back();
-    };
     // Only successfully memoized stages own the spans appended during this pass.
     struct SpanRollback {
         std::vector<Span>& spans;
@@ -538,15 +559,16 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                     dst.host = host_info(driver.slice, bytes);
                     continue;
                 }
-                if (bank == 2 && memo.cb2.valid() && memo.cb2_rev == state.bindings.cb2_rev[stage] &&
-                    memo.cb2.size >= bytes) {
-                    dst.host = host_info(memo.cb2, bytes);
+                auto& cb2 = batch.prep_cache.cb2[stage];
+                if (bank == 2 && cb2.slice.valid() && cb2.rev == state.bindings.cb2_rev[stage] &&
+                    cb2.slice.size >= bytes) {
+                    dst.host = host_info(cb2.slice, bytes);
                     continue;
                 }
                 if (bank == 2) {
                     if (!allocate_raw(bytes, slice)) { return false; }
-                    memo.cb2 = slice;
-                    memo.cb2_rev = state.bindings.cb2_rev[stage];
+                    cb2.slice = slice;
+                    cb2.rev = state.bindings.cb2_rev[stage];
                     const auto& table = state.bindings.cb2_words[stage];
                     const auto copy = std::min<size_t>(bytes, sizeof(table));
                     std::memcpy(slice.mapped, table, copy);
@@ -617,10 +639,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 handle = read_tex_handle_word(flags & (1u << 20) ? bank : 2, off);
                 if (flags & (1u << 21)) { handle |= read_tex_handle_word(entry.aux_bank, flags & 0xffff); }
             }
-            auto& sample = add_sample(dst);
-            if (!prepare_texture(batch, state, sample, handle, flags, error, false,
-                                 cached ? &batch.memo_tex_spans : nullptr)) { return false; }
-            if (sample.upload) { cached = nullptr; }
+            if (!prepare_texture_index(batch, state, dst.sample_index, handle, flags, error, false,
+                                       cached ? &batch.memo_tex_spans : nullptr)) { return false; }
+            if (batch.desc_samples[dst.sample_index].upload) { cached = nullptr; }
         } else if (entry.kind == ASAGIRI_BINDING_IMG) {
             const uint32_t flags = entry.aux_flags;
             const uint32_t source = (flags & 4u) ? bank : 2u;
@@ -629,8 +650,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             // An absent CB2 image binding cannot implicitly select an unrelated texture at TIC index zero.
             const bool bound = handle || source != 2 ||
                                (off >= 72 && !(off & 1) && state.bindings.image_bound(stage, (off - 72) / 2));
-            auto& sample = add_sample(dst);
-            if (bound && !prepare_texture(batch, state, sample, handle, flags, error, true)) { return false; }
+            if (bound) {
+                if (!prepare_texture_index(batch, state, dst.sample_index, handle, flags, error, true)) { return false; }
+            } else {
+                if (batch.desc_samples.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+                dst.sample_index = uint32_t(batch.desc_samples.size());
+                batch.desc_samples.emplace_back();
+            }
+            const auto& sample = batch.desc_samples[dst.sample_index];
             const auto& tic = sample.tic;
             if (entry.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
                 if (!prepare_texel(batch, dst, tic, flags, error)) { return false; }
@@ -672,16 +699,18 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (!batch.plan.write(span, error)) { return false; }
         }
     }
-    if (cached && batch.prep_cache.next_memo_id != UINT32_MAX) {
-        if (batch.memo_tex_spans.size() > UINT32_MAX) { throw std::bad_alloc(); }
+    if (cached && batch.prep_cache.next_memo_id != UINT32_MAX && batch.plan.writes.size() <= UINT32_MAX &&
+        batch.memo_tex_spans.size() <= UINT32_MAX && batch.stage_memo_keys.size() <= UINT32_MAX - words) {
+        cached->hash = hash;
+        cached->key_begin = uint32_t(batch.stage_memo_keys.size());
+        batch.stage_memo_keys.insert(batch.stage_memo_keys.end(), key.begin(), key.begin() + words);
         cached->epoch = batch.stage_memo_epoch;
         cached->key_words = uint8_t(words);
-        cached->writes = batch.plan.writes.size();
+        cached->writes = uint32_t(batch.plan.writes.size());
         cached->has_host_ubo = has_host_ubo;
         cached->tex_span_begin = uint32_t(rollback.begin);
         cached->tex_span_count = uint32_t(batch.memo_tex_spans.size() - rollback.begin);
         rollback.begin = batch.memo_tex_spans.size();
-        std::copy_n(key.begin(), words, cached->key.begin());
         cached->descriptors = pass.descriptors;
         cached->interface_key = pass.interface_key;
         cached->id = pass.memo_id = ++batch.prep_cache.next_memo_id;

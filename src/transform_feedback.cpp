@@ -73,9 +73,12 @@ bool Backend::prepare_feedback(Batch& batch, QueueState& candidate, Work& work, 
             const auto& vs = candidate.state.bindings.active_program[0];
             if (!stride && vs.program) {
                 const asagiri_vk::ShaderKey key{vs.program, vs.generation, 0, vs.set_ns};
-                auto shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error);
-                if (!shader) { return false; }
-                stride = shader->feedback_stride;
+                auto& slot = batch.program_slot(key);
+                if (!slot.shader) {
+                    slot.shader = shaders_.capture(key, callbacks_, user_, batch.shaders, error).get();
+                    if (!slot.shader) { return false; }
+                }
+                stride = slot.shader->feedback_stride;
             }
             control.words[0] = stride;
             control.dst = {op.address, kWord};

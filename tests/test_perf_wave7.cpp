@@ -324,16 +324,17 @@ struct PrepareTest {
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         // Find two draw bases in one set without assuming a particular hash value.
         auto& table = b.stage_memo[0];
-        check(table.size() == 1024, "two ways per set");
+        check(table.size() == 2048, "two ways per set");
         bool collided = false;
-        for (uint32_t base = 10; base < 524 && !collided; ++base) {
+        for (uint32_t base = 10; base < 1035 && !collided; ++base) {
             const auto fresh = issue(base);
             for (size_t i = 0; i < table.size(); i += 2) {
                 const auto& a = table[i];
                 const auto& other = table[i + 1];
                 if (!a.id || other.id != fresh) { continue; }
                 const auto prior = a.id;
-                check(issue(uint32_t(a.key[2] >> 32), true) == prior && issue(base, true) == fresh, "both ways resident");
+                const auto prior_base = uint32_t(b.stage_memo_keys[a.key_begin + 2] >> 32);
+                check(issue(prior_base, true) == prior && issue(base, true) == fresh, "both ways resident");
                 collided = true;
                 break;
             }

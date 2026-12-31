@@ -224,7 +224,7 @@ PreparedSampleCache::Entry& PreparedSampleCache::locate(Key key) {
     hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
     const auto mask = slots_.size() - 1;
     size_t i = (hash ^ (hash >> 31)) & mask;
-    while (slots_[i].valid && slots_[i].key != key) { i = (i + 1) & mask; }
+    while (slots_[i].epoch == epoch_ && slots_[i].key != key) { i = (i + 1) & mask; }
     return slots_[i];
 }
 
@@ -233,12 +233,15 @@ PreparedSampleCache::Entry& PreparedSampleCache::lookup(Key key) {
         std::vector<Entry> old(std::max<size_t>(16, 2 * slots_.size()));
         slots_.swap(old);
         for (auto& slot : old) {
-            if (slot.valid) { locate(slot.key) = std::move(slot); }
+            if (slot.epoch == epoch_) { locate(slot.key) = std::move(slot); }
         }
     }
     auto& slot = locate(key);
-    if (!slot.valid) {
+    if (slot.epoch != epoch_) {
         slot.key = key;
+        slot.epoch = epoch_;
+        slot.valid = false;
+        slot.sample_index = UINT32_MAX;
         ++used_;
     }
     return slot;
@@ -259,7 +262,15 @@ void Sample::classify(bool d24s8) {
 }
 
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
-                              std::string& error, bool storage, std::vector<Span>* out_spans) {
+                              std::string& error) {
+    uint32_t index;
+    if (!prepare_texture_index(batch, state, index, handle, flags, error)) { return false; }
+    sample = batch.desc_samples[index];
+    return true;
+}
+
+bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& out_index, uint32_t handle,
+                                    uint32_t flags, std::string& error, bool storage, std::vector<Span>* out_spans) {
     BatchTimer timer(batch.plan.profile != nullptr, batch.prof_texture_prepare_ticks);
     const auto& texture = state.bindings.texture_pool;
     const auto& sampler = state.bindings.sampler_pool;
@@ -278,26 +289,32 @@ bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, 
     if (cached.valid && cached.tex_gen == submit_tex_init_.generation() &&
         (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {
         cached.writes = writes;
-        sample = cached.sample;
+        out_index = cached.sample_index;
         remember_spans();
         return true;
     }
+    cached.valid = false;
     cached.tic = cached.tsc = cached.image = {};
+    Sample sample{};
     auto remember = [&] {
         sample.classify(memory_.d24s8_supported());
         cached.tex_gen = submit_tex_init_.generation();
-        cached.cache_id = batch.samples.issue_id();
-        sample.cache_id = sample.upload ? 0 : cached.cache_id;
-        cached.sample = sample;
-        cached.sample.cache_id = cached.cache_id;
-        // The first use owns the transfer. Later lookups only need the view.
-        cached.sample.upload.reset();
+        auto& samples = batch.desc_samples;
+        if (samples.size() > UINT32_MAX - (sample.upload ? 2u : 1u)) { throw std::bad_alloc(); }
+        out_index = uint32_t(samples.size());
+        // Only the first use owns the transfer. Share a separate immutable view thereafter.
+        if (sample.upload) {
+            samples.push_back(sample);
+            sample.upload.reset();
+        }
+        sample.cache_id = batch.samples.issue_id();
+        cached.sample_index = uint32_t(samples.size());
+        samples.push_back(std::move(sample));
         cached.writes = writes;
         cached.valid = true;
         remember_spans();
         return true;
     };
-    sample = {};
     sample.shader_type = sample.type = shader_view_type(flags);
     sample.shadow = flags & (1u << 19);
     sample.raw = flags & (1u << 24);

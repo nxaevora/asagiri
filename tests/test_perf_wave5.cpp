@@ -125,7 +125,7 @@ struct PrepareTest {
         };
         auto stage = [&](Work& work, unsigned index = 1) -> Stage& { return work.stages.view(b.stages)[index]; };
         auto& first = b.work.back();
-        check(!stage(first).memo_id && b.desc_samples.size() == 1 && b.desc_samples.front().upload &&
+        check(!stage(first).memo_id && b.desc_samples.size() == 2 && b.desc_samples.front().upload &&
               !b.desc_samples.front().cache_id,
               "upload must not enter memo");
         auto second = prepare();

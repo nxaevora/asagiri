@@ -67,21 +67,24 @@ public:
     struct Entry {
         Key key{};
         uint64_t tex_gen = 0;
-        uint32_t cache_id = 0;
-        Sample sample;
+        uint32_t epoch = 0, sample_index = UINT32_MAX;
         Span tic, tsc, image;
         size_t writes = 0;
         bool valid = false;
     };
     Entry& lookup(Key key);
+    uint32_t epoch() const noexcept { return epoch_; }
     uint32_t max_id() const noexcept { return next_id_; }
     uint32_t issue_id() noexcept { return next_id_ == UINT32_MAX ? 0 : ++next_id_; }
     void clear() noexcept {
-        std::fill(slots_.begin(), slots_.end(), Entry{});
         used_ = next_id_ = 0;
+        if (!++epoch_) {
+            for (auto& slot : slots_) { slot.epoch = 0; }
+            epoch_ = 1;
+        }
     }
 private:
-    uint32_t next_id_ = 0;
+    uint32_t next_id_ = 0, epoch_ = 1;
     std::vector<Entry> slots_;
     size_t used_ = 0;
     Entry& locate(Key key);
@@ -125,12 +128,14 @@ inline void split_dynamic_offset(VkDeviceSize raw, VkDeviceSize& base, uint32_t&
 struct Stage {
     Span dyn_cb[asagiri_vk::kMaxDynamicCb]{};
     uint32_t memo_id = 0;
-    asagiri_vk::ShaderRef shader;
+    // Batch::shaders owns the bases and their specialized interfaces until reset.
+    asagiri_vk::CachedShader* shader = nullptr;
     asagiri_vk::InterfaceKey interface_key;
     Slice<Descriptor> descriptors;
     Slice<Sample> table, shadows;
     StagingSlice texmap, funcs;
 };
+static_assert(std::is_trivially_destructible_v<Stage>);
 
 struct NamedTargetEntry {
     std::string name;
@@ -166,21 +171,21 @@ public:
 
 class DescriptorPoolArena;
 
-struct StageMemo {
-    uint32_t epoch = 0;
-    size_t writes = 0;
-    uint32_t tex_span_begin = 0, tex_span_count = 0;
-    uint8_t key_words = 0;
-    bool has_host_ubo = false;
+struct alignas(64) StageMemo {
     // Shader, dynamic mask, draw bases, SSBO revision, CB2, image generation, pools, packed handles and 31 bindings.
     using Key = std::array<uint64_t, 9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16)>;
     static_assert(9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16) <= Key{}.size());
     static_assert(Key{}.size() <= UINT8_MAX);
-    Key key{};
+    uint64_t hash = 0;
+    uint32_t epoch = 0, key_begin = 0, writes = 0;
+    uint32_t tex_span_begin = 0, tex_span_count = 0;
+    uint32_t id = 0;
     Slice<Descriptor> descriptors;
     asagiri_vk::InterfaceKey interface_key;
-    uint32_t id = 0;
+    uint8_t key_words = 0;
+    bool has_host_ubo = false;
 };
+static_assert(sizeof(StageMemo) <= 64);
 
 bool same_framebuffer(const asagiri_vk::FramebufferKey&, const asagiri_vk::FramebufferKey&);
 
@@ -192,13 +197,10 @@ struct PrepareCache {
         StagingSlice slice;
     } driver_cb;
     uint32_t next_memo_id = 0;
-    struct Program {
-        asagiri_vk::ProgramBinding binding{};
-        const asagiri_program_desc* desc = nullptr;
-        asagiri_vk::ShaderRef shader;
-        uint32_t cb2_rev = 0;
-        StagingSlice cb2;
-    } programs[asagiri_op::kMaxProgramStages];
+    struct Cb2Cache {
+        uint32_t rev = 0;
+        StagingSlice slice;
+    } cb2[asagiri_op::kMaxProgramStages];
     bool fb_has_any = false, fb_valid = false, fb_discard = false;
     uint64_t tex_gen = 0, fb_serial = 0;
     asagiri_vk::FramebufferKey fb_key{};
@@ -217,13 +219,38 @@ struct Batch {
                plan.hash_work.capacity() * sizeof(BufferPlan::HashPageWork) +
                plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
                (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
+               stage_memo_keys.capacity() * sizeof(uint64_t) +
                memo_tex_spans.capacity() * sizeof(Span) + work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
                descriptors.capacity() * sizeof(Descriptor) + desc_samples.capacity() * sizeof(Sample);
     }
     // Allocate each table on first use and keep it outside the per-batch reset.
     std::vector<StageMemo> stage_memo[2];
-    uint8_t stage_memo_rr[2][512]{};
+    std::vector<uint64_t> stage_memo_keys;
+    uint8_t stage_memo_rr[2][1024]{};
     uint32_t stage_memo_epoch = 1;
+    // These caches share the stage memo epoch. Their pointers expire at batch reset.
+    struct ProgramCacheSlot {
+        asagiri_vk::ShaderKey key;
+        uint32_t epoch = 0;
+        const asagiri_program_desc* desc = nullptr;
+        asagiri_vk::CachedShader* shader = nullptr;
+    };
+    std::array<ProgramCacheSlot, 64> program_cache{};
+    ProgramCacheSlot& program_slot(const asagiri_vk::ShaderKey& key) {
+        const uint64_t hash = (key.program ^ (key.generation << 32) ^ key.set_ns ^ (uint64_t(key.stage) << 16)) *
+                              0x9e3779b185ebca87ull;
+        auto& slot = program_cache[hash >> 58];
+        if (slot.epoch != stage_memo_epoch || slot.key != key) { slot = {key, stage_memo_epoch}; }
+        return slot;
+    }
+    struct UboPage {
+        uint64_t page = 0;
+        const uint8_t* host = nullptr;
+        size_t writes_checked = 0;
+        uint32_t epoch = 0;
+        bool clean_page = false;
+    };
+    std::array<UboPage, 32> ubo_page_cache{};
     std::vector<Span> memo_tex_spans;
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1, ssbo_bind_rev = 0;
@@ -238,7 +265,7 @@ struct Batch {
         const asagiri_objects::Payload* payload = nullptr;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kPinCacheSlots = 128;
+    static constexpr size_t kPinCacheSlots = 256;
     std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
     uint32_t pin_cache_epoch = 1;
     asagiri_objects::Snapshot objects;
@@ -480,6 +507,8 @@ private:
     void recycle_present(Image& image);
 
     const asagiri_objects::Payload* pin_payload(Batch&, asagiri_objects::Identity, std::string&);
+    bool capture_op(Batch&, const Op&, std::string&);
+    const uint8_t* handle_slice(Batch&, uint64_t addr, uint64_t len) const;
     static uint32_t feedback_stride(const asagiri_op::BindProgram&);
     bool prepare_feedback(Batch&, QueueState&, Work&, const asagiri_op::TransformFeedback&, std::string&);
     bool prepare_capture(Batch&, Work&, const State&, std::string&);
@@ -499,7 +528,10 @@ private:
     bool bind_texel(Batch&, Descriptor&, VkCommandBuffer, VkBufferView& out, std::string& error);
     bool bind_storage(Batch&, Descriptor&, uint32_t flags, VkCommandBuffer, std::string& error);
     bool prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
-                         std::string& error, bool storage = false, std::vector<Span>* out_spans = nullptr);
+                         std::string& error);
+    bool prepare_texture_index(Batch& batch, const State& state, uint32_t& out_index, uint32_t handle,
+                               uint32_t flags, std::string& error, bool storage = false,
+                               std::vector<Span>* out_spans = nullptr);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::span<const Image> attachments,
                    uint8_t& color_general_mask, std::string& error);

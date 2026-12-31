@@ -35,7 +35,8 @@ void control_reader() {
     State state{};
     Work w;
     auto& stage = w.stages.append(b.stages);
-    stage.shader = std::make_shared<asagiri_vk::CachedShader>();
+    asagiri_vk::CachedShader shader;
+    stage.shader = &shader;
     stage.shader->bindings.entries.push_back({0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 16, 0, 0});
     stage.descriptors.append(b.descriptors).device = {0x1004, 16};
     asagiri_op::Draw draw{};
@@ -226,7 +227,7 @@ struct PrepareTest {
         b.images.push_back(image);
         b.samplers.push_back(sampler);
         b.indexed_samples.emplace_back().upload = levels;
-        b.samples.lookup({}).sample.upload = levels;
+        b.desc_samples.emplace_back().upload = levels;
         b.upload_levels.emplace_back();
         b.plan.staged_pages.insert(4096);
         b.plan.staged_subpages.mark_gpu_written(4096, 1);
@@ -281,11 +282,11 @@ struct PrepareTest {
         asagiri_vk::update_queue_state(state, {asagiri_op::kNvnOpBindTexture, asagiri_op::BindTexture{0, 3, 123}});
         check(issue()[0].host.offset != first, "texture binding invalidates handle slice");
         uint32_t word;
-        std::memcpy(&word, b.prep_cache.programs[0].cb2.mapped + 14 * 4, sizeof(word));
+        std::memcpy(&word, b.prep_cache.cb2[0].slice.mapped + 14 * 4, sizeof(word));
         check(word == 123, "new handle bytes");
         backend.staging.discard_submission(1);
         b.reset();
-        check(!b.prep_cache.programs[0].shader && !b.prep_cache.programs[0].cb2.valid() &&
+        check(!b.program_slot({1, 1, 0, 0}).shader && !b.prep_cache.cb2[0].slice.valid() &&
               b.descriptors.empty() && b.objects.empty() && b.shaders.empty(), "drop stage memo");
     }
 };

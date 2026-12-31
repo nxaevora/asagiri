@@ -115,7 +115,7 @@ void Backend::apply_invalidations(const Batch& batch) {
 const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objects::Identity id, std::string& error) {
     const size_t idx = (((id.address * 0x9e3779b185ebca87ull) ^
                          (id.generation * 0xbf58476d1ce4e5b9ull) ^
-                         uint64_t(id.kind)) >> 57) & (Batch::kPinCacheSlots - 1);
+                         uint64_t(id.kind)) >> 56) & (Batch::kPinCacheSlots - 1);
     auto& slot = batch.pin_cache[idx];
     if (slot.epoch == batch.pin_cache_epoch && slot.payload && slot.id == id) {
         return slot.payload;
@@ -127,6 +127,73 @@ const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objec
     }
     if (payload) { slot = {id, payload, batch.pin_cache_epoch}; }
     return payload;
+}
+
+bool Backend::capture_op(Batch& batch, const Op& op, std::string& error) {
+    auto pin = [&](asagiri_object_kind kind, uint64_t address, uint64_t generation) {
+        return pin_payload(batch, {kind, address, generation}, error);
+    };
+    auto texture = [&](const Target& t) {
+        return !t.texture || pin(ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation);
+    };
+    switch (op.code) {
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool: {
+            const auto& pool = std::get<Pool>(op.value);
+            const auto* payload = pin(ASAGIRI_OBJECT_POOL, pool.pool, pool.generation);
+            if (!payload) { return false; }
+            const auto kind = op.code == kNvnOpSetTexturePool ? ASAGIRI_POOL_TEXTURE : ASAGIRI_POOL_SAMPLER;
+            return std::get<asagiri_pool_desc>(*payload).pool_kind == kind ||
+                   fail(error, "descriptor pool kind mismatch");
+        }
+        case kNvnOpSetRenderTargets: {
+            const auto& targets = std::get<asagiri_op::RenderTargets>(op.value);
+            for (uint32_t i = 0; i < targets.count; ++i) {
+                if (!texture(targets.color[i])) { return false; }
+            }
+            return texture(targets.depth);
+        }
+        case kNvnOpBindTexture: {
+            const auto& bind = std::get<BindTexture>(op.value);
+            return !bind.has_native || !bind.resolved || pin(ASAGIRI_OBJECT_TEXTURE, bind.texture, bind.generation);
+        }
+        case kNvnOpBindProgram: {
+            const auto& bind = std::get<BindProgram>(op.value);
+            if (!bind.program && !bind.program_mask) { return true; }
+            const auto* payload = pin(ASAGIRI_OBJECT_PROGRAM, bind.program, bind.generation);
+            if (!payload) { return false; }
+            const auto& desc = std::get<asagiri_program_desc>(*payload);
+            return (desc.set_ns == bind.set_ns && desc.stage_mask == bind.program_mask) ||
+                   fail(error, "recorded program revision or stage mask mismatch");
+        }
+        case kNvnOpClearTexture: return texture(std::get<ClearTexture>(op.value).target);
+        case kNvnOpCopyBufferTexture: return texture(std::get<CopyBufferTexture>(op.value).target);
+        case kNvnOpCopyTexture: {
+            const auto& copy = std::get<CopyTexture>(op.value);
+            return texture(copy.src) && texture(copy.dst);
+        }
+        case kNvnOpDownsample: {
+            const auto& down = std::get<Downsample>(op.value);
+            return texture(down.src) && texture(down.dst);
+        }
+        case kNvnOpSignalEvent: {
+            const auto& signal = std::get<SignalEvent>(op.value);
+            return pin(ASAGIRI_OBJECT_EVENT, signal.event, signal.generation);
+        }
+        case kNvnOpWaitEvent: {
+            const auto& wait = std::get<WaitEvent>(op.value);
+            return pin(ASAGIRI_OBJECT_EVENT, wait.event, wait.generation);
+        }
+        case kNvnOpFenceSync: {
+            const auto& fence = std::get<FenceSync>(op.value);
+            return pin(ASAGIRI_OBJECT_SYNC, fence.sync, fence.generation);
+        }
+        case kNvnOpWaitSync: {
+            const auto& wait = std::get<WaitSync>(op.value);
+            return pin(ASAGIRI_OBJECT_SYNC, wait.sync, wait.generation);
+        }
+        default: return true;
+    }
 }
 
 static BindBuffer compact_binding(const CompactOp& op) {
@@ -197,7 +264,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         return fail(error, "invalid color clear slot or mask");
     }
     if (no_work(state, op)) { return true; }
-    if (const char* reason = objects_->capture(op, callbacks_, user_, batch.objects)) { return fail(error, reason); }
+    if (!capture_op(batch, op, error)) { return false; }
     if (op.code == kNvnOpTransformFeedback) {
         return prepare_feedback(batch, candidate, add_work(), std::get<TransformFeedback>(op.value), error);
     }
@@ -410,9 +477,12 @@ void Batch::flush_profile_ticks() const {
 
 void Batch::reset() noexcept {
     prep_cache = {};
+    stage_memo_keys.clear();
     memo_tex_spans.clear();
     if (!++stage_memo_epoch) {
         for (auto& table : stage_memo) { table.clear(); }
+        program_cache.fill({});
+        ubo_page_cache.fill({});
         stage_memo_epoch = 1;
     }
     pipe_rev = 1;

@@ -384,8 +384,10 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         record_.access(batch, work, state, nullptr, *vk_, cb);
         VkPipeline pipeline{};
         auto& stage = work.stages.view(batch.stages).front();
-        if (!shaders_.specialize(stage.shader, stage.interface_key, error) ||
-            !shaders_.compute_pipeline(stage.shader, layout, pipeline, error)) { return false; }
+        ShaderRef shader = batch.shaders.at(stage.shader->key);
+        if (!shaders_.specialize(shader, stage.interface_key, error) ||
+            !shaders_.compute_pipeline(shader, layout, pipeline, error)) { return false; }
+        stage.shader = shader.get();
         bool read_only = false;
         uint8_t unused = 0;
         if (!bind_sets(batch, work, cb, layout, true, {}, read_only, {}, unused, error)) { return false; }
@@ -414,34 +416,36 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         // shader_get has no draw state. Match the interface to the consumed
         // attributes and the actual attachment slots, including holes in the MRT.
         for (auto& stage : work.stages.view(batch.stages)) {
-            auto& shader = stage.shader;
+            const auto* base = stage.shader;
+            const auto st = base->key.stage;
             auto key = stage.interface_key;
             auto classify = [&](uint32_t slot, VkFormat format) {
                 const auto type = numeric(format);
                 if (type != Numeric::Float) { key.integer |= 1u << slot; }
                 if (type == Numeric::Sint) { key.sign |= 1u << slot; }
             };
-            if (shader->key.stage == 0) {
+            if (st == 0) {
                 const auto& inputs = state.pipeline.vertex_layout;
                 for (uint32_t i = 0; i < inputs.attrib_count; ++i) {
                     const auto& attr = inputs.attribs[i];
-                    if (attr.enabled && (shader->bindings.header.in_mask & (1u << i))) {
+                    if (attr.enabled && (base->bindings.header.in_mask & (1u << i))) {
                         classify(i, vertex_format(attr.format_index));
                     }
                 }
-            } else if (shader->key.stage == 1) {
+            } else if (st == 1) {
                 key.dual_src = uses_dual_src_blend(state.pipeline, targets);
                 for (uint32_t i = 0; i < targets.color_count; ++i) { classify(i, targets.color[i].format); }
             }
-            auto& variant = memo.variants[shader->key.stage];
-            if (variant.base == shader.get() && variant.key == key) {
-                shader = variant.shader;
+            auto& variant = memo.variants[st];
+            if (variant.base == base && variant.key == key) {
+                shaders[st] = variant.shader;
             } else {
-                const auto* base = shader.get();
+                ShaderRef shader = batch.shaders.at(base->key);
                 if (!shaders_.specialize(shader, key, error)) { return false; }
                 variant = {base, key, shader};
+                shaders[st] = std::move(shader);
             }
-            shaders[shader->key.stage] = shader;
+            stage.shader = shaders[st].get();
         }
         // Resolve descriptors first. Each image transition or scratch copy closes an
         // open scope before recording commands. This also establishes depth_read_only.
