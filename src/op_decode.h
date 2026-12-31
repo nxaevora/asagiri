@@ -565,6 +565,14 @@ struct DecodedOp {
 inline constexpr uint32_t kNoWorkIndex = UINT32_MAX;
 struct DecodedStream;
 
+// Internal submission opcode. Native object tails have already been validated.
+inline constexpr uint16_t kBindBufferRun = UINT16_MAX;
+struct CompactBufferBind {
+    uint64_t addr, size;
+    uint8_t kind, stage, slot, pad;
+};
+static_assert(sizeof(CompactBufferBind) == 24);
+
 // Small values are inline. Larger values use word offsets so growing the arena
 // never invalidates a previously decoded list.
 struct alignas(8) CompactOp {
@@ -572,11 +580,13 @@ struct alignas(8) CompactOp {
     uint32_t work_index = kNoWorkIndex;
     uint16_t code = 0;
     uint16_t flags = 0;
+    struct BindBufferRun { uint32_t first, count; };
     struct Ref { uint32_t word, bytes; };
     static constexpr uint16_t kBindingOnly = 2;
     struct ProgramInfo { ProgramBinding binding; uint32_t feedback_stride; };
     union {
         Ref arena;
+        BindBufferRun bind_run;
         ProgramInfo program_info;
         std::byte data[48];
     };
@@ -619,6 +629,7 @@ struct DecodedListRange {
 
 struct DecodedStream {
     std::vector<CompactOp> ops;
+    std::vector<CompactBufferBind> binds;
     std::vector<uint64_t> arena;
     std::vector<DecodedListRange> lists;
     DecodeResultCode status = DecodeResultCode::Ok;
@@ -626,6 +637,7 @@ struct DecodedStream {
     void reserve_bytes(size_t bytes, uint64_t* reallocs = nullptr);
     void clear() noexcept {
         ops.clear();
+        binds.clear();
         arena.clear();
         lists.clear();
         status = DecodeResultCode::Ok;

@@ -1136,6 +1136,7 @@ void asagiri_thread_main(asagiri* instance) {
         }
         auto& stream = snapshot.stream;
         const auto bytes = stream.ops.capacity() * sizeof(asagiri_op::CompactOp) +
+                           stream.binds.capacity() * sizeof(asagiri_op::CompactBufferBind) +
                            stream.arena.capacity() * sizeof(uint64_t) +
                            stream.lists.capacity() * sizeof(asagiri_op::DecodedListRange);
         stream.clear();

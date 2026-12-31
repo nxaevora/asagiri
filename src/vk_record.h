@@ -278,7 +278,8 @@ struct VkRecordState {
 };
 
 // Preflight and recording share the same logical state transitions.
-inline void apply_buffer(VkRecordState& state, const asagiri_op::BindBuffer& b) {
+template<class Binding = asagiri_op::BindBuffer>
+inline void apply_buffer(VkRecordState& state, const Binding& b) {
     const auto previous = state.bindings.vb_mask;
     state.bindings.set_buffer(b.kind, b.stage, b.slot, b.addr, b.size);
     state.dirty_mask |= kDirtyBuffers;

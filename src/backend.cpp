@@ -201,11 +201,7 @@ static BindBuffer compact_binding(const CompactOp& op) {
 #endif
 bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
                       const DecodedStream& stream, std::string& error) {
-    if (compact.code == kNvnOpBindBuffer) {
-        const auto b = compact_binding(compact);
-        if (b.kind == 3 && (b.stage || b.slot >= kMaxXfbStreams)) {
-            return fail(error, "invalid transform feedback buffer slot or stage");
-        }
+    auto bind = [&](const auto& b) {
         auto& state = candidate.state;
         if (b.kind <= 1) {
             state.dirty_mask |= kDirtyBuffers | kDirtyDescriptors;
@@ -216,6 +212,18 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         } else {
             apply_buffer(state, b);
         }
+    };
+    if (compact.code == kBindBufferRun) {
+        const auto [first, count] = compact.bind_run;
+        for (const auto& b : std::span(stream.binds).subspan(first, count)) { bind(b); }
+        return true;
+    }
+    if (compact.code == kNvnOpBindBuffer) {
+        const auto b = compact_binding(compact);
+        if (b.kind == 3 && (b.stage || b.slot >= kMaxXfbStreams)) {
+            return fail(error, "invalid transform feedback buffer slot or stage");
+        }
+        bind(b);
         return true;
     }
     if (compact.needs_expansion()) { return prepare_expanded(batch, candidate, compact, stream, error); }
@@ -313,6 +321,20 @@ const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, De
     PrepTimer timer(batch, batch.prof_state_ticks);
     auto ops = std::span(stream.ops).subspan(list.op_begin, list.op_count);
     for (auto& op : ops) {
+        if (batch.plan.profile) {
+            switch (op.code) {
+                case kBindBufferRun:
+                    ++batch.prof_bind_runs;
+                    batch.prof_run_binds += op.bind_run.count;
+                    batch.prof_prep_ops += op.bind_run.count - 1;
+                    break;
+                case kNvnOpBindState: ++batch.prof_bind_state; break;
+                case kNvnOpBindProgram: ++batch.prof_bind_program; break;
+                case kNvnOpBindTexture: ++batch.prof_bind_tex; break;
+                case kNvnOpBindVertexStream:
+                case kNvnOpBindVertexAttrib: ++batch.prof_bind_vertex; break;
+            }
+        }
         if (!prepare(batch, candidate, op, stream, error)) {
             if (batch.plan.profile) { batch.prof_prep_ops += &op - ops.data() + 1; }
             return &op;
@@ -623,6 +645,12 @@ void Batch::flush_profile_ticks() const {
     p.stage_indexed.fetch_add(prof_stage_indexed_ticks, std::memory_order_relaxed);
     p.draws.fetch_add(prof_draws, std::memory_order_relaxed);
     p.xfb_draws.fetch_add(prof_xfb_draws, std::memory_order_relaxed);
+    p.bind_runs.fetch_add(prof_bind_runs, std::memory_order_relaxed);
+    p.run_binds.fetch_add(prof_run_binds, std::memory_order_relaxed);
+    p.bind_state.fetch_add(prof_bind_state, std::memory_order_relaxed);
+    p.bind_program.fetch_add(prof_bind_program, std::memory_order_relaxed);
+    p.bind_tex.fetch_add(prof_bind_tex, std::memory_order_relaxed);
+    p.bind_vertex.fetch_add(prof_bind_vertex, std::memory_order_relaxed);
     p.prep_ops.fetch_add(prof_prep_ops, std::memory_order_relaxed);
     p.prep_expanded.fetch_add(prof_prep_expanded, std::memory_order_relaxed);
     p.prep_state.fetch_add(prof_state_ticks, std::memory_order_relaxed);
@@ -739,6 +767,7 @@ void Batch::reset() noexcept {
     prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
     prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
     prof_validate_ticks = prof_decode_reallocs = 0;
+    prof_bind_runs = prof_run_binds = prof_bind_state = prof_bind_program = prof_bind_tex = prof_bind_vertex = 0;
     prof_prep_ops = prof_prep_expanded = 0;
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
     prof_draws = prof_xfb_draws = 0;
@@ -831,6 +860,16 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
     } close{record_, *vk_, cb, batch.plan.profile};
     const VkRecordContext context{cb, vk_->commands};
     const InlineUpdate update{state, nullptr, error};
+    auto replay_bind = [&](const auto& b) {
+        // Only private replay can skip a redundant VB bind. Never
+        // clear an earlier dirty bit or hide a source/mask change.
+        if (b.kind == 2 && b.slot < kMaxVertexStreams) {
+            const auto& old = state.bindings.vb[b.slot];
+            if (old.addr == b.addr && old.size == b.size &&
+                bool(state.bindings.vb_mask & (1u << b.slot)) == bool(b.size)) { return; }
+        }
+        if (b.kind == 2 || b.kind == 3) { apply_buffer(state, b); }
+    };
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
         const auto index = compact.work_index;
         bool changed;
@@ -843,18 +882,12 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             case kNvnOpSetAlphaRef: update.apply(compact.copy_inline<AlphaRef>()); continue;
             case kNvnOpSetDepthRange: update.apply(compact.copy_inline<DepthRange>()); continue;
             case kNvnOpSetRaster: update.apply(compact.raster()); continue;
-            case kNvnOpBindBuffer: {
-                const auto b = compact_binding(compact);
-                // Only private replay can skip a redundant VB bind. Never
-                // clear an earlier dirty bit or hide a source/mask change.
-                if (b.kind == 2 && b.slot < kMaxVertexStreams) {
-                    const auto& old = state.bindings.vb[b.slot];
-                    if (old.addr == b.addr && old.size == b.size &&
-                        bool(state.bindings.vb_mask & (1u << b.slot)) == bool(b.size)) { continue; }
-                }
-                if (b.kind == 2 || b.kind == 3) { apply_buffer(state, b); }
+            case kBindBufferRun: {
+                const auto [first, count] = compact.bind_run;
+                for (const auto& b : std::span(stream.binds).subspan(first, count)) { replay_bind(b); }
                 continue;
             }
+            case kNvnOpBindBuffer: replay_bind(compact_binding(compact)); continue;
             // Only the submitter publishes queue state. Work already owns
             // the shaders and descriptor inputs for this private replay.
             case kNvnOpBindTexture:

@@ -1377,13 +1377,36 @@ void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
 
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
                                   uint64_t* reallocs, ProgramDecode programs) {
-    const size_t begin = out.ops.size(), first_word = out.arena.size();
+    const size_t begin = out.ops.size(), first_word = out.arena.size(), first_bind = out.binds.size();
     error.clear();
     try {
         if (data && length) { out.reserve_bytes(length, reallocs); }
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             static_assert(std::is_trivially_copyable_v<T>);
+            if constexpr (std::is_same_v<T, BindBuffer>) {
+                if (programs == ProgramDecode::Submission && raw >= kLegacyBindBufferBytes) {
+                    const auto kind = read_u32(p), stage = read_u32(p + 4), slot = read_u32(p + 8);
+                    // Leave refused XFB binds standalone for prepare's first-error offset.
+                    if (kind <= 3 && stage <= UINT8_MAX && slot <= UINT8_MAX &&
+                        (kind != 3 || (!stage && slot < kMaxXfbStreams))) {
+                        NativeView object;
+                        if (!require_legacy(raw, kLegacyBindBufferBytes, err) ||
+                            (native && !check_bind_object(p, raw, native, object, err))) { return false; }
+                        if (out.binds.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+                        if (out.ops.size() == begin || out.ops.back().code != kBindBufferRun) {
+                            if (out.ops.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+                            if (reallocs && out.ops.size() == out.ops.capacity()) { ++*reallocs; }
+                            out.ops.emplace_back(kBindBufferRun, offset).bind_run = {uint32_t(out.binds.size()), 0};
+                        }
+                        if (reallocs && out.binds.size() == out.binds.capacity()) { ++*reallocs; }
+                        out.binds.push_back({read_u64(p + 16), read_u64(p + 24),
+                                             uint8_t(kind), uint8_t(stage), uint8_t(slot), 0});
+                        ++out.ops.back().bind_run.count;
+                        return true;
+                    }
+                }
+            }
             if (out.ops.size() >= UINT32_MAX) { throw std::bad_alloc(); }
             if (out.ops.size() == out.ops.capacity() && reallocs) { ++*reallocs; }
             auto& op = out.ops.emplace_back(static_cast<uint16_t>(code), offset);
@@ -1502,6 +1525,7 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     } catch (const std::bad_alloc&) {
         out.status = DecodeResultCode::OutOfMemory;
     }
+    out.binds.resize(first_bind);
     out.ops.resize(begin);
     out.arena.resize(first_word);
     return false;
