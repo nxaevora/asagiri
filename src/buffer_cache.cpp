@@ -570,6 +570,14 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         error = "invalid device buffer span";
         return false;
     }
+    const auto end = span.address + span.size;
+    const auto page = span.address / kPage;
+    const bool single = !plan.has_large_write && span.size <= kPage && page == (end - 1) / kPage;
+    auto& cached = plan.last_staged_page[(page ^ (page >> 5)) & 7];
+    if (single && cached.page == page && cached.write_rev == plan.writes.size()) {
+        if (plan.profile) { ++plan.span_hits; }
+        return true;
+    }
     const auto hash = (span.address * 0x9e3779b185ebca87ull) ^ (span.size * 0xbf58476d1ce4e5b9ull);
     const size_t span_idx = hash >> (64 - std::countr_zero(BufferPlan::kStagedSpanSets));
     auto& ways = plan.staged_spans[span_idx];
@@ -585,19 +593,23 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         victim = i;
         break;
     }
-    auto remember = [&] {
+    const auto page_start = span.address & ~(kPage - 1);
+    const auto page_end = PageRunSet::page_end(end);
+    auto remember = [&](bool covered) {
+        // Only a whole CPU page implies a valid backing for every contained span.
+        if (single && (covered || plan.staged_pages.contains_range(page_start, page_end)) &&
+            !plan.owned.overlaps_gpu_written(page_start, kPage)) {
+            cached = {page, plan.writes.size()};
+        }
         ways[victim] = {span.address, span.size, plan.batch_writes_rev, plan.staged_spans_epoch};
         victim ^= 1;
     };
-    const auto end = span.address + span.size;
-    const auto page_start = span.address & ~(kPage - 1);
-    const auto page_end = PageRunSet::page_end(end);
     // Coalesced staged pages can straddle independently allocated buffers.
     // Request a common backing before accepting such a hit.
     const bool same_region = (span.address & ~kMask) == ((end - 1) & ~kMask);
     if (!same_region && !plan.request(span, error)) { return false; }
     if (!plan.staged_pages.empty() && plan.staged_pages.contains_range(page_start, page_end)) {
-        remember();
+        remember(true);
         return true;
     }
     if (same_region && !plan.request(span, error)) { return false; }
@@ -608,7 +620,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     auto next = std::lower_bound(entries.begin(), entries.end(), span.address,
                                  [](auto e, uint64_t at) { return e.end <= at; });
     if (next != entries.end() && next->start <= span.address && next->end >= end) {
-        remember();
+        remember(false);
         return true;
     }
     bool has_data = false;
@@ -822,7 +834,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     }
     if (!copy_until(end)) { return false; }
     if (!has_data) { warn_unmapped(span, role, callbacks, user); }
-    remember();
+    remember(false);
     return true;
 }
 
@@ -884,7 +896,7 @@ void BufferCache::hash_worker() {
     }
 }
 
-void BufferCache::drain_hash_workers(bool discard) noexcept {
+void BufferCache::drain_hash_workers(bool discard, uint64_t* wait_ticks) noexcept {
     if (workers_.empty()) { return; }
     std::unique_lock lock(hash_mutex_);
     while (!discard && next_chunk_ < pending_chunks_.size()) {
@@ -895,7 +907,11 @@ void BufferCache::drain_hash_workers(bool discard) noexcept {
     }
     pending_chunks_.clear();
     next_chunk_ = 0;
-    hash_done_.wait(lock, [&] { return active_workers_ == 0; });
+    if (active_workers_) {
+        const auto start = wait_ticks ? Profile::fast_now() : 0;
+        hash_done_.wait(lock, [&] { return active_workers_ == 0; });
+        if (wait_ticks) { *wait_ticks += Profile::fast_now() - start; }
+    }
 }
 
 static bool padded_changed(const PaddedSlot& slot, uint32_t size, asagiri_mem::Digest128 digest) {
@@ -918,6 +934,13 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     BatchTimer stage_timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
     BatchTimer wait_timer(plan.profile != nullptr, plan.prof_hash_wait_ticks);
 
+    // The queue borrows chunk storage. Discard and wait on all early exits,
+    // including allocation exceptions when appending a padded upload.
+    struct DiscardOnFailure {
+        BufferCache* cache;
+        ~DiscardOnFailure() { if (cache) { cache->drain_hash_workers(true); } }
+    } pending{this};
+
     // Full chunks were already published by defer_pages. A partial tail
     // can run in parallel with the submitter once its length is final.
     constexpr uint32_t kMinTail = 16;
@@ -927,13 +950,30 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     }
     // Guest mappings live through prepare. Hash the small spans on this
     // thread while workers finish the published whole-page chunks.
-    for (auto& s : plan.deferred_subpages) {
-        if (s.reusable) { s.computed = asagiri_mem::hash_bytes_128(s.host, s.length); }
+    const bool profile = plan.profile != nullptr;
+    if (!plan.deferred_subpages.empty()) {
+        BatchTimer timer(profile, plan.prof_fin_subpage_ticks);
+        for (auto& s : plan.deferred_subpages) {
+            if (s.reusable) { s.computed = asagiri_mem::hash_bytes_128(s.host, s.length); }
+        }
     }
-    for (auto& p : plan.deferred_padded) {
-        p.computed = asagiri_mem::hash_bytes_128(p.host, p.size);
-        p.changed = padded_changed(padded_slots_[p.slot_id], p.size, p.computed);
+    if (!plan.deferred_padded.empty()) {
+        // Workers only read guest bytes and write their own page hashes.
+        // Stage changed prefixes here, without publishing slot digests.
+        const auto before = plan.prof_fin_pad_copy_ticks;
+        BatchTimer timer(profile, plan.prof_fin_pad_hash_ticks);
+        for (auto& p : plan.deferred_padded) {
+            p.computed = asagiri_mem::hash_bytes_128(p.host, p.size);
+            p.changed = padded_changed(padded_slots_[p.slot_id], p.size, p.computed);
+            if (p.changed) {
+                BatchTimer copy(profile, plan.prof_fin_pad_copy_ticks);
+                if (!copy_padded(*staging_, plan, p.slot_id, p.host, p.size, p.computed, error)) { return false; }
+            }
+        }
+        timer.finish(plan.prof_fin_pad_copy_ticks - before);
     }
+    const auto waited = plan.prof_fin_drain_wait_ticks;
+    BatchTimer drain(profile && plan.hash_chunk_count, plan.prof_fin_drain_work_ticks);
     if (max_threads_ == 1) {
         for (size_t i = 0; i < plan.hash_chunk_count; ++i) {
             auto& chunk = *plan.hash_chunks[i];
@@ -942,16 +982,12 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     } else if (plan.hash_chunk_count) {
         auto& tail = *plan.hash_chunks[plan.hash_chunk_count - 1];
         if (tail.count < kMinTail) { asagiri_mem::hash_pages_128(tail.pages.data(), tail.count); }
-        drain_hash_workers(false);
+        drain_hash_workers(false, profile ? &plan.prof_fin_drain_wait_ticks : nullptr);
     }
-    // Each deferred slot is pinned to this serial. Only the submitter
-    // accesses the logical table, and no digest changes until publication.
-    for (const auto& p : plan.deferred_padded) {
-        if (p.changed && !copy_padded(*staging_, plan, p.slot_id, p.host, p.size, p.computed, error)) {
-            return false;
-        }
-    }
+    pending.cache = nullptr;
+    drain.finish(plan.prof_fin_drain_wait_ticks - waited);
     if (!plan.hash_page_total && plan.deferred_subpages.empty()) { return true; }
+    BatchTimer lookup_copy(profile, plan.prof_fin_lookup_copy_ticks);
     // Consult the live digest table after the workers finish, so invalidations
     // during preparation are visible even for the first published chunk.
     {
@@ -963,12 +999,17 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
                 auto& page = chunk.pages[i];
                 const auto* prev = digests_.find(page.gva);
                 page.changed = !prev || *prev != page.computed;
+                if (profile && page.changed) { ++(prev ? plan.prof_digest_changed : plan.prof_digest_absent); }
             }
         }
         for (auto& s : plan.deferred_subpages) {
-            if (!s.check_cache) { continue; }
+            if (!s.check_cache) {
+                if (profile) { ++plan.prof_digest_forced; }
+                continue;
+            }
             const auto* prev = subpage_digests_.find(s.address, s.length);
             s.hit = prev && *prev == s.computed;
+            if (profile && !s.hit) { ++(prev ? plan.prof_digest_changed : plan.prof_digest_absent); }
         }
     }
     if (plan.profile) { plan.hash_bytes += plan.hash_page_total * kPage; }

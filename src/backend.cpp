@@ -617,6 +617,17 @@ void Batch::flush_profile_ticks() const {
     p.buf_find.fetch_add(plan.prof_buf_find_ticks, std::memory_order_relaxed);
     p.buf_subpage.fetch_add(plan.prof_buf_subpage_ticks, std::memory_order_relaxed);
     p.buf_defer.fetch_add(plan.prof_buf_defer_ticks, std::memory_order_relaxed);
+    p.fin_pad_hash.fetch_add(plan.prof_fin_pad_hash_ticks, std::memory_order_relaxed);
+    p.fin_pad_copy.fetch_add(plan.prof_fin_pad_copy_ticks, std::memory_order_relaxed);
+    p.fin_subpage.fetch_add(plan.prof_fin_subpage_ticks, std::memory_order_relaxed);
+    p.fin_drain_work.fetch_add(plan.prof_fin_drain_work_ticks, std::memory_order_relaxed);
+    p.fin_drain_wait.fetch_add(plan.prof_fin_drain_wait_ticks, std::memory_order_relaxed);
+    p.fin_lookup_copy.fetch_add(plan.prof_fin_lookup_copy_ticks, std::memory_order_relaxed);
+    p.padded_unaligned.fetch_add(plan.prof_padded_unaligned, std::memory_order_relaxed);
+    p.padded_short.fetch_add(plan.prof_padded_short, std::memory_order_relaxed);
+    p.digest_absent.fetch_add(plan.prof_digest_absent, std::memory_order_relaxed);
+    p.digest_changed.fetch_add(plan.prof_digest_changed, std::memory_order_relaxed);
+    p.digest_forced.fetch_add(plan.prof_digest_forced, std::memory_order_relaxed);
     p.hash_wait.fetch_add(plan.prof_hash_wait_ticks, std::memory_order_relaxed);
 }
 

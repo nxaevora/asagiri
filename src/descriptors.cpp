@@ -406,6 +406,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
     };
     auto padded = [&](Span span, uint32_t& slot, uint32_t& epoch) {
+        // Dynamic and static paths (including memo replay) only reach here
+        // for an unaligned address or a span shorter than the shader reads.
+        if (batch.plan.profile) {
+            ++((span.address & 255) ? batch.plan.prof_padded_unaligned : batch.plan.prof_padded_short);
+        }
         return buffers.stage_padded_ubo(batch.plan, span, "UBO", callbacks_, user_, slot, epoch, error);
     };
     uint32_t dynamic_mask = 0, static_mask = meta.static_ubo_mask;

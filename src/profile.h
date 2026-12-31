@@ -27,6 +27,8 @@ struct Profile {
     alignas(64) Counter decode{};
     Counter prep_total{}, prep_stage{}, stage_ubo{}, stage_ssbo{}, buffer_stage{}, texture_prepare{}, hash_wait{};
     Counter buf_find{}, buf_subpage{}, buf_defer{};
+    Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
+    Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
@@ -105,7 +107,7 @@ struct Profile {
         // them. Subtract only the exact buffer time nested in prepare_stage.
         const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
         const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us - external_buffer_us);
-        char line[2048];
+        char line[2560];
         std::snprintf(line, sizeof(line),
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
                       "record_us=%.1f rb_wait_us=%.1f rb_copy_us=%.1f rb_calls=%.1f rb_entries=%.1f rb_kb=%.1f rb_inline=%.1f "
@@ -121,7 +123,10 @@ struct Profile {
                       "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                       "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
                       "m_short_kb=%.1f m_clears=%.1f padded_up_kb=%.1f padded_slots=%llu "
-                      "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f last_stage_hits=%.1f",
+                      "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f last_stage_hits=%.1f "
+                      "fin_pad_hash_us=%.1f fin_pad_copy_us=%.1f fin_subpage_us=%.1f "
+                      "fin_drain_work_us=%.1f fin_drain_wait_us=%.1f fin_lookup_copy_us=%.1f "
+                      "padded_unaligned=%.1f padded_short=%.1f digest_absent=%.1f digest_changed=%.1f digest_forced=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -139,7 +144,10 @@ struct Profile {
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears), average(padded_upload_bytes) / 1024,
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),
-                      micros(buf_find), micros(buf_subpage), micros(buf_defer), average(last_stage_hits));
+                      micros(buf_find), micros(buf_subpage), micros(buf_defer), average(last_stage_hits),
+                      micros(fin_pad_hash), micros(fin_pad_copy), micros(fin_subpage), micros(fin_drain_work),
+                      micros(fin_drain_wait), micros(fin_lookup_copy), average(padded_unaligned), average(padded_short),
+                      average(digest_absent), average(digest_changed), average(digest_forced));
         frames = 0;
         start = now;
         start_fast = now_fast;

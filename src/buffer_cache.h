@@ -221,6 +221,12 @@ struct BufferPlan {
     uint64_t padded_upload_bytes = 0;
     uint32_t padded_slots = 0;
 
+    struct StagedPageCacheEntry {
+        uint64_t page = UINT64_MAX;
+        size_t write_rev = 0;
+    };
+    std::array<StagedPageCacheEntry, 8> last_staged_page{};
+
     struct StagedSpanSlot {
         uint64_t address = 0;
         uint64_t size = 0;
@@ -256,13 +262,17 @@ struct BufferPlan {
         bool changed = false;
     };
     struct HashChunk {
-        static constexpr size_t kCap = 128;
+        static constexpr size_t kCap = 64;
         std::array<HashPageWork, kCap> pages;
         uint32_t count = 0;
     };
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
     uint64_t prof_buf_find_ticks = 0, prof_buf_subpage_ticks = 0, prof_buf_defer_ticks = 0;
+    uint64_t prof_fin_pad_hash_ticks = 0, prof_fin_pad_copy_ticks = 0, prof_fin_subpage_ticks = 0;
+    uint64_t prof_fin_drain_work_ticks = 0, prof_fin_drain_wait_ticks = 0, prof_fin_lookup_copy_ticks = 0;
+    uint64_t prof_padded_unaligned = 0, prof_padded_short = 0;
+    uint64_t prof_digest_absent = 0, prof_digest_changed = 0, prof_digest_forced = 0;
     std::vector<uint64_t> erased_pages;
     std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
@@ -309,6 +319,11 @@ struct BufferPlan {
         padded_upload_bytes = padded_slots = 0;
         prof_buffer_stage_ticks = prof_hash_wait_ticks = prof_subpage_uploads = 0;
         prof_buf_find_ticks = prof_buf_subpage_ticks = prof_buf_defer_ticks = 0;
+        prof_fin_pad_hash_ticks = prof_fin_pad_copy_ticks = prof_fin_subpage_ticks = 0;
+        prof_fin_drain_work_ticks = prof_fin_drain_wait_ticks = prof_fin_lookup_copy_ticks = 0;
+        prof_padded_unaligned = prof_padded_short = 0;
+        prof_digest_absent = prof_digest_changed = prof_digest_forced = 0;
+        last_staged_page.fill({});
         if (++staged_spans_epoch == 0) {
             for (auto& set : staged_spans) { set[0].epoch = set[1].epoch = 0; }
             staged_spans_epoch = 1;
@@ -426,7 +441,7 @@ private:
     bool stopping_ = false;
     void hash_worker();
     void queue_chunk(HashChunk& chunk);
-    void drain_hash_workers(bool discard) noexcept;
+    void drain_hash_workers(bool discard, uint64_t* wait_ticks = nullptr) noexcept;
     void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
 
     // Single submitter. Only the write-watch path touches this scratch.

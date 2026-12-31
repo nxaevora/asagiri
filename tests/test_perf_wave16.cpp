@@ -362,7 +362,7 @@ void check(bool ok, const char* why) {
 void parity(Fixture& f, unsigned threads) {
     constexpr uint64_t base = 0x800000, page = 4096, small = 0xa00000;
     constexpr auto cap = BufferPlan::HashChunk::kCap;
-    static_assert(cap == 128 && BufferPlan::kStagedSpanSets == 2048);
+    static_assert(cap == 64 && BufferPlan::kStagedSpanSets == 2048);
     DeviceMemoryAllocator memory;
     auto& vk = f.ctx.vk.loader;
     memory.init(f.ctx.device, &vk, f.host_type, false);
@@ -382,7 +382,7 @@ void parity(Fixture& f, unsigned threads) {
     neighbors.assign(page, 0x34);
     uint64_t serial = 0;
 
-    for (unsigned n : {1, 15, 16, 127, 128, 129, 143, 144, 256, 300}) {
+    for (unsigned n : {1, 15, 16, 63, 64, 65, 79, 80, 127, 128, 129, 143, 144, 256, 300}) {
         for (size_t i = 0; i < n * page; ++i) { bytes[i] = uint8_t(i * 97 + i / page + n); }
         cache.erase_digests(base, n * page);
         for (unsigned pass = 0; pass < 3; ++pass) {
