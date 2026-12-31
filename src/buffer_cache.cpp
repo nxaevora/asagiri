@@ -1053,6 +1053,139 @@ void BufferCache::commit_writes(const BufferPlan& plan) noexcept {
     reset_prepare_locked(false);
 }
 
+namespace {
+constexpr uint32_t kLookupMask = 2 * kMaxPaddedSlots - 1;
+static_assert(std::has_single_bit(kMaxPaddedSlots));
+
+uint32_t padded_home(uint64_t address, uint32_t size) noexcept {
+    return ((address ^ std::rotl(uint64_t(size), 31)) * 0x9e3779b185ebca87ull) >>
+           (64 - std::countr_one(kLookupMask));
+}
+} // namespace
+
+uint32_t BufferCache::padded_find(uint64_t address, uint32_t size) const noexcept {
+    auto i = padded_home(address, size);
+    while (padded_lookup_[i] != UINT32_MAX) {
+        const auto& slot = padded_slots_[padded_lookup_[i]];
+        if (slot.address == address && slot.size == size) { break; }
+        i = (i + 1) & kLookupMask;
+    }
+    return i;
+}
+
+void BufferCache::padded_erase(const PaddedSlot& slot) noexcept {
+    auto hole = padded_find(slot.address, slot.size);
+    for (auto i = (hole + 1) & kLookupMask; padded_lookup_[i] != UINT32_MAX; i = (i + 1) & kLookupMask) {
+        const auto& other = padded_slots_[padded_lookup_[i]];
+        const auto home = padded_home(other.address, other.size);
+        if (((hole - home) & kLookupMask) < ((i - home) & kLookupMask)) {
+            padded_lookup_[hole] = padded_lookup_[i];
+            hole = i;
+        }
+    }
+    padded_lookup_[hole] = UINT32_MAX;
+}
+
+bool BufferCache::stage_padded_ubo(BufferPlan& plan, Span span, const char* role,
+                                   const asagiri_callbacks& callbacks, void* user,
+                                   uint32_t& out_slot, uint32_t& out_epoch, std::string& error) {
+    out_slot = UINT32_MAX;
+    out_epoch = 0;
+    if (!vk_ || !vk_->createBuffer) { return true; }
+    if (!span.valid() || span.size > kPaddedSlotBytes || !callbacks.memory_find) {
+        error = "invalid guest uniform buffer";
+        return false;
+    }
+    const auto size = uint32_t(span.size);
+    auto index = padded_find(span.address, size);
+    uint32_t id = padded_lookup_[index];
+    const bool assign = id == UINT32_MAX;
+    if (assign) {
+        id = padded_used_;
+        if (id == kMaxPaddedSlots) {
+            id = padded_clock_;
+            while (padded_slots_[id].staged_serial == plan.serial) {
+                id = (id + 1) % kMaxPaddedSlots;
+                if (id == padded_clock_) { return true; } // Every slot is live in this batch.
+            }
+        }
+    }
+    auto& slot = padded_slots_[id];
+    if (assign || slot.staged_serial != plan.serial) {
+        const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, span.address, size));
+        if (!bytes) {
+            bool mapped;
+            if (!asagiri_mem::copy_from_guest(callbacks, user, span.address, padded_copy_buf_, size, &mapped)) {
+                error = "invalid guest uniform buffer";
+                return false;
+            }
+            if (!mapped) { warn_unmapped(span, role, callbacks, user); }
+            bytes = padded_copy_buf_;
+        }
+        const auto digest = asagiri_mem::hash_bytes_128(bytes, size);
+        if (assign || !slot.committed_valid || slot.committed_size != size || slot.committed_digest != digest) {
+            // Finish all fallible work before publishing the slot or removing a victim.
+            StagingSlice slice;
+            if (!staging_->allocate(plan.serial, size, 4, slice, error)) { return false; }
+            std::memcpy(slice.mapped, bytes, size);
+            plan.padded_uploads.push_back({id, slice, size});
+            plan.padded_commits.push_back({id, digest, size});
+            plan.padded_rollbacks.push_back({id, padded_clock_, slot, id == padded_used_});
+            if (assign) {
+                if (id == padded_used_) {
+                    ++padded_used_;
+                    slot.epoch = 1;
+                } else {
+                    padded_erase(slot);
+                    index = padded_find(span.address, size);
+                    padded_clock_ = (id + 1) % kMaxPaddedSlots;
+                    if (++slot.epoch == 0) { ++slot.epoch; }
+                }
+                slot.address = span.address;
+                slot.size = size;
+                slot.committed_valid = false;
+                padded_lookup_[index] = id;
+            }
+            if (plan.profile) { plan.padded_upload_bytes += size; }
+        }
+        slot.staged_serial = plan.serial;
+    }
+    out_slot = id;
+    out_epoch = slot.epoch;
+    plan.uses_padded_ubo = true;
+    plan.padded_slots = padded_used_;
+    return true;
+}
+
+void BufferCache::commit_padded_ubos(const BufferPlan& plan) noexcept {
+    for (const auto& c : plan.padded_commits) {
+        auto& slot = padded_slots_[c.slot_id];
+        slot.committed_digest = c.digest;
+        slot.committed_size = c.size;
+        slot.committed_valid = true;
+    }
+}
+
+void BufferCache::rollback_padded_ubos(const BufferPlan& plan) noexcept {
+    for (auto it = plan.padded_rollbacks.rbegin(); it != plan.padded_rollbacks.rend(); ++it) {
+        auto& slot = padded_slots_[it->slot_id];
+        padded_erase(slot);
+        slot = it->previous;
+        padded_clock_ = it->prev_clock;
+        if (it->was_new_slot) { --padded_used_; }
+        else { padded_lookup_[padded_find(slot.address, slot.size)] = it->slot_id; }
+    }
+}
+
+bool BufferCache::resolve_padded(uint32_t slot_id, VkBuffer& buffer, uint32_t& offset) const {
+    if (slot_id >= kMaxPaddedSlots) { return false; }
+    const auto& slab = padded_slabs_[slot_id / kPaddedSlotsPerSlab];
+    if (!slab) { return false; }
+    buffer = slab->buffer;
+    offset = (slot_id % kPaddedSlotsPerSlab) * kPaddedSlotBytes;
+    return true;
+}
+
 Buffer BufferCache::create(uint64_t start, uint64_t end, std::string& error) {
     auto result = std::make_shared<DeviceBuffer>();
     result->device = device_;
@@ -1113,7 +1246,7 @@ const DeviceBuffer* BufferCache::resolve_raw(Span span) const {
 
 void BufferCache::flush_uploads(VkCommandBuffer cb) {
     if (pending_.empty()) { return; }
-    // Destinations are disjoint within this group. Source slices belong to the staging ring.
+    // Destinations are disjoint within this group. Sources are immutable constants or staged data.
     std::sort(pending_.begin(), pending_.end(), [](const PendingCopy& a, const PendingCopy& b) {
         return a.dst == b.dst ? std::less<VkBuffer>{}(a.src, b.src) : std::less<VkBuffer>{}(a.dst, b.dst);
     });
@@ -1139,11 +1272,11 @@ void BufferCache::flush_uploads(VkCommandBuffer cb) {
                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 }
 
-bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error) {
-    if (plan.requests.empty()) { return true; }
+bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error, VkBuffer zero_buffer) {
+    if (plan.requests.empty() && plan.padded_uploads.empty() && !plan.uses_padded_ubo) { return true; }
     pending_.clear();
     destinations_.clear();
-    bool synchronized = !plan.uploads.empty() || !plan.deferred_uploads.empty();
+    bool synchronized = !plan.uploads.empty() || !plan.deferred_uploads.empty() || !plan.padded_uploads.empty();
     if (synchronized) { memory_barrier(*vk_, cb); }
     for (const auto& [first, last] : plan.requests) {
         if (auto existing = resolve({first, last - first})) {
@@ -1210,6 +1343,30 @@ bool BufferCache::upload(BufferPlan& plan, VkCommandBuffer cb, std::string& erro
     }
     for (const auto& upload : plan.uploads) {
         if (!emit_upload(upload)) { return false; }
+    }
+    if (plan.uses_padded_ubo) {
+        for (const auto& slab : padded_slabs_) {
+            if (slab) { plan.pin(slab); }
+        }
+    }
+    for (const auto& u : plan.padded_uploads) {
+        auto& slab = padded_slabs_[u.slot_id / kPaddedSlotsPerSlab];
+        if (!slab) {
+            slab = create(0, VkDeviceSize(kPaddedSlotsPerSlab) * kPaddedSlotBytes, error);
+            if (!slab) { return false; }
+            plan.pin(slab);
+        }
+        const VkDeviceSize offset = (u.slot_id % kPaddedSlotsPerSlab) * kPaddedSlotBytes;
+        // The tail beyond the old prefix is already zero. The new prefix and
+        // any newly exposed tail are disjoint and share the final copy barrier.
+        const auto end = padded_zeroed_[u.slot_id] ? padded_dirty_bytes_[u.slot_id] : kPaddedSlotBytes;
+        if (u.valid_size < end) {
+            if (!zero_buffer) { error = "missing uniform zero buffer"; return false; }
+            pending_.push_back({zero_buffer, slab->buffer, {0, offset + u.valid_size, end - u.valid_size}});
+        }
+        padded_zeroed_[u.slot_id] = true;
+        padded_dirty_bytes_[u.slot_id] = u.valid_size;
+        pending_.push_back({u.source.buffer, slab->buffer, {u.source.offset, offset, u.valid_size}});
     }
     flush_uploads(cb);
     return true;

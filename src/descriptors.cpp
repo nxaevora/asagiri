@@ -13,6 +13,7 @@ namespace asagiri_res {
 void SlotStageSetCache::clear_lookup(uint64_t dgen, uint64_t tgen) {
     // Previously bound sets can still be in use in this command buffer.
     buckets.clear();
+    extra_ways.clear();
     destroy_gen = dgen;
     tex_gen = tgen;
     pending_reset = true;
@@ -404,6 +405,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
     };
+    auto padded = [&](Span span, uint32_t& slot, uint32_t& epoch) {
+        return buffers.stage_padded_ubo(batch.plan, span, "UBO", callbacks_, user_, slot, epoch, error);
+    };
     uint32_t dynamic_mask = 0, static_mask = meta.static_ubo_mask;
     for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
@@ -412,9 +416,22 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             span.size = std::min<uint64_t>(span.size, meta.dyn_cb_bytes[d]);
             pass.dyn_cb[d] = span;
             dynamic_mask |= 1u << d;
-        } else {
-            static_mask |= 1u << (e.source_bank - 3);
+            continue;
         }
+        if (span.valid()) {
+            span.size = std::min<uint64_t>(span.size, meta.dyn_cb_bytes[d]);
+            if (!batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
+                uint32_t slot, epoch;
+                if (!padded(span, slot, epoch)) { return false; }
+                if (slot != UINT32_MAX) {
+                    pass.dyn_cb[d] = {slot, 0};
+                    pass.dyn_padded_mask |= uint8_t(1u << d);
+                    dynamic_mask |= 1u << d;
+                    continue;
+                }
+            }
+        }
+        static_mask |= 1u << (e.source_bank - 3);
     }
     // The shader fixes the number and order of the referenced slots. Compare
     // the complete packed key on a hit, including both halves of each binding.
@@ -450,8 +467,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         return buffers.stage(batch.plan, span, "SSBO", callbacks_, user_, error);
     };
     auto dynamic = [&](size_t i) {
-        const auto d = meta.dynamic_cb_slot[i];
-        return d != UINT8_MAX && pass.dyn_cb[d].valid();
+        return pass.dynamic(meta.dynamic_cb_slot[i]);
     };
     if (eligible) {
         const auto& b = state.bindings;
@@ -552,6 +568,19 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             hit = cached->tex_gen == submit_tex_init_.generation() &&
                   cached->object_notify_gen == batch.object_notify_gen && cached->samples_gen == persist_samples_.gen() &&
                   cached->bank1 == bank_span(1).address && (!meta.uses_bank0 || no_gfx_ssbos(state.bindings));
+            // Static descriptors embed a slot offset. Re-stage the guest bytes
+            // and reject an old template even if its slot ID has been recycled.
+            const auto padded_refs = std::span(persist_memo_padded_refs_).subspan(cached->padded_begin,
+                                                                                cached->padded_count);
+            for (const auto& ref : padded_refs) {
+                if (!hit || batch.plan.owned.overlaps_gpu_written(ref.span.address, ref.span.size)) {
+                    hit = false;
+                    break;
+                }
+                uint32_t slot, epoch;
+                if (!padded(ref.span, slot, epoch)) { return false; }
+                hit = slot == ref.slot_id && epoch == ref.epoch;
+            }
             const auto tpl = cached->template_descriptors.view(persist_memo_descs_);
             const auto refs = std::span(persist_memo_sample_refs_).subspan(cached->sample_begin, cached->sample_count);
             for (const auto& ref : refs) {
@@ -571,6 +600,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 }
                 for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
                     if (pass.dyn_cb[d].valid()) { dst[meta.dyn_cb_entries[d]].device = pass.dyn_cb[d]; }
+                    else if (pass.dyn_padded_mask & (1u << d)) { dst[meta.dyn_cb_entries[d]].device = {}; }
                 }
                 if (cached->static_dev_overflow) {
                     for (size_t i = 0; i < tpl.size(); ++i) {
@@ -650,6 +680,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     uint8_t pre_tex_idx = 0;
     bool has_host_ubo = false;
+    // CB1 and CB3..17 each have at most one descriptor in a shader.
+    PaddedRef padded_refs[16];
+    uint8_t padded_count = 0;
     StagingSlice formats;
     auto* descs = &pass.descriptors.append(batch.descriptors, uint32_t(meta.entries.size()));
     for (size_t i = 0; i < meta.entries.size(); ++i) {
@@ -660,11 +693,24 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
+            const auto d = meta.dynamic_cb_slot[i];
+            if (d != UINT8_MAX && (pass.dyn_padded_mask & (1u << d))) { continue; }
             auto span = bank_span(bank);
             if (span.valid()) {
                 span.size = std::min<uint64_t>(bytes, span.size);
                 if (((span.address & 255) || span.size < off) &&
                     !batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
+                    uint32_t slot, epoch;
+                    if (!padded(span, slot, epoch)) { return false; }
+                    if (slot != UINT32_MAX) {
+                        dst.padded_slot = slot;
+                        dst.padded_bytes = bytes;
+                        if (cached) {
+                            padded_refs[padded_count++] = {uint32_t(i), slot, epoch, span};
+                            rollback.spans.push_back(span);
+                        }
+                        continue;
+                    }
                     StagingSlice slice;
                     has_host_ubo = true;
                     if (batch.plan.profile) { batch.prof_m_short_bytes += bytes; }
@@ -895,6 +941,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             arena.spans.insert(arena.spans.end(), rollback.spans.begin() + rollback.begin, rollback.spans.end());
             auto* tpl = &cached->template_descriptors.append(persist_memo_descs_, pass.descriptors.count);
             std::copy_n(descs, pass.descriptors.count, tpl);
+            cached->padded_begin = uint32_t(persist_memo_padded_refs_.size());
+            cached->padded_count = padded_count;
+            if (padded_count) {
+                persist_memo_padded_refs_.insert(persist_memo_padded_refs_.end(), padded_refs, padded_refs + padded_count);
+            }
             cached->sample_begin = uint32_t(persist_memo_sample_refs_.size());
             for (uint32_t i = 0; i < pass.descriptors.count; ++i) {
                 if (meta.entries[i].kind != ASAGIRI_BINDING_TEX) { continue; }
@@ -975,7 +1026,14 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
     const auto& meta = stage.shader->bindings;
     RecordContext::StageSetEntry* cached = nullptr;
     if (bucket) {
-        cached = &bucket->ways[bucket->rr];
+        for (auto& way : bucket->ways) {
+            if (!way.set) { cached = &way; break; }
+        }
+        if (!cached) {
+            const bool grow = batch.slot_stage_sets && stage.memo_id <= kMaxPersistMemoIds &&
+                              bucket->extra_count < SlotStageSetCache::kMaxExtraWaysPerBucket;
+            cached = grow ? &record_.pending_way : &bucket->ways[bucket->rr];
+        }
         cached->set = VK_NULL_HANDLE;
         cached->dyn_image_count = cached->dyn_depth_mask = 0;
         cached->tex_gen = textures_.generation();
@@ -1053,10 +1111,18 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
                 if (e.binding == kSmap) { info = {constants_buffer(), kConstSmapOffset, 256}; }
             }
             const auto ds = meta.dynamic_cb_slot[i];
-            const bool resolved = ds != UINT8_MAX && stage.dyn_cb[ds].valid();
+            const bool resolved = stage.dynamic(ds);
             const auto span = binding.device;
             if (resolved) {
                 info = resolved_dyn[ds];
+            } else if (binding.padded_slot != UINT32_MAX) {
+                uint32_t offset;
+                if (!buffers.resolve_padded(binding.padded_slot, info.buffer, offset)) {
+                    error = "missing padded uniform buffer";
+                    return false;
+                }
+                info.offset = offset;
+                info.range = binding.padded_bytes;
             } else if (span.size) {
                 auto buffer = buffers.resolve_raw(span);
                 if (!buffer) { error = "missing descriptor buffer"; return false; }
@@ -1121,7 +1187,14 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
         std::copy_n(resolved_dyn, meta.dyn_cb_count, cached->dyn_info);
         std::copy_n(offsets, meta.dyn_cb_count, cached->dyn_static_off);
         cached->set = set;
-        bucket->rr = (bucket->rr + 1) & 3;
+        if (cached == &record_.pending_way) {
+            auto& extra = batch.slot_stage_sets->extra_ways;
+            extra.push_back({*cached, bucket->extra_head});
+            bucket->extra_head = uint32_t(extra.size() - 1);
+            ++bucket->extra_count;
+        } else {
+            bucket->rr = (bucket->rr + 1) & 3;
+        }
     }
     return true;
 }
@@ -1174,6 +1247,15 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         auto& offsets = build.offsets;
         for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
             const auto span = stage.dyn_cb[d];
+            if (stage.dyn_padded_mask & (1u << d)) {
+                VkBuffer slab{};
+                if (!buffers.resolve_padded(uint32_t(span.address), slab, offsets[d])) {
+                    error = "missing padded uniform buffer";
+                    return false;
+                }
+                resolved_dyn[d] = {slab, 0, meta.dyn_cb_bytes[d]};
+                continue;
+            }
             if (!span.valid()) { continue; }
             const auto* buffer = buffers.resolve_raw(span);
             if (!buffer) { error = "missing descriptor buffer"; return false; }
@@ -1200,15 +1282,15 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         RecordContext::StageSetEntry* cached = nullptr;
         bool layout_miss = false, backing_miss = false, range_only = false;
         if (bucket) {
-            for (auto& way : bucket->ways) {
-                if (!way.set || way.shader_uid != stage.shader->uid || way.dyn_count != meta.dyn_cb_count) { continue; }
+            auto matches = [&](RecordContext::StageSetEntry& way) {
+                if (!way.set || way.shader_uid != stage.shader->uid || way.dyn_count != meta.dyn_cb_count) { return false; }
                 if (!layout_ok(way, record_, textures_.generation(), depth.get(), attachments)) {
                     layout_miss = true;
-                    continue;
+                    return false;
                 }
                 bool same = true, same_backing = true;
                 for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
-                    if (!stage.dyn_cb[d].valid()) { offsets[d] = way.dyn_static_off[d]; continue; }
+                    if (!stage.dynamic(d)) { offsets[d] = way.dyn_static_off[d]; continue; }
                     const auto& info = way.dyn_info[d];
                     const auto& current = resolved_dyn[d];
                     if (info.buffer != current.buffer || info.offset != current.offset || info.range != current.range) {
@@ -1218,9 +1300,19 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                         if (!batch.plan.profile || !same_backing) { break; }
                     }
                 }
-                if (same) { cached = &way; break; }
-                // At least one candidate matched every backing buffer and base offset.
-                range_only |= same_backing;
+                if (!same) { range_only |= same_backing; }
+                return same;
+            };
+            for (auto& way : bucket->ways) {
+                if (matches(way)) { cached = &way; break; }
+            }
+            if (!cached && bucket->extra_count) {
+                // Only persistent slot buckets can link overflow nodes.
+                for (auto i = bucket->extra_head; i != UINT32_MAX;) {
+                    auto& node = batch.slot_stage_sets->extra_ways[i];
+                    if (matches(node.entry)) { cached = &node.entry; break; }
+                    i = node.next;
+                }
             }
             if (cached) {
                 if (batch.plan.profile) { ++batch.prof_set_hit; }

@@ -120,8 +120,9 @@ struct Descriptor {
     Span device;
     VkFormat texel_format{};
     uint32_t sample_index = UINT32_MAX;
+    uint32_t padded_slot = UINT32_MAX, padded_bytes = 0;
 };
-static_assert(sizeof(Descriptor) <= 56 && std::is_trivially_destructible_v<Descriptor>);
+static_assert(sizeof(Descriptor) <= 64 && std::is_trivially_destructible_v<Descriptor>);
 
 // A producer completes each slice before starting the next one in that arena.
 // Reacquire views after growing the vector, including across command lists.
@@ -151,6 +152,11 @@ struct Stage {
     uint64_t static_dev_mask = 0;
     uint32_t memo_id = 0;
     bool static_dev_overflow = false;
+    // A padded dynamic binding stores its slot ID in address with size zero.
+    uint8_t dyn_padded_mask = 0;
+    bool dynamic(uint8_t d) const {
+        return d != UINT8_MAX && (dyn_cb[d].valid() || (dyn_padded_mask & (1u << d)));
+    }
     // Batch::shaders owns the bases and their specialized interfaces until reset.
     asagiri_vk::CachedShader* shader = nullptr;
     asagiri_vk::InterfaceKey interface_key;
@@ -207,10 +213,10 @@ struct alignas(64) StageMemo {
     uint64_t hash = 0, validated_serial = 0, bank1 = 0;
     uint64_t tex_gen = 0, object_notify_gen = 0, samples_gen = 0, static_dev_mask = 0;
     uint32_t key_begin = 0, writes = 0, tex_span_begin = 0, tex_span_count = 0, id = 0;
-    uint32_t sample_begin = 0, sample_count = 0;
+    uint32_t sample_begin = 0, padded_begin = 0;
     Slice<Descriptor> template_descriptors, batch_descriptors;
     asagiri_vk::InterfaceKey interface_key;
-    uint8_t key_words = 0;
+    uint8_t key_words = 0, sample_count = 0, padded_count = 0;
     bool has_host_ubo = false, persist_ok = false, static_dev_overflow = false;
 };
 static_assert(sizeof(StageMemo) <= 128);
@@ -461,9 +467,11 @@ struct RecordContext {
         bool depth_ro = false, uses_dynamic_image = false;
         VkDescriptorSet set{};
     };
+    StageSetEntry pending_way; // Recorder scratch until a cacheable overflow build succeeds.
     struct StageSetBucket {
         StageSetEntry ways[4];
-        uint8_t rr = 0;
+        uint32_t extra_head = UINT32_MAX;
+        uint8_t rr = 0, extra_count = 0;
     };
     struct MemoAccessStamp {
         uint64_t check_barrier = 0, check_written_rev = 0, pub_barrier = 0;
@@ -540,6 +548,12 @@ struct SlotStageSetCache {
     uint32_t slot_bit = 0;
     uint64_t destroy_gen = 0, tex_gen = 0, memo_gen = 0;
     bool pending_reset = false;
+    static constexpr uint8_t kMaxExtraWaysPerBucket = 12;
+    struct ExtraStageSetEntry {
+        RecordContext::StageSetEntry entry;
+        uint32_t next = UINT32_MAX;
+    };
+    std::vector<ExtraStageSetEntry> extra_ways;
     std::vector<RecordContext::StageSetBucket> buckets;
     std::vector<Image> pinned_images;
     std::vector<Sampler> pinned_samplers;
@@ -562,6 +576,7 @@ class Backend {
     friend struct PrepareTest;
     friend struct Wave13Test;
     friend struct Wave14Test;
+    friend struct Wave15Test;
     // Like memory_, this outlives all device resources, including slot and readback leases.
     std::atomic<uint64_t> resource_destroy_gen_{1};
     DeviceMemoryAllocator memory_;
@@ -659,6 +674,11 @@ private:
     uint8_t stage_memo_rr_[2][1024]{};
     std::vector<Descriptor> persist_memo_descs_;
     std::vector<SampleRef> persist_memo_sample_refs_;
+    struct PaddedRef {
+        uint32_t descriptor, slot_id, epoch;
+        Span span;
+    };
+    std::vector<PaddedRef> persist_memo_padded_refs_;
     uint64_t persist_memo_gen_ = 1, next_sample_stamp_ = 0;
     uint32_t next_persist_memo_id_ = 0;
     std::atomic<uint64_t> object_notify_gen_{1};

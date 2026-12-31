@@ -135,7 +135,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             if (stage.static_dev_overflow) {
                 for (size_t i = 0; i < meta.entries.size(); ++i) {
                     const auto d = meta.dynamic_cb_slot[i];
-                    if (d != UINT8_MAX && stage.dyn_cb[d].valid()) { continue; }
+                    if (stage.dynamic(d)) { continue; }
                     if (bindings[i].device.valid() && visit_static(i)) { return true; }
                 }
             } else {

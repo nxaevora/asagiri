@@ -359,9 +359,10 @@ struct Wave14Test {
         warm(f, draw(0, kFloat));
         check(verify(f, 0), "T3 short CB0 with real SSBO");
         const auto& profile = *asagiri_test_profile(f.instance);
-        check(profile.m_np_host == 3 && profile.m_short_bytes == 3 * 65536 && profile.m_new >= 3,
-              "T3 short CBs use private padded copies");
+        check(!profile.m_np_host && !profile.m_short_bytes && profile.memo_hit >= 2,
+              "T3 short CBs persist with device padding");
         const auto& backend = asagiri_test_backend(f.instance);
+        check(current(backend, 0).persist_ok, "T3 padded vertex stage stays persistent");
         const auto first = current(backend, 1).template_descriptors.begin;
         for (unsigned i = 0; i < 3; ++i) {
             const auto info = backend.persist_memo_descs_[first + i].host;

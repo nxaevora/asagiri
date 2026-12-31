@@ -1467,11 +1467,18 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         asagiri_res::Backend& backend;
         uint64_t serial;
         Profile* profile;
-        ~Rollback() { if (serial) { backend.rollback_textures(profile); backend.staging.discard_submission(serial); } }
-    } rollback{backend, serial, instance->profile.get()};
+        asagiri_res::BufferPlan& plan;
+        ~Rollback() {
+            if (!serial) { return; }
+            backend.buffers.rollback_padded_ubos(plan);
+            backend.rollback_textures(profile);
+            backend.staging.discard_submission(serial);
+        }
+    };
     try {
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
+        Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
@@ -1541,6 +1548,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             if (!snapshot.writes.empty()) { instance->range_table.mark_gpu_written_batch(snapshot.writes); }
             // No readback of an older writer can reseed between publication and erasure.
             backend.buffers.commit_writes(batch->plan);
+            backend.buffers.commit_padded_ubos(batch->plan);
             guard.active = false;
         } catch (const std::bad_alloc&) {
             // Range publication failed before changing the table. Uploads

@@ -504,7 +504,7 @@ bool Backend::init_constants(std::string& error) {
     VkDeviceMemory memory{};
     uint8_t* bytes;
     constexpr auto usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                           VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (!map_constants(kConstTotalBytes, usage, buffer, memory, bytes, error)) { return false; }
     constexpr uint32_t vertex[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
     constexpr float rs[] = {1.f, 1.f, 1.f, 0.f};
@@ -622,6 +622,7 @@ void Backend::clear_memo(Profile* profile) noexcept {
     transient_keys_.clear();
     persist_memo_descs_.clear();
     persist_memo_sample_refs_.clear();
+    persist_memo_padded_refs_.clear();
     next_persist_memo_id_ = 0;
     ++persist_memo_gen_;
 }
@@ -748,7 +749,7 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     batch.recording_started = true;
     shaders_.collect();
     BatchTimer timer(batch.plan.profile != nullptr, record_.upload_ticks);
-    if (!init_constants(error) || !buffers.upload(batch.plan, cb, error)) { return false; }
+    if (!init_constants(error) || !buffers.upload(batch.plan, cb, error, constants_buffer())) { return false; }
     if (batch.counter_slices && !init_feedback(batch, cb, error)) { return false; }
     return hoist_uploads(batch, cb, error);
 }

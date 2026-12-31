@@ -201,10 +201,12 @@ struct PrepareTest {
         cb.static_ubo_mask = 1;
         f.memory[kBank].resize(4096);
         state.bindings.set_buffer(0, 0, 0, kBank + 8, 32);
-        const auto host_id = issue(kProgram + 1).memo_id;
-        check(host_id && issue(kProgram + 1).memo_id == host_id &&
-              b.plan.write({kBank + 256, 4}, error) && issue(kProgram + 1).memo_id != host_id,
-              "T4 host UBO veto after new write");
+        const auto padded_id = issue(kProgram + 1).memo_id;
+        check(padded_id && issue(kProgram + 1).memo_id == padded_id &&
+              b.plan.write({kBank + 256, 4}, error) && issue(kProgram + 1).memo_id == padded_id,
+              "T4 static padded UBO survives disjoint writes");
+        check(b.plan.write({kBank + 8, 4}, error) && issue(kProgram + 1).memo_id != padded_id,
+              "T4 static padded UBO veto on overlap");
     }
 
     void crossing(Fixture& f, bool split) {

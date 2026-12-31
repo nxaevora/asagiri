@@ -145,7 +145,41 @@ private:
     std::vector<Interval> entries_;
 };
 
+inline constexpr uint32_t kPaddedSlotBytes = 65536, kPaddedSlotsPerSlab = 256;
+inline constexpr uint32_t kMaxPaddedSlabs = 8, kMaxPaddedSlots = kPaddedSlotsPerSlab * kMaxPaddedSlabs;
+
+struct PaddedSlot {
+    uint64_t address = 0;
+    uint32_t size = 0, epoch = 0;
+    uint64_t staged_serial = 0;
+    asagiri_mem::Digest128 committed_digest{};
+    uint32_t committed_size = 0;
+    bool committed_valid = false;
+};
+
 struct BufferPlan {
+    struct PaddedUpload {
+        uint32_t slot_id;
+        StagingSlice source;
+        uint32_t valid_size;
+    };
+    struct PaddedCommit {
+        uint32_t slot_id;
+        asagiri_mem::Digest128 digest;
+        uint32_t size;
+    };
+    struct PaddedRollback {
+        uint32_t slot_id, prev_clock;
+        PaddedSlot previous;
+        bool was_new_slot;
+    };
+    std::vector<PaddedUpload> padded_uploads;
+    std::vector<PaddedCommit> padded_commits;
+    std::vector<PaddedRollback> padded_rollbacks;
+    bool uses_padded_ubo = false;
+    uint64_t padded_upload_bytes = 0;
+    uint32_t padded_slots = 0;
+
     struct StagedSpanSlot {
         uint64_t address = 0;
         uint64_t size = 0;
@@ -215,6 +249,11 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
+        padded_uploads.clear();
+        padded_commits.clear();
+        padded_rollbacks.clear();
+        uses_padded_ubo = false;
+        padded_upload_bytes = padded_slots = 0;
         prof_buffer_stage_ticks = prof_hash_wait_ticks = prof_subpage_uploads = 0;
         prof_buf_find_ticks = prof_buf_subpage_ticks = prof_buf_defer_ticks = 0;
         if (++staged_spans_epoch == 0) {
@@ -261,11 +300,16 @@ void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
 // Submission snapshots own upload pages, old regions used for migration and every active device binding.
 class BufferCache {
 public:
+    BufferCache() { padded_lookup_.fill(UINT32_MAX); }
     ~BufferCache();
     void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging,
               std::atomic<uint64_t>* destroy_gen = nullptr);
     bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                std::string& error);
+    bool stage_padded_ubo(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
+                          void* user, uint32_t& out_slot, uint32_t& out_epoch, std::string& error);
+    void commit_padded_ubos(const BufferPlan& plan) noexcept;
+    void rollback_padded_ubos(const BufferPlan& plan) noexcept;
     bool finalize_stage(BufferPlan& plan, std::string& error);
     void warn_unmapped(Span span, const char* role, const asagiri_callbacks& callbacks, void* user);
     void invalidate(uint64_t address, uint64_t size);
@@ -280,7 +324,8 @@ public:
     void commit_writes(const BufferPlan& plan) noexcept;
 
     // Only the recorder changes the region map. Resolve all requests before emitting the first draw.
-    bool upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error);
+    bool upload(BufferPlan& plan, VkCommandBuffer cb, std::string& error, VkBuffer zero_buffer = VK_NULL_HANDLE);
+    bool resolve_padded(uint32_t slot_id, VkBuffer& buffer, uint32_t& offset) const;
     void finish(BufferPlan& plan, bool submitted);
     Buffer resolve(Span span) const;
     // The recording batch already pins the backing region.
@@ -328,6 +373,21 @@ private:
         asagiri_mem::Digest128 previous[kPages], hashes[kPages];
         bool known[kPages], unchanged[kPages], trust;
     } tracked_scratch_;
+
+    // Submit-only logical slots. The recorder consumes immutable upload commands,
+    // never the table, which may already describe a later queued submission.
+    friend struct Wave15Test;
+    std::array<PaddedSlot, kMaxPaddedSlots> padded_slots_{};
+    std::array<uint32_t, 2 * kMaxPaddedSlots> padded_lookup_;
+    uint32_t padded_used_ = 0, padded_clock_ = 0;
+    uint8_t padded_copy_buf_[kPaddedSlotBytes];
+    uint32_t padded_find(uint64_t address, uint32_t size) const noexcept;
+    void padded_erase(const PaddedSlot& slot) noexcept;
+
+    // Recorder only. Slot contents change in queue order behind memory_barrier.
+    std::array<Buffer, kMaxPaddedSlabs> padded_slabs_{};
+    std::array<uint32_t, kMaxPaddedSlots> padded_dirty_bytes_{};
+    std::array<bool, kMaxPaddedSlots> padded_zeroed_{};
 
     // Recorder only. Keep the last region index valid across vector reallocations.
     struct PendingCopy {
