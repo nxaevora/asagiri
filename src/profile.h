@@ -16,6 +16,7 @@ namespace asagiri_res {
 struct Profile {
     using Clock = std::chrono::steady_clock;
     using Counter = std::atomic<uint64_t>;
+    Counter stage_ubo{}, memo_ineligible{};
     Counter prep_total{}, prep_stage{}, submit_commit{};
     Counter decode{}, buffer_stage{}, texture_prepare{}, record{}, submit_wait{};
     Counter rb_wait{}, rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{}, rb_inline{};
@@ -43,7 +44,7 @@ struct Profile {
                       "submit_wait_us=%.1f draws=%.1f xfb_draws=%.1f uploads=%.1f "
                       "prep_stage_us=%.1f prep_total_us=%.1f submit_commit_us=%.1f "
                       "memo=%.1f/%.1f rec_set=%.1f/%.1f hash_kb=%.1f up_kb=%.1f vk_upd=%.1f passes=%.1f "
-                      "clean_skip_kb=%.1f span_hit=%.1f clean_fast_kb=%.1f",
+                      "clean_skip_kb=%.1f span_hit=%.1f clean_fast_kb=%.1f stage_ubo_us=%.1f memo_skip=%.1f",
                       static_cast<unsigned long long>(frames), average(decode) / 1000, average(buffer_stage) / 1000,
                       average(texture_prepare) / 1000, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -51,7 +52,8 @@ struct Profile {
                       average(prep_stage) / 1000, average(prep_total) / 1000, average(submit_commit) / 1000,
                       average(memo_hit), average(memo_miss), average(rec_set_hit), average(rec_set_miss),
                       average(hash_bytes) / 1024, average(upload_bytes) / 1024, average(vk_updates), average(rec_passes),
-                      average(clean_skip_bytes) / 1024, average(span_hits), average(clean_fast_bytes) / 1024);
+                      average(clean_skip_bytes) / 1024, average(span_hits), average(clean_fast_bytes) / 1024,
+                      average(stage_ubo) / 1000, average(memo_ineligible));
         frames = 0;
         start = now;
         log(user, ASAGIRI_LOG_INFO, line);

@@ -350,7 +350,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         return false;
     }
     const size_t span_idx = (((span.address * 0x9e3779b185ebca87ull) ^
-                              (span.size * 0xbf58476d1ce4e5b9ull)) >> 56) & (BufferPlan::kStagedSpanSlots - 1);
+                              (span.size * 0xbf58476d1ce4e5b9ull)) >> 54) & (BufferPlan::kStagedSpanSlots - 1);
     auto& cached_span = plan.staged_spans[span_idx];
     if (cached_span.epoch == plan.staged_spans_epoch &&
         cached_span.address == span.address && cached_span.size == span.size) {
@@ -365,11 +365,12 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     const auto page_start = span.address & ~(kPage - 1);
     if (((end - 1) & ~(kPage - 1)) == page_start && plan.staged_pages.contains(page_start)) { return true; }
     if (!plan.request(span, error)) { return false; }
-    if (plan.owned.contains_entire(span.address, span.size)) {
+    const auto& owned = plan.owned;
+    const bool any_owned = owned.overlaps_gpu_written(span.address, span.size);
+    if (any_owned && owned.contains_entire(span.address, span.size)) {
         cached_span = {span.address, span.size, plan.writes.size(), plan.staged_spans_epoch};
         return true;
     }
-    const auto& owned = plan.owned;
     bool has_data = false;
     auto upload = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         if (!length) { return true; }
@@ -380,33 +381,23 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         plan.uploads.push_back({address, slice});
         return true;
     };
-    // Only a complete contiguous page can establish validity for arbitrary later sub-ranges.
+    // Capture the old digests while testing the clean bits. The guest
+    // mapping callback runs without the lock and may return just one page.
+    struct DigestSnapshot {
+        asagiri_mem::Digest128 previous[kUploadBatch / kPage];
+        bool known[kUploadBatch / kPage];
+        bool trust;
+    } snapshot;
     auto mapped_pages = [&](uint64_t address, const uint8_t* bytes, uint64_t length) {
         has_data = true;
         asagiri_mem::Digest128 hashes[kUploadBatch / kPage];
         bool unchanged[kUploadBatch / kPage];
-        asagiri_mem::Digest128 previous[kUploadBatch / kPage];
-        bool known[kUploadBatch / kPage], clean[kUploadBatch / kPage], trust;
         const auto count = length / kPage;
-        {
-            std::lock_guard lock(digest_mutex_);
-            trust = trust_write_notify_;
-            for (size_t i = 0; i < count; ++i) {
-                const auto* old = digests_.find(address + i * kPage, &clean[i]);
-                known[i] = old != nullptr;
-                if (old) { previous[i] = *old; }
-            }
-        }
         for (size_t i = 0; i < count; ++i) {
-            if (trust && clean[i]) {
-                if (plan.profile) { plan.clean_skip_bytes += kPage; }
-                unchanged[i] = true;
-                continue;
-            }
             hashes[i] = asagiri_mem::hash_bytes_128(bytes + i * kPage, kPage);
             if (plan.profile) { plan.hash_bytes += kPage; }
-            unchanged[i] = known[i] && previous[i] == hashes[i];
-            if (trust && unchanged[i]) { plan.reverified_pages.push_back(address + i * kPage); }
+            unchanged[i] = snapshot.known[i] && snapshot.previous[i] == hashes[i];
+            if (snapshot.trust && unchanged[i]) { plan.reverified_pages.push_back(address + i * kPage); }
         }
         uint64_t run = 0;
         for (size_t i = 0; i < count; ++i) {
@@ -428,12 +419,22 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     auto skip_clean = [&](uint64_t page, uint64_t& length) {
         {
             std::lock_guard lock(digest_mutex_);
-            if (!trust_write_notify_) { return false; }
-            const bool clean = digests_.is_clean(page);
-            uint64_t run = kPage;
-            while (run < length && digests_.is_clean(page + run) == clean) { run += kPage; }
-            length = run;
-            if (!clean) { return false; }
+            snapshot.trust = trust_write_notify_;
+            const bool clean = snapshot.trust && digests_.is_clean(page);
+            if (clean) {
+                uint64_t run = kPage;
+                while (run < length && digests_.is_clean(page + run)) { run += kPage; }
+                length = run;
+            } else {
+                for (size_t i = 0; i < length / kPage; ++i) {
+                    bool next_clean;
+                    const auto* old = digests_.find(page + i * kPage, &next_clean);
+                    if (snapshot.trust && next_clean) { length = i * kPage; break; }
+                    snapshot.known[i] = old != nullptr;
+                    if (old) { snapshot.previous[i] = *old; }
+                }
+                return false;
+            }
         }
         has_data = true;
         for (uint64_t off = 0; off < length; off += kPage) { plan.staged_pages.insert(page + off); }
@@ -528,7 +529,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
         }
         return true;
     };
-    if (owned.overlaps_gpu_written(span.address, span.size)) {
+    if (any_owned) {
         has_data = true;
         const auto& entries = owned.entries();
         auto it = std::lower_bound(entries.begin(), entries.end(), cursor,

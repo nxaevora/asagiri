@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
-#include <map>
 
 namespace asagiri_res {
 namespace {
@@ -24,18 +23,20 @@ VkImageViewType indexed_type(uint32_t flags) {
     return types[(flags >> 16) & 7];
 }
 
-uint64_t bank_bytes(const Batch& batch, const Stage& stage, const State& state, uint32_t bank) {
+Span indexed_bank(const Batch& batch, const Stage& stage, const State& state, uint32_t bank) {
     const auto& key = stage.shader->key;
     if (bank == 1) {
         const auto it = batch.objects.find({ASAGIRI_OBJECT_PROGRAM, key.program, key.generation});
-        if (it == batch.objects.end()) { return 0; }
+        if (it == batch.objects.end()) { return {}; }
         const auto& program = std::get<asagiri_program_desc>(*it->second);
-        return program.stage_cb_offset[key.stage] ? 65536 : 0;
+        const auto off = program.stage_cb_offset[key.stage];
+        if (!off) { return {}; }
+        return {program.shader_base <= UINT64_MAX - off ? program.shader_base + off : 0, 65536};
     }
-    if (bank == 2) { return sizeof(state.bindings.cb2_words[0]); }
-    if (bank < 3 || bank > 17) { return 0; }
+    if (bank == 2) { return {0, sizeof(state.bindings.cb2_words[0])}; }
+    if (bank < 3 || bank > 17) { return {}; }
     const auto* b = state.bindings.find_buffer(0, key.stage, bank - 3);
-    return b && b->addr ? std::min<uint64_t>(b->size, 65536) : 0;
+    return b && b->addr ? Span{b->addr, std::min<uint64_t>(b->size, 65536)} : Span{};
 }
 
 bool active_attachment(const Batch& batch, const State& state, uint64_t address) {
@@ -78,24 +79,45 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     }
 
     // Index zero can name a real descriptor. Reserve a separate null entry only for out-of-range reads.
-    std::map<uint64_t, uint32_t> slots;
+    constexpr uint64_t empty = UINT64_MAX - 1;
+    struct Slot { uint64_t key = empty; uint32_t id = 0; };
+    Slot slots[512];
+    uint32_t used = 0;
     constexpr uint64_t missing = UINT64_MAX;
     for (size_t table = 0; table < tables.size(); ++table) {
         const auto& entry = tables[table];
         const auto bank = entry.source_bank & 31u;
-        const auto size = bank_bytes(batch, stage, state, bank);
+        const auto span = indexed_bank(batch, stage, state, bank);
+        const auto size = span.size;
         const auto shift = entry.aux_flags >> 28;
+        const auto base = uint64_t(entry.source_offset) * 4;
+        const uint8_t* slice = nullptr;
+        if (span.valid() && !(size & 3) && base < size) {
+            const auto last = base + (uint64_t(kTableSize - 1) << shift);
+            const auto len = std::min(size, last + 4) - base;
+            if (!batch.plan.owned.overlaps_gpu_written(span.address + base, len)) {
+                slice = static_cast<const uint8_t*>(callbacks_.memory_find(user_, span.address + base, len));
+            }
+        }
         for (uint32_t k = 0; k < kTableSize; ++k) {
-            const uint64_t at = uint64_t(entry.source_offset) * 4 + (uint64_t(k) << shift);
+            const uint64_t at = base + (uint64_t(k) << shift);
             uint64_t handle = missing;
             if (at + 4 <= size) {
-                const uint32_t bits = (at & 3u) * 8;
-                uint32_t value = word(bank, at / 4) >> bits;
-                if (bits) { value |= word(bank, at / 4 + 1) << (32 - bits); }
+                uint32_t value;
+                if (slice) {
+                    std::memcpy(&value, slice + (at - base), 4);
+                } else {
+                    const uint32_t bits = (at & 3u) * 8;
+                    value = word(bank, at / 4) >> bits;
+                    if (bits) { value |= word(bank, at / 4 + 1) << (32 - bits); }
+                }
                 handle = value;
             }
-            const auto [it, inserted] = slots.try_emplace(handle, static_cast<uint32_t>(slots.size()));
-            const auto id = it->second;
+            size_t pos = (handle * 0x9e3779b185ebca87ull) >> 55;
+            while (slots[pos].key != empty && slots[pos].key != handle) { pos = (pos + 1) & 511; }
+            const bool inserted = slots[pos].key == empty;
+            if (inserted) { slots[pos] = {handle, used++}; }
+            const auto id = slots[pos].id;
             if (id >= kTableSize) {
                 error = "indexed texture tables exceed 256 unique descriptors";
                 return false;

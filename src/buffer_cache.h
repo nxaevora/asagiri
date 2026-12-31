@@ -100,7 +100,7 @@ struct BufferPlan {
         size_t writes = 0;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kStagedSpanSlots = 256;
+    static constexpr size_t kStagedSpanSlots = 1024;
     std::array<StagedSpanSlot, kStagedSpanSlots> staged_spans{};
     uint32_t staged_spans_epoch = 1;
 

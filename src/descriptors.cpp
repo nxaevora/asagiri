@@ -275,6 +275,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto& pass = work.stages.append(batch.stages);
     pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
+    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
+    if (!eligible && batch.plan.profile) {
+        batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
+    }
     if (meta.entries.empty()) { return true; }
     auto allocate_raw = [&](uint32_t size, StagingSlice& slice) {
         return staging.allocate(batch.plan.serial, size, 256, slice, error);
@@ -337,19 +341,54 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     StageMemo::Key key;
     size_t words = 0;
     StageMemo* cached = nullptr;
-    const auto* masks = state.bindings.ssbo_mask;
-    if (stage < 2 && meta.memo_eligible &&
-        (!meta.uses_bank0 || (draw && std::none_of(masks, masks + 5, [](auto m) { return m; })))) {
+    auto stage_ubo = [&](Span span) {
+        ProfileTimer stage_timer(batch.plan.profile, &Profile::stage_ubo);
+        return buffers.stage(batch.plan, span, "UBO", callbacks_, user_, error);
+    };
+    if (eligible) {
         const auto& b = state.bindings;
         key[words++] = pass.shader->uid;
         key[words++] = dynamic_mask;
-        if (meta.uses_bank0) { key[words++] = (uint64_t(base_v) << 32) | base_i; }
+        if (meta.uses_bank0) {
+            key[words++] = (uint64_t(base_v) << 32) | base_i;
+            key[words++] = batch.ssbo_bind_rev;
+        }
         if (meta.uses_bank2) { key[words++] = b.cb2_rev[stage]; }
         if (meta.memo_tex_handles) {
+            // A write in a gap between handles only rules out the wide read.
+            // Check the individual words in that case and on sparse mappings.
+            struct BankSlice {
+                const uint8_t* ptr;
+                uint32_t first, last, bank;
+            };
+            BankSlice slices[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks];
+            unsigned count = 0;
+            for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+                const auto& mb = meta.memo_tex_banks[i];
+                const auto span = bank_span(mb.bank);
+                if (!span.valid() || mb.max_word >= span.size / 4) { continue; }
+                const auto addr = span.address + uint64_t(mb.min_word) * 4;
+                const auto len = (uint64_t(mb.max_word) - mb.min_word + 1) * 4;
+                if (batch.plan.owned.overlaps_gpu_written(addr, len)) { continue; }
+                if (auto* ptr = callbacks_.memory_find(user_, addr, len)) {
+                    slices[count++] = {static_cast<const uint8_t*>(ptr), mb.min_word, mb.max_word, mb.bank};
+                }
+            }
+            auto handle_word = [&](uint32_t bank, uint32_t index) {
+                for (unsigned i = 0; i < count; ++i) {
+                    const auto& slice = slices[i];
+                    if (bank == slice.bank && index >= slice.first && index <= slice.last) {
+                        uint32_t value;
+                        std::memcpy(&value, slice.ptr + uint64_t(index - slice.first) * 4, 4);
+                        return value;
+                    }
+                }
+                return word(bank, index);
+            };
             for (uint8_t t = 0; t < meta.memo_tex_count; ++t) {
                 const auto& source = meta.memo_tex[t];
-                auto handle = word(source.bank, source.offset);
-                if (source.combined) { handle |= word(source.aux_bank, source.aux_off); }
+                auto handle = handle_word(source.bank, source.offset);
+                if (source.combined) { handle |= handle_word(source.aux_bank, source.aux_off); }
                 pre_handles[t] = handle;
             }
             // A GPU-owned word returns zero, which may itself be a cached handle.
@@ -362,7 +401,6 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
         }
         if (meta.uses_tex) {
-            key[words++] = batch.render_rev;
             key[words++] = submit_tex_init_.generation();
             key[words++] = b.texture_pool.pool;
             key[words++] = b.sampler_pool.pool;
@@ -411,8 +449,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         if (hit) {
             for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
-                if (pass.dyn_cb[d].valid() &&
-                    !buffers.stage(batch.plan, pass.dyn_cb[d], "UBO", callbacks_, user_, error)) { return false; }
+                if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d])) { return false; }
             }
             if (batch.plan.profile) { ++batch.prof_memo_hit; }
             pass.descriptors = cached->descriptors;
@@ -608,8 +645,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
         if (dst.device.size) {
-            const char* role = entry.kind == ASAGIRI_BINDING_CB ? "UBO" : "SSBO";
-            if (!buffers.stage(batch.plan, dst.device, role, callbacks_, user_, error)) { return false; }
+            if (entry.kind == ASAGIRI_BINDING_CB) {
+                if (!stage_ubo(dst.device)) { return false; }
+            } else if (!buffers.stage(batch.plan, dst.device, "SSBO", callbacks_, user_, error)) {
+                return false;
+            }
         }
     }
     // All input descriptors on this stage see bytes from before the draw/dispatch.

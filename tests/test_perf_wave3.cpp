@@ -136,7 +136,8 @@ struct PrepareTest {
     static void memo(Backend& backend) {
         Batch b;
         Work w;
-        State state{};
+        QueueState candidate{};
+        auto& state = candidate.state;
         auto desc = surface(0x10000);
         b.objects[{ASAGIRI_OBJECT_TEXTURE, 1, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
         state.framebuffer.count = 1;
@@ -174,10 +175,14 @@ struct PrepareTest {
         bind.code = asagiri_op::kNvnOpBindBuffer;
         asagiri_op::BindBuffer vertex{};
         vertex.kind = 2;
+        vertex.addr = 0x20000;
+        vertex.size = 64;
+        // The invalid stream above makes a fresh validation observable.
         std::memcpy(bind.data, &vertex, sizeof(bind.data));
-        QueueState candidate{};
-        check(backend.prepare(b, candidate, bind, {}, error), "vertex bind updates pipeline revision");
-        check(!validate(1), "pipeline changed");
+        check(backend.prepare(b, candidate, bind, {}, error) && validate(1), "same mask reuses validation");
+        vertex.size = 0;
+        std::memcpy(bind.data, &vertex, sizeof(bind.data));
+        check(backend.prepare(b, candidate, bind, {}, error) && !validate(1), "unbind revalidates input");
         state.framebuffer.color[0].has_view = 1;
         check(!validate(1) && !b.prep_cache.fb_valid, "failed validation cannot cache a new view");
         backend.rollback_textures();

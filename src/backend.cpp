@@ -143,8 +143,17 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         if (b.kind == 3 && (b.stage || b.slot >= kMaxXfbStreams)) {
             return fail(error, "invalid transform feedback buffer slot or stage");
         }
-        apply_buffer(candidate.state, b);
-        if (b.kind == 2) { ++batch.pipe_rev; }
+        auto& bindings = candidate.state.bindings;
+        if (b.kind == 1 && b.stage < 5 && b.slot < std::size(bindings.ssbo[b.stage])) {
+            const auto old = bindings.ssbo[b.stage][b.slot];
+            const auto mask = bindings.ssbo_mask[b.stage];
+            apply_buffer(candidate.state, b);
+            if (mask != bindings.ssbo_mask[b.stage] || old.addr != b.addr || old.size != b.size) {
+                ++batch.ssbo_bind_rev;
+            }
+        } else {
+            apply_buffer(candidate.state, b);
+        }
         return true;
     }
     InlineStateOp small;
@@ -396,6 +405,7 @@ void Batch::reset() noexcept {
         stage_memo_epoch = 1;
     }
     pipe_rev = 1;
+    ssbo_bind_rev = 0;
     zero_cb = {};
     scratch = nullptr;
     arena = nullptr;

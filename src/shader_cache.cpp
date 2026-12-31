@@ -148,6 +148,25 @@ bool copy_shader(const asagiri_shader& raw, CachedShader& shader) {
     if (!meta.indexed_tables.empty()) { meta.memo_eligible = false; }
     meta.memo_tex_handles = tex_total && tex_total <= kMaxMemoTex;
     meta.memo_tex_count = meta.memo_tex_handles ? uint8_t(tex_total) : 0;
+    auto bank_word = [&](uint32_t bank, uint32_t word) {
+        if (bank == 2 || bank > 17) { return; }
+        for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+            auto& range = meta.memo_tex_banks[i];
+            if (range.bank == bank) {
+                range.min_word = std::min(range.min_word, word);
+                range.max_word = std::max(range.max_word, word);
+                return;
+            }
+        }
+        if (meta.memo_tex_bank_count < meta.kMaxMemoTexBanks) {
+            meta.memo_tex_banks[meta.memo_tex_bank_count++] = {uint8_t(bank), word, word};
+        }
+    };
+    for (unsigned i = 0; i < meta.memo_tex_count; ++i) {
+        const auto& src = meta.memo_tex[i];
+        bank_word(src.bank, src.offset);
+        if (src.combined) { bank_word(src.aux_bank, src.aux_off); }
+    }
     meta.uses_bank2 = meta.uses_cb2_ubo || (meta.uses_tex && !meta.memo_tex_handles);
     meta.static_ubo_mask = meta.ubo_mask;
     if (h.stage < 2) {

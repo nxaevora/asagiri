@@ -53,7 +53,7 @@ void buffers(Backend& backend) {
         asagiri_vk::update_queue_state(reference, {kNvnOpBindBuffer, b});
         check(backend.prepare(batch, candidate, compact, stream, error), "prepare bind");
         check(backend.record(batch, {}, recorded, stream, {uint32_t(stream.ops.size() - 1), 1}, error), "record bind");
-        check(batch.pipe_rev == rev + (kind == 2), "vertex revision");
+        check(batch.pipe_rev == rev, "vertex revision");
         for (auto* state : {&candidate.state, &recorded}) {
             auto* slot = state->bindings.find_buffer(kind, 0, 3);
             check(state->dirty_mask == reference.dirty_mask && (b.size ? slot && slot->addr == 4096 &&
