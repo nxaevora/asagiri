@@ -5,7 +5,9 @@
 #include "textured_fixture.h"
 
 #include <cstdlib>
+#include <set>
 
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri*, unsigned);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 extern thread_local bool asagiri_test_fail_publication;
@@ -453,6 +455,295 @@ void run() {
 }
 } // namespace wave16_chunks
 
+namespace wave16_record {
+
+static void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave16 record: %s\n", why); std::abort(); }
+}
+
+static void submit(Fixture& f, const Words& list) {
+    check(f.submit(list, kTarget), "submit textured quad");
+    asagiri_test_wait_retired(f.instance);
+    check(verify(f, 0), "textured quad pixels");
+}
+
+// Observe actual ordering. In particular a missing WAR on the 17th span
+// could be hidden by another WAR on the very next clear.
+static std::string trace;
+static void watch(asagiri* instance) {
+    auto& vk = asagiri_test_loader(instance);
+    static PFN_vkCmdDrawIndexed indexed;
+    static PFN_vkCmdCopyBuffer copy;
+    static PFN_vkCmdPipelineBarrier barrier;
+    indexed = vk.commands.draw_indexed;
+    copy = vk.cmdCopyBuffer;
+    barrier = vk.cmdPipelineBarrier;
+    trace.clear();
+    vk.commands.draw_indexed = [](VkCommandBuffer cb, uint32_t count, uint32_t instances, uint32_t first,
+                                  int32_t vertex, uint32_t base) {
+        trace += 'D';
+        indexed(cb, count, instances, first, vertex, base);
+    };
+    vk.cmdCopyBuffer = [](VkCommandBuffer cb, VkBuffer src, VkBuffer dst, uint32_t n, const VkBufferCopy* regions) {
+        if (!trace.empty()) { trace += 'C'; }
+        copy(cb, src, dst, n, regions);
+    };
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier* mem, uint32_t b,
+                               const VkBufferMemoryBarrier* buffers, uint32_t i, const VkImageMemoryBarrier* images) {
+        if (!trace.empty() && n && (mem->dstAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) &&
+            (mem->dstAccessMask & VK_ACCESS_UNIFORM_READ_BIT)) {
+            if (src & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) { trace += 'W'; }
+            else if (mem->srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) { trace += 'R'; }
+        }
+        barrier(cb, src, dst, flags, n, mem, b, buffers, i, images);
+    };
+}
+
+static void hazards() {
+    Fixture f;
+    check(f.init(), "T4 fixture");
+    setup(f);
+    watch(f.instance);
+
+    // Keep the real shaders and add device descriptors so both stages can
+    // supply eight distinct reads ahead of the VB. CB3 drives quad depth.
+    Bindings<8> vs{};
+    Bindings<12> fs{};
+    vs.header = kVs.header;
+    fs.header = kFs.header;
+    vs.header.entry_count = 8;
+    fs.header.entry_count = 12;
+    for (uint32_t i = 0; i < 8; ++i) {
+        vs.entries[i] = fs.entries[i] = {3 + i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+                                         ASAGIRI_BINDING_CB, 3 + i, 16, 0, 0};
+    }
+    std::copy_n(kFs.entries, 4, fs.entries + 8);
+    f.shaders[0].binding_layout = &vs;
+    f.shaders[0].binding_layout_size = sizeof(vs);
+    f.shaders[1].binding_layout = &fs;
+    f.shaders[1].binding_layout_size = sizeof(fs);
+
+    constexpr uint32_t later = 0x500000, banks = 0x510000, overflow_vb = 0x520000, raw_vb = 0x530000;
+    f.memory[later] = f.memory[kUniform];
+    f.memory[banks] = f.memory[kUniform];
+    f.memory[banks].resize(4096);
+    f.memory[overflow_vb] = f.memory[raw_vb] = f.memory[kVertices];
+    auto list = draw(0, kFloat);
+    Words issue(list.end() - 14, list.end());
+    list.resize(list.size() - issue.size());
+    auto strip = [&](unsigned i) {
+        list.insert(list.end(), {kNvnOpSetScissor, 24, 24, 0, 0, i * 16, 0, 16, kSide, 0});
+        list.insert(list.end(), issue.begin(), issue.end());
+    };
+    auto vertex = [&](uint32_t address) {
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, address, 0, 40, 0});
+    };
+    auto copy = [&](uint32_t src, uint32_t dst, uint32_t size) {
+        list.insert(list.end(), {kNvnOpCopyBuffer, 24, 24, 0, src, 0, dst, 0, size, 0});
+    };
+
+    // Force a nonempty write set, then draw first with zero relevant reads
+    // and next with a single UBO read that precedes a transfer to that UBO.
+    list.insert(list.end(), {kNvnOpClearBuffer, 24, 24, 0, 0x540000, 0, 4, 0, 0, 0});
+    strip(0);
+    list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 0, 0, later, 0, 16, 0});
+    strip(1);
+    copy(kUniform, later, 16);
+
+    // All sixteen UBOs alias the future clear. Span 17 must still cause
+    // a WAR dependency immediately before the VB copy.
+    for (uint32_t i = 0; i < 16; ++i) {
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, i / 8, i % 8, 0, banks + 256 * i, 0, 16, 0});
+    }
+    vertex(overflow_vb);
+    strip(2);
+    copy(kVertices, overflow_vb, 40);
+
+    // The very first dynamic CB trips RAW. Change the depth convention
+    // too, so stale CB3 data turns the strip magenta. The later VB read
+    // must be published even though the first scan never reached it.
+    list.insert(list.end(), {kNvnOpClearBuffer, 24, 24, 0, banks, 0, 4096, 0, bits(0.25f), 0,
+                             kNvnOpSetDepthRange, 16, 16, 0, 0, 1, 0, bits(1)});
+    vertex(raw_vb);
+    strip(3);
+    copy(kVertices, raw_vb, 40);
+    submit(f, list);
+    check(trace.starts_with("DDWC"), "T4 publish the single relevant UBO read");
+    check(trace.starts_with("DDWCDWC"), "T4 publish span 17 on overflow");
+    check(trace.starts_with("DDWCDWCRDWC"), "T4 RAW barrier then WAR on later vertex read");
+}
+
+static void promotion() {
+    Fixture f;
+    check(f.init(), "T5 fixture");
+    setup(f);
+    Bindings<5> fs{};
+    fs.header = kFs.header;
+    fs.header.entry_count = 5;
+    fs.entries[0] = kVs.entries[0];
+    std::copy_n(kFs.entries, 4, fs.entries + 1);
+    f.shaders[1].binding_layout = &fs;
+    f.shaders[1].binding_layout_size = sizeof(fs);
+    auto command = [](uint32_t i) {
+        auto list = draw(0, kFloat);
+        list.insert(list.end() - 14, {kNvnOpBindBuffer, 32, 32, 0, 0, 1, 0, 0, 0x600000 + 0x20000 * i, 0, 16, 0});
+        return list;
+    };
+    Words six;
+    for (uint32_t i = 0; i < 6; ++i) {
+        f.memory[0x600000 + 0x20000 * i].resize(4096);
+        const auto list = command(i);
+        six.insert(six.end(), list.begin(), list.end());
+    }
+    submit(f, command(0)); // Populate the sampled image before measuring slot reuse.
+    submit(f, six);
+    const auto& slot = asagiri_test_stage_sets(f.instance, 0);
+    size_t id = 0;
+    for (size_t i = 1; i < slot.buckets.size(); ++i) {
+        if (slot.buckets[i].extra_count == 2) { id = i; }
+    }
+    check(id && slot.extra_ways.size() == 2 && slot.pinned_images.size() == 1 && slot.pinned_samplers.size() == 1,
+          "T5 one six-way sampled bucket");
+    auto bucket = [&]() -> const auto& { return slot.buckets.at(id); };
+    auto extra = [&]() -> const auto& { return slot.extra_ways.at(bucket().extra_head).entry; };
+    const auto first = bucket().ways[0], fourth = bucket().ways[3], sixth = extra();
+    std::set<VkBuffer> buffers;
+    for (const auto& way : bucket().ways) { buffers.insert(way.dyn_info[0].buffer); }
+    for (const auto& node : slot.extra_ways) { buffers.insert(node.entry.dyn_info[0].buffer); }
+    check(buffers.size() == 6 && !buffers.contains(VK_NULL_HANDLE), "T5 six distinct UBO backings");
+    auto same = [](const auto& a, const auto& b) {
+        return a.set && a.set == b.set && a.dyn_count == 1 && a.dyn_info[0].buffer == b.dyn_info[0].buffer &&
+               a.dyn_info[0].offset == b.dyn_info[0].offset && a.dyn_info[0].range == 16 &&
+               a.dyn_image_count == 1 && a.dyn_images[0] == b.dyn_images[0] &&
+               a.dyn_views[0].aspect && a.dyn_views[0] == b.dyn_views[0] && a.dyn_image_revs[0] == b.dyn_image_revs[0];
+    };
+    const auto& profile = *asagiri_test_profile(f.instance);
+    const auto hits = profile.rec_set_hit.load(), updates = profile.vk_updates.load();
+    submit(f, command(3));
+    check(same(bucket().ways[0], fourth) && same(bucket().ways[3], first), "T5 way 3 promoted");
+    submit(f, command(5));
+    check(same(bucket().ways[0], sixth) && same(extra(), fourth), "T5 overflow promoted");
+    submit(f, command(5));
+    check(same(bucket().ways[0], sixth) && same(extra(), fourth) && profile.rec_set_hit == hits + 6 &&
+          profile.vk_updates == updates, "T5 warm way 0 hit without updates");
+
+    // Reset an independent copy, preserving the live slot's leases.
+    asagiri_res::SlotStageSetCache copy;
+    copy.slot_bit = 1u << 31;
+    copy.buckets = slot.buckets;
+    copy.extra_ways = slot.extra_ways;
+    const auto& image = slot.pinned_images.front();
+    const auto& sampler = slot.pinned_samplers.front();
+    copy.pin(image, sampler);
+    copy.reset(0, 0, 0);
+    check(copy.buckets.empty() && copy.extra_ways.empty() && copy.pinned_images.empty() && copy.pinned_samplers.empty() &&
+          image->pinned_slot_mask == slot.slot_bit && sampler->pinned_slot_mask == slot.slot_bit,
+          "T5 reset removes overflow nodes and only its own leases");
+}
+
+// T6. The VB spans a complete chunk plus a 16-page worker tail.
+// Alternate changed and unchanged padded data while six regular UBO
+// backings compete with the padded slab in the same stage-set bucket.
+static void stress() {
+    Fixture f;
+    check(f.init(), "T6 fixture");
+    setup(f);
+    auto& buffers = asagiri_test_buffers(f.instance);
+    buffers.set_trust_write_notify(false);
+    asagiri_res::BufferCacheTest::threads(buffers, 4);
+    constexpr uint32_t vertex = 0x800000, bytes = 144 * 4096, padded = 0x900000;
+    auto& vertices = f.memory[vertex];
+    vertices = f.memory[kVertices];
+    vertices.resize(bytes);
+    const auto& profile = *asagiri_test_profile(f.instance);
+    for (unsigned frame = 0; frame < 24; ++frame) {
+        const auto mode = (frame / 2) & 1u;
+        const auto& constants = f.memory[kUniform + 256 * mode];
+        f.memory[padded] = constants;
+        ++vertices[bytes - 1];
+        auto list = draw(mode, kFloat, padded, 4);
+        const Words issue(list.end() - 14, list.end());
+        list.resize(list.size() - issue.size());
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, vertex, 0, bytes, 0,
+                                 kNvnOpClearBuffer, 24, 24, 0, 0xb00000, 0, 4, 0, frame, 0});
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (i && i < 7) {
+                const auto address = 0xa00000 + 0x20000 * ((frame + i) % 6);
+                f.memory[address] = constants;
+                list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 0, 0, address, 0, 16, 0});
+            } else if (i == 7) {
+                list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 0, 0, padded, 0, 4, 0});
+            }
+            list.insert(list.end(), {kNvnOpSetScissor, 24, 24, 0, 0, i * 8, 0, 8, kSide, 0});
+            list.insert(list.end(), issue.begin(), issue.end());
+        }
+        const auto fast = profile.last_stage_hits.load(), hash = profile.hash_bytes.load();
+        const auto uploaded = profile.padded_upload_bytes.load();
+        check(f.submit(list, kTarget), "T6 submit");
+        asagiri_test_wait_retired(f.instance);
+        check(verify(f, mode), "T6 pixels");
+        check(profile.last_stage_hits >= fast + 7 && profile.hash_bytes >= hash + bytes &&
+              profile.padded_upload_bytes == uploaded + (frame % 2 ? 0 : 4), "T6 hit, chunk and prefix accounting");
+    }
+}
+
+// T7. The check stamp can be fresh even if a static read still needs
+// publication. A later dynamic RAW must republish it after the barrier.
+static void memo_stamps() {
+    using namespace asagiri_res;
+    RecordContext ctx;
+    auto batch = std::make_unique<Batch>();
+    constexpr Span prior{0xc00000, 16}, fixed{0xc01000, 32};
+    std::string error;
+    check(batch->plan.write(prior, error) && batch->plan.write(fixed, error), "T7 future writes");
+    ctx.index_batch_writes(*batch);
+    ctx.transfer(prior, {});
+    asagiri_vk::CachedShader shader;
+    shader.bindings.entries = {kVs.entries[0],
+                               {5, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 5, 16, 0, 0}};
+    shader.bindings.dyn_cb_entries[0] = 1;
+    shader.bindings.dynamic_cb_slot[1] = 0;
+    shader.bindings.dyn_cb_count = 1;
+    Work work;
+    auto& stage = work.stages.append(batch->stages);
+    stage.shader = &shader;
+    stage.memo_id = 1;
+    stage.static_dev_mask = 1;
+    stage.dyn_cb[0] = {0xc02000, 16};
+    stage.descriptors.append(batch->descriptors, 2).device = fixed;
+    ctx.memo_access.resize(2);
+    auto& stamp = ctx.memo_access[1];
+    stamp.check_barrier = ctx.barrier_serial;
+    stamp.check_written_rev = ctx.written_rev;
+    const auto initial = ctx.barrier_serial;
+    State state;
+    Draw draw{};
+    VulkanLoader vk;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                               uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+                               uint32_t, const VkImageMemoryBarrier*) {};
+    auto issue = [&] { ctx.access(*batch, work, state, &draw, vk, {}); };
+    issue();
+    issue();
+    check(stamp.pub_barrier == initial && ctx.read.size() == 1 && ctx.read[0].address == fixed.address,
+          "T7 check alone cannot suppress publication");
+    stage.dyn_cb[0] = prior;
+    issue();
+    check(ctx.barrier_serial == initial + 1 && stamp.pub_barrier == ctx.barrier_serial && ctx.read.size() == 2,
+          "T7 dynamic RAW republishes static read");
+    ctx.before_transfer(vk, {}, fixed, true);
+    check(ctx.barrier_serial == initial + 2 && ctx.read.empty(), "T7 static WAR after dynamic RAW");
+}
+
+void run() {
+    hazards();
+    promotion();
+    stress();
+    memo_stamps();
+}
+} // namespace wave16_record
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -462,4 +753,5 @@ int main() {
     wave16_padded::run();
     wave16_stage::run();
     wave16_chunks::run();
+    wave16_record::run();
 }

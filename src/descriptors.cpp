@@ -1312,6 +1312,9 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             }
         }
     }
+    // The batch pins device regions. Reuse a dynamic UBO backing across
+    // adjacent slots and stages, even if a static descriptor resolved another.
+    const DeviceBuffer* last_buf = nullptr;
     for (auto& stage : work.stages.view(batch.stages)) {
         const auto& meta = stage.shader->bindings;
         if (meta.entries.empty()) { continue; }
@@ -1330,10 +1333,12 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 continue;
             }
             if (!span.valid()) { continue; }
-            const auto* buffer = buffers.resolve_raw(span);
-            if (!buffer) { error = "missing descriptor buffer"; return false; }
-            resolved_dyn[d] = {buffer->buffer, 0, span.size};
-            split_dynamic_offset(span.address - buffer->start, resolved_dyn[d].offset, offsets[d]);
+            if (!last_buf || span.address < last_buf->start || span.address + span.size > last_buf->end) {
+                last_buf = buffers.resolve_raw(span);
+                if (!last_buf) { error = "missing descriptor buffer"; return false; }
+            }
+            resolved_dyn[d] = {last_buf->buffer, 0, span.size};
+            split_dynamic_offset(span.address - last_buf->start, resolved_dyn[d].offset, offsets[d]);
         }
 
         RecordContext::StageSetBucket* bucket = nullptr;
@@ -1388,6 +1393,12 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 }
             }
             if (cached) {
+                auto& first = bucket->ways[0];
+                if (cached != &first) {
+                    // Move the complete entry, leaving overflow links in place.
+                    std::swap(first, *cached);
+                    cached = &first;
+                }
                 if (batch.plan.profile) { ++batch.prof_set_hit; }
                 read_only |= cached->depth_ro;
                 bind(meta.header.descriptor_set, cached->set, offsets, meta.dyn_cb_count);

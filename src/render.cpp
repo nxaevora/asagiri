@@ -148,6 +148,12 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     // Check the complete draw before publishing any of its aliases. Otherwise an SSBO
     // read and write in the same draw would create a dependency on the draw itself.
     const auto stages = work.stages.view(batch.stages);
+    // Read-only draws can publish the reads from a complete hazard scan.
+    // Writers still need a second walk, after checking all aliases.
+    const bool single_pass = draw && written_max && !work.buffer_writer && !work.feedback_mask && !work.storage;
+    Span relevant[16];
+    unsigned rel_count = 0;
+    bool overflow = false;
     auto visit = [&](bool publish, auto use) {
         for (auto& stage : stages) {
             // A memo hit shares static descriptors, but each draw can read a different UBO.
@@ -162,7 +168,8 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             if (stamp) {
                 if (publish) {
                     if (stamp->pub_barrier == barrier_serial) { continue; }
-                } else if (stamp->check_barrier == barrier_serial && stamp->check_written_rev == written_rev) {
+                } else if (stamp->check_barrier == barrier_serial && stamp->check_written_rev == written_rev &&
+                           (!single_pass || stamp->pub_barrier == barrier_serial)) {
                     continue;
                 }
             }
@@ -219,6 +226,10 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     if (!hazard && (written_max || ((work.buffer_writer || work.feedback_mask) && read_max))) {
         hazard = visit(false, [&](Span span, bool write, bool) {
             if (!write && !work.storage && !may_overlap_batch_write(batch, span)) { return false; }
+            if (single_pass) {
+                if (rel_count < std::size(relevant)) { relevant[rel_count++] = span; }
+                else { overflow = true; }
+            }
             const auto end = span.address + span.size;
             if (span.address < written_max && end > written_min) {
                 if (!write) {
@@ -241,15 +252,29 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     // A writer and a reader in this draw may alias. Reads were checked
     // against the revision *before* any of this draw's writes were published.
     const auto checked_rev = written_rev;
+    auto publish_read = [&](Span span) {
+        auto& seen = lookup(span);
+        if (!published(seen, span)) { include(read, span, read_min, read_max); }
+        seen = {span.address, span.size, barrier_serial, checked_rev};
+    };
+    // A hazard short-circuits the scan, and its barrier invalidates any prior
+    // publications. In that case (or on overflow), replay the entire draw.
+    if (single_pass && !hazard && !overflow) {
+        for (unsigned i = 0; i < rel_count; ++i) { publish_read(relevant[i]); }
+        for (const auto& stage : stages) {
+            if (stage.memo_id && (stage.static_dev_mask || stage.static_dev_overflow)) {
+                memo_access[stage.memo_id].pub_barrier = barrier_serial;
+            }
+        }
+        return;
+    }
     visit(true, [&](Span span, bool write, bool capture) {
         if (write) {
             include(written, span, written_min, written_max);
             ++written_rev;
         } else {
             if (!work.storage && !may_overlap_batch_write(batch, span)) { return false; }
-            auto& seen = lookup(span);
-            if (!published(seen, span)) { include(read, span, read_min, read_max); }
-            seen = {span.address, span.size, barrier_serial, checked_rev};
+            publish_read(span);
         }
         if (capture) {
             counters_written = true;
