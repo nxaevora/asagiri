@@ -16,13 +16,9 @@ asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 namespace asagiri_res {
 struct BufferCacheTest {
     static void parallel(BufferCache& cache) { cache.max_threads_ = 4; }
-    static bool queued(BufferCache& cache) {
-        std::lock_guard lock(cache.hash_mutex_);
-        return cache.workers_.size() == 3 && !cache.pending_chunks_.empty();
-    }
     static bool drained(BufferCache& cache) {
         std::lock_guard lock(cache.hash_mutex_);
-        return cache.pending_chunks_.empty() && !cache.active_workers_ && !cache.next_chunk_;
+        return cache.pending_jobs_.empty() && !cache.active_workers_ && !cache.next_job_;
     }
 };
 } // namespace asagiri_res
@@ -31,9 +27,8 @@ namespace wave17_buffers {
 using namespace asagiri_res;
 constexpr uint64_t base = 0x800000, page = 4096;
 
-// T1. The queue keeps pointers even after workers finish. Check the order
-// at allocation and on return, independent of scheduler timing.
-void overlap(Fixture& f) {
+// T1. Wave 18 hashes the prefixes in parallel and drains before staging.
+void finalize(Fixture& f) {
     auto cache = std::make_unique<BufferCache>();
     auto batch = std::make_unique<Batch>();
     auto& plan = batch->plan;
@@ -51,13 +46,13 @@ void overlap(Fixture& f) {
     observed = cache.get();
     create = vk.createBuffer;
     vk.createBuffer = [](VkDevice device, const VkBufferCreateInfo* info, const VkAllocationCallbacks* a, VkBuffer* out) {
-        CHECK(BufferCacheTest::queued(*observed));
+        CHECK(BufferCacheTest::drained(*observed));
         if (++allocations == 1) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
         return create(device, info, a, out);
     };
 
     constexpr uint32_t pages = 4 * BufferPlan::HashChunk::kCap + 17;
-    constexpr uint64_t small = base + 0x200000;
+    constexpr uint64_t small = base + 0x300000;
     auto& src = f.memory[base];
     auto& bytes = f.memory[small];
     src.resize(pages * page);
@@ -558,7 +553,7 @@ int main() {
 #endif
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
-    wave17_buffers::overlap(*f);
+    wave17_buffers::finalize(*f);
     wave17_buffers::pixels(*f);
     wave17_buffers::pages(*f);
     f.reset();

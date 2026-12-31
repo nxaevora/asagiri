@@ -11,6 +11,7 @@
 #include <condition_variable>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <thread>
 #include <vector>
 
@@ -259,11 +260,12 @@ struct BufferPlan {
         uint64_t gva;
         const uint8_t* host;
         asagiri_mem::Digest128 computed{};
-        bool changed = false;
+        bool changed = false, was_present = false;
     };
     struct HashChunk {
-        static constexpr size_t kCap = 64;
+        static constexpr size_t kCap = 128;
         std::array<HashPageWork, kCap> pages;
+        uint64_t dirty_lo = 0, dirty_hi = 0;
         uint32_t count = 0;
     };
     Profile* profile = nullptr;
@@ -417,7 +419,7 @@ private:
     StagingRing* staging_ = nullptr;
     std::atomic<uint64_t>* destroy_gen_ = nullptr;
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
-    std::mutex digest_mutex_;
+    std::shared_mutex digest_mutex_;
     bool trust_write_notify_ = false;
     bool trust_write_notify_cached_ = false; // Only the submission thread reads this snapshot.
     bool in_prepare_ = false, in_prepare_clear_all_ = false;
@@ -435,12 +437,21 @@ private:
     std::mutex hash_mutex_;
     std::condition_variable hash_ready_, hash_done_;
     using HashChunk = BufferPlan::HashChunk;
-    // Retain capacity across submissions. The queue owns no page storage.
-    std::vector<HashChunk*> pending_chunks_;
-    size_t next_chunk_ = 0, active_workers_ = 0;
+    // Chunks have stable addresses during stage. Range jobs are published
+    // only in finalize, once both deferred vectors have stopped growing.
+    struct HashJob {
+        enum class Kind { Pages, PaddedRange, SubpageRange } kind;
+        HashChunk* chunk;
+        BufferPlan* plan = nullptr;
+        size_t begin = 0, end = 0;
+    };
+    std::vector<HashJob> pending_jobs_;
+    size_t next_job_ = 0, active_workers_ = 0;
     bool stopping_ = false;
     void hash_worker();
-    void queue_chunk(HashChunk& chunk);
+    bool queue_job(HashJob job);
+    void hash_job(HashJob job);
+    void compare_page(HashChunk& chunk, size_t i) const;
     void drain_hash_workers(bool discard, uint64_t* wait_ticks = nullptr) noexcept;
     void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
 

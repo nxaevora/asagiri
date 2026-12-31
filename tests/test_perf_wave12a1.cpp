@@ -12,11 +12,11 @@ struct BufferCacheTest {
     static void threads(BufferCache& cache, unsigned n) { cache.max_threads_ = n; }
     static bool drained(BufferCache& cache) {
         std::lock_guard lock(cache.hash_mutex_);
-        return !cache.workers_.empty() && cache.pending_chunks_.empty() && !cache.active_workers_;
+        return !cache.workers_.empty() && cache.pending_jobs_.empty() && !cache.active_workers_;
     }
     static bool published(BufferCache& cache, size_t count) {
         std::lock_guard lock(cache.hash_mutex_);
-        return cache.pending_chunks_.size() == count;
+        return cache.pending_jobs_.size() == count;
     }
 };
 } // namespace asagiri_res

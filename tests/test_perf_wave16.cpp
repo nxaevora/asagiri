@@ -362,7 +362,7 @@ void check(bool ok, const char* why) {
 void parity(Fixture& f, unsigned threads) {
     constexpr uint64_t base = 0x800000, page = 4096, small = 0xa00000;
     constexpr auto cap = BufferPlan::HashChunk::kCap;
-    static_assert(cap == 64 && BufferPlan::kStagedSpanSets == 2048);
+    static_assert(cap == 128 && BufferPlan::kStagedSpanSets == 2048);
     DeviceMemoryAllocator memory;
     auto& vk = f.ctx.vk.loader;
     memory.init(f.ctx.device, &vk, f.host_type, false);
