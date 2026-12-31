@@ -1,25 +1,37 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright 2026 the NXAevora contributors -->
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" fill="none" viewBox="0 0 512 512">
-  <!-- Asagiri mascot: a morning mist drifter. Layered arcs suggest mist flowing over the ground. -->
-  <!-- Tail wisp: deep dawn blue, far left, small -->
-  <path style="fill:#5a7aa8;fill-opacity:1;stroke:#ffffff;stroke-width:4;stroke-dasharray:none;stroke-opacity:1"
-    d="M 20,280 Q 60,250 100,265 Q 130,275 140,300 Q 110,310 70,305 Q 35,300 20,280 Z" />
-  <!-- Back body: soft lavender, large horizontal arc -->
-  <path style="fill:#a898d8;fill-opacity:1;stroke:#ffffff;stroke-width:5.5;stroke-dasharray:none;stroke-opacity:1"
-    d="M 120,300 Q 140,200 256,200 Q 372,200 392,300 Q 372,380 256,380 Q 140,380 120,300 Z" />
-  <!-- Front body: pale blue, overlapping -->
-  <path style="fill:#8ab8e0;fill-opacity:1;stroke:#ffffff;stroke-width:5.5;stroke-dasharray:none;stroke-opacity:1"
-    d="M 200,310 Q 215,230 310,230 Q 405,230 420,310 Q 405,370 310,370 Q 215,370 200,310 Z" />
-  <!-- Head crest: pale pink, rising from top -->
-  <path style="fill:#f0c0d8;fill-opacity:1;stroke:#ffffff;stroke-width:4.5;stroke-dasharray:none;stroke-opacity:1"
-    d="M 290,235 Q 280,180 310,140 Q 330,110 320,75 Q 355,105 350,150 Q 345,195 325,235 Q 310,250 290,235 Z" />
-  <!-- Front wisp: pale peach, lower right -->
-  <path style="fill:#f0d0b0;fill-opacity:1;stroke:#ffffff;stroke-width:4;stroke-dasharray:none;stroke-opacity:1"
-    d="M 400,340 Q 450,330 480,355 Q 455,375 420,370 Q 395,365 390,350 Q 392,342 400,340 Z" />
-  <!-- Eyes on the front body -->
-  <circle style="fill:#000000;fill-opacity:1" cx="330" cy="290" r="15" />
-  <circle style="fill:#000000;fill-opacity:1" cx="385" cy="290" r="15" />
-  <circle style="fill:#ffffff;fill-opacity:1" cx="335" cy="284" r="5" />
-  <circle style="fill:#ffffff;fill-opacity:1" cx="390" cy="284" r="5" />
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 512 512">
+  <title>asagiri-proposal-1.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <g>
+      <polygon points="24,317 66,297 82,317 40,337" fill="#5a7aa8" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="58,349 114,335 126,355 70,369" fill="#738ec0" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="74,277 114,267 124,287 84,297" fill="#a898d8" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="36,271 48,259 60,271 48,283" fill="#8ab8e0"/>
+      <polygon points="28,359 38,349 48,359 38,369" fill="#a898d8"/>
+      <polygon points="122,301 176,229 268,229 236,319" fill="#a898d8" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+      <polygon points="116,313 232,329 188,401" fill="#5a7aa8" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+      <polygon points="196,405 242,329 336,359 294,409" fill="#738ec0" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+      <polygon points="274,231 340,249 244,321" fill="#98a8dc" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+      <polygon points="250,325 344,251 426,291 416,373 340,393" fill="#8ab8e0" stroke="#ffffff" stroke-width="5" stroke-linejoin="round"/>
+      <polygon points="342,399 416,377 384,411" fill="#b4d6f0" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="346,251 398,239 426,285" fill="#a4c8e8" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="268,227 292,159 336,187 316,241" fill="#f0c0d8" stroke="#ffffff" stroke-width="4.5" stroke-linejoin="round"/>
+      <polygon points="298,155 330,97 356,143 334,183" fill="#e6a6c6" stroke="#ffffff" stroke-width="4.5" stroke-linejoin="round"/>
+      <polygon points="326,241 352,183 378,211 354,247" fill="#f4d4e4" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="378,159 390,145 402,159 390,173" fill="#f0d0b0"/>
+      <polygon points="432,343 476,329 460,367" fill="#f0d0b0" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="424,383 468,379 448,409" fill="#e8be98" stroke="#ffffff" stroke-width="4" stroke-linejoin="round"/>
+      <polygon points="478,367 490,359 498,371 484,379" fill="#f0c0d8"/>
+      <polyline points="146,199 162,187 178,199" fill="none" stroke="#a898d8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <polyline points="204,181 218,169 232,181" fill="none" stroke="#8ab8e0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <polygon points="438,249 448,239 458,249 448,259" fill="#f0c0d8"/>
+      <circle cx="332" cy="317" r="14" fill="#1e2433"/>
+      <circle cx="384" cy="317" r="14" fill="#1e2433"/>
+      <circle cx="337" cy="311" r="5" fill="#ffffff"/>
+      <circle cx="389" cy="311" r="5" fill="#ffffff"/>
+      <circle cx="326" cy="323" r="2.5" fill="#ffffff"/>
+      <circle cx="378" cy="323" r="2.5" fill="#ffffff"/>
+    </g>
+  </g>
 </svg>
