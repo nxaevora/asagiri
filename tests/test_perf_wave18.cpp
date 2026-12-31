@@ -180,7 +180,7 @@ void slabs(Fixture& f) {
     submit(300, 1025);
     CHECK(buffers.resolve_padded(1023, last, offset) && first == last && offset == 1023 * kPaddedSlotBytes);
     CHECK(buffers.resolve_padded(1024, next, offset) && next && first != next && !offset);
-    CHECK(p.padded_slots == 1025);
+    CHECK(p.padded_slots == 1025 && p.dyn_back_slab == 1 && !p.dyn_back_pad);
     const Pixel magenta{255, 0, 255, 255};
     CHECK(f.pixels.size() == original.size() && !std::memcmp(f.pixels.data(), magenta.data(), 4));
     CHECK(!std::memcmp(f.pixels.data() + 4, original.data() + 4, original.size() - 4));

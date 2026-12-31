@@ -750,6 +750,8 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.targets_ticks = record_.shader_ticks = 0;
     record_.miss_first_use = record_.miss_no_id = record_.miss_layout = 0;
     record_.miss_dyn_backing = record_.dyn_back_range = record_.miss_other = 0;
+    record_.dyn_back_pad = record_.dyn_back_dev = record_.dyn_back_base = 0;
+    record_.dyn_back_slab = record_.dyn_back_evict = 0;
     batch.initial.state_epoch = ++record_.state_epoch;
     {
         std::lock_guard lock(target_mutex_);
@@ -836,6 +838,13 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             case kNvnOpSetRaster: update.apply(compact.raster()); continue;
             case kNvnOpBindBuffer: {
                 const auto b = compact_binding(compact);
+                // Only private replay can skip a redundant VB bind. Never
+                // clear an earlier dirty bit or hide a source/mask change.
+                if (b.kind == 2 && b.slot < kMaxVertexStreams) {
+                    const auto& old = state.bindings.vb[b.slot];
+                    if (old.addr == b.addr && old.size == b.size &&
+                        bool(state.bindings.vb_mask & (1u << b.slot)) == bool(b.size)) { continue; }
+                }
                 if (b.kind == 2 || b.kind == 3) { apply_buffer(state, b); }
                 continue;
             }
@@ -982,6 +991,11 @@ void Backend::finish(Batch& batch, bool submitted) {
         p->miss_dyn_backing.fetch_add(record_.miss_dyn_backing, std::memory_order_relaxed);
         p->miss_other.fetch_add(record_.miss_other, std::memory_order_relaxed);
         p->dyn_back_range.fetch_add(record_.dyn_back_range, std::memory_order_relaxed);
+        p->dyn_back_pad.fetch_add(record_.dyn_back_pad, std::memory_order_relaxed);
+        p->dyn_back_dev.fetch_add(record_.dyn_back_dev, std::memory_order_relaxed);
+        p->dyn_back_base.fetch_add(record_.dyn_back_base, std::memory_order_relaxed);
+        p->dyn_back_slab.fetch_add(record_.dyn_back_slab, std::memory_order_relaxed);
+        p->dyn_back_evict.fetch_add(record_.dyn_back_evict, std::memory_order_relaxed);
     }
     textures_.finish_recording(submitted);
     if (!submitted && batch.recording_started) {

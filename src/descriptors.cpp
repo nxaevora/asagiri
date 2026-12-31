@@ -413,11 +413,50 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return buffers.stage_padded_ubo(batch.plan, span, "UBO", callbacks_, user_, slot, epoch, error);
     };
+    const auto& b = state.bindings;
+    const uint64_t bank0_key = (uint64_t(base_v) << 32) | base_i;
+    const uint64_t ssbo_key = meta.uses_bank0 && !no_gfx_ssbos(b) ? batch.ssbo_bind_rev + 1 : 0;
+    const auto tex_gen = submit_tex_init_.generation();
+    auto matches = [&](const LastStageHit& last) {
+        const auto& table = persist_stage_memo_[stage];
+        if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
+            last.shader_uid != pass.shader->uid ||
+            last.batch_writes_rev != batch.plan.batch_writes_rev || last.memo_index >= table.size()) {
+            return false;
+        }
+        const auto& entry = table[last.memo_index];
+        if (entry.id != last.memo_id || entry.validated_serial != batch.plan.serial ||
+            entry.key_words != last.key_words) { return false; }
+        if (meta.uses_bank0 && (last.bank0_key != bank0_key || last.ssbo_key != ssbo_key)) { return false; }
+        if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return false; }
+        // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
+        if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) { return false; }
+        if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return false; }
+        // A dynamic UBO can also supply a handle. Its offset alone may
+        // change freely only if the shader reads no handles from it.
+        if (meta.memo_tex_bank_overflow) { return false; }
+        for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+            const auto cur = bank_span(meta.memo_tex_banks[i].bank);
+            const auto old = last.handle_ubos[i];
+            if (old.address != cur.address || old.size != cur.size) { return false; }
+        }
+        return true;
+    };
+    auto* snapshot = eligible ? &batch.last_stage_hit[stage].lookup(pass.shader->uid) : nullptr;
+    const bool candidate_hit = snapshot && matches(*snapshot);
+    // Classify live inputs once, even if a later slot forces the full key
+    // path. Only exact ordinary spans can bypass the alignment/size tests.
     uint32_t dynamic_mask = 0, static_mask = meta.static_ubo_mask;
     for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
-        auto span = bank_span(e.source_bank);
-        if (span.valid() && !(span.address & 255) && span.size >= meta.dyn_cb_min_size[d]) {
+        // Dynamic slots are always drawn from CB3..17 by copy_shader().
+        const auto bank = e.source_bank - 3;
+        const auto& raw = b.ubo[stage][bank];
+        Span span = (b.ubo_mask[stage] & (1u << bank)) ? Span{raw.addr, raw.size} : Span{};
+        const bool regular = candidate_hit && span.size &&
+                             snapshot->regular_inputs[d].address == span.address &&
+                             snapshot->regular_inputs[d].size == span.size;
+        if (regular || (span.valid() && !(span.address & 255) && span.size >= meta.dyn_cb_min_size[d])) {
             span.size = std::min<uint64_t>(span.size, meta.dyn_cb_bytes[d]);
             pass.dyn_cb[d] = span;
             dynamic_mask |= 1u << d;
@@ -490,12 +529,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto dynamic = [&](size_t i) {
         return pass.dynamic(meta.dynamic_cb_slot[i]);
     };
-    const auto& b = state.bindings;
-    const uint64_t bank0_key = (uint64_t(base_v) << 32) | base_i;
-    const uint64_t ssbo_key = meta.uses_bank0 && !no_gfx_ssbos(b) ? batch.ssbo_bind_rev + 1 : 0;
-    const auto tex_gen = submit_tex_init_.generation();
     auto remember = [&](const StageMemo& entry) {
-        auto& last = batch.last_stage_hit[stage].replace();
+        auto& last = *snapshot;
+        for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+            const auto& raw = b.ubo[stage][meta.entries[meta.dyn_cb_entries[d]].source_bank - 3];
+            last.regular_inputs[d] = pass.dyn_cb[d].valid() ? Span{raw.addr, raw.size} : Span{};
+        }
         last.epoch = batch.stage_memo_epoch;
         last.memo_gen = persist_memo_gen_;
         last.memo_index = uint32_t(&entry - persist_stage_memo_[stage].data());
@@ -521,36 +560,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     if (eligible) {
         auto& table = persist_stage_memo_[stage];
-        auto& hits = batch.last_stage_hit[stage];
-        auto matches = [&](const LastStageHit& last) {
-            if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
-                last.shader_uid != pass.shader->uid || last.dynamic_mask != dynamic_mask ||
-                last.batch_writes_rev != batch.plan.batch_writes_rev || last.memo_index >= table.size()) {
-                return false;
-            }
-            const auto& entry = table[last.memo_index];
-            if (entry.id != last.memo_id || entry.validated_serial != batch.plan.serial ||
-                entry.key_words != last.key_words) { return false; }
-            if (meta.uses_bank0 && (last.bank0_key != bank0_key || last.ssbo_key != ssbo_key)) { return false; }
-            if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return false; }
-            // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
-            if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) { return false; }
-            if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return false; }
-            if (last.ubo_rev != b.ubo_rev[stage]) {
-                for (auto mask = static_mask; mask; mask &= mask - 1) {
-                    const auto slot = std::countr_zero(mask);
-                    const auto& old = last.static_ubos[slot];
-                    const auto& cur = b.ubo[stage][slot];
-                    if (old.addr != cur.addr || old.size != cur.size) { return false; }
-                }
-            }
-            // A dynamic UBO can also supply a handle. Its offset alone may
-            // change freely only if the shader reads no handles from it.
-            if (meta.memo_tex_bank_overflow) { return false; }
-            for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
-                const auto cur = bank_span(meta.memo_tex_banks[i].bank);
-                const auto old = last.handle_ubos[i];
-                if (old.address != cur.address || old.size != cur.size) { return false; }
+        auto& last = *snapshot;
+        auto same_static = [&] {
+            if (last.ubo_rev == b.ubo_rev[stage]) { return true; }
+            for (auto mask = static_mask; mask; mask &= mask - 1) {
+                const auto slot = std::countr_zero(mask);
+                if (last.static_ubos[slot] != b.ubo[stage][slot]) { return false; }
             }
             return true;
         };
@@ -570,10 +585,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
             return true;
         };
-        for (auto& way : hits.order) {
-            auto& last = hits.entries[way];
-            if (!matches(last)) { continue; }
-            std::swap(way, hits.order.front());
+        if (candidate_hit && last.dynamic_mask == dynamic_mask && same_static()) {
             last.ubo_rev = b.ubo_rev[stage];
             if (batch.plan.profile) { ++batch.prof_last_stage_hits; }
             return reuse(table[last.memo_index]);
@@ -1127,9 +1139,9 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
             if (!way.set) { cached = &way; break; }
         }
         if (!cached) {
-            const bool grow = batch.slot_stage_sets && stage.memo_id <= kMaxPersistMemoIds &&
-                              bucket->extra_count < SlotStageSetCache::kMaxExtraWaysPerBucket;
-            cached = grow ? &record_.pending_way : &bucket->ways[bucket->rr];
+            // Do not evict a persistent entry until the replacement proves cacheable.
+            const bool persistent = batch.slot_stage_sets && stage.memo_id <= kMaxPersistMemoIds;
+            cached = persistent ? &record_.pending_way : &bucket->ways[bucket->rr];
         }
         cached->set = VK_NULL_HANDLE;
         cached->dyn_image_count = cached->dyn_depth_mask = 0;
@@ -1281,14 +1293,31 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
         cached->uses_dynamic_image = cached->dyn_image_count || cached->dyn_image_overflow;
         cached->effect_rev = record_.effect_point_rev;
         cached->dyn_count = meta.dyn_cb_count;
+        cached->dyn_padded_mask = stage.dyn_padded_mask;
         std::copy_n(resolved_dyn, meta.dyn_cb_count, cached->dyn_info);
         std::copy_n(offsets, meta.dyn_cb_count, cached->dyn_static_off);
         cached->set = set;
         if (cached == &record_.pending_way) {
             auto& extra = batch.slot_stage_sets->extra_ways;
-            extra.push_back({*cached, bucket->extra_head});
-            bucket->extra_head = uint32_t(extra.size() - 1);
-            ++bucket->extra_count;
+            if (bucket->extra_count < SlotStageSetCache::kMaxExtraWaysPerBucket) {
+                extra.push_back({*cached, bucket->extra_head});
+                bucket->extra_head = uint32_t(extra.size() - 1);
+                ++bucket->extra_count;
+            } else {
+                // Previously only the four inline ways could be victims. A
+                // cold overflow chain could permanently crowd out a hot loop.
+                const auto local = std::size(bucket->ways);
+                const unsigned victim = bucket->rr;
+                if (victim < local) {
+                    bucket->ways[victim] = *cached;
+                } else {
+                    auto i = bucket->extra_head;
+                    for (auto n = local; n < victim; ++n) { i = extra[i].next; }
+                    extra[i].entry = *cached;
+                }
+                bucket->rr = uint8_t((victim + 1) % (local + bucket->extra_count));
+                if (batch.plan.profile) { ++record_.dyn_back_evict; }
+            }
         } else {
             bucket->rr = (bucket->rr + 1) & 3;
         }
@@ -1382,7 +1411,11 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             }
         }
         RecordContext::StageSetEntry* cached = nullptr;
-        bool layout_miss = false, backing_miss = false, range_only = false;
+        // Attribute a miss once to the closest compatible way. Prefer
+        // range-only, then 4 GiB base, then ordinary vs padded regions.
+        enum class Mismatch { None, Range, Base, Device, Slab, Padded, Unseen };
+        auto backing = Mismatch::Unseen;
+        bool layout_miss = false;
         if (bucket) {
             auto matches = [&](RecordContext::StageSetEntry& way) {
                 if (!way.set || way.shader_uid != stage.shader->uid || way.dyn_count != meta.dyn_cb_count) { return false; }
@@ -1390,20 +1423,26 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     layout_miss = true;
                     return false;
                 }
-                bool same = true, same_backing = true;
+                auto reason = Mismatch::None;
                 for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
                     if (!stage.dynamic(d)) { offsets[d] = way.dyn_static_off[d]; continue; }
                     const auto& info = way.dyn_info[d];
                     const auto& current = resolved_dyn[d];
-                    if (info.buffer != current.buffer || info.offset != current.offset || info.range != current.range) {
-                        backing_miss = true;
-                        same = false;
-                        same_backing = info.buffer == current.buffer && info.offset == current.offset;
-                        if (!batch.plan.profile || !same_backing) { break; }
+                    if (info.buffer == current.buffer && info.offset == current.offset && info.range == current.range) {
+                        continue;
+                    }
+                    if (!batch.plan.profile) { return false; }
+                    if (info.buffer != current.buffer) {
+                        const bool mixed = (way.dyn_padded_mask ^ stage.dyn_padded_mask) & (1u << d);
+                        const bool slab = stage.dyn_padded_mask & (1u << d);
+                        reason = std::max(reason, mixed ? Mismatch::Padded : slab ? Mismatch::Slab : Mismatch::Device);
+                    } else {
+                        reason = std::max(reason, info.offset != current.offset ? Mismatch::Base : Mismatch::Range);
                     }
                 }
-                if (!same) { range_only |= same_backing; }
-                return same;
+                if (reason == Mismatch::None) { return true; }
+                backing = std::min(backing, reason);
+                return false;
             };
             for (auto& way : bucket->ways) {
                 if (matches(way)) { cached = &way; break; }
@@ -1434,9 +1473,13 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             if (!stage.memo_id) { ++record_.miss_no_id; }
             else if (bucket && std::none_of(std::begin(bucket->ways), std::end(bucket->ways),
                                            [](const auto& way) { return way.set; })) { ++record_.miss_first_use; }
-            else if (backing_miss) {
+            else if (backing != Mismatch::Unseen) {
                 ++record_.miss_dyn_backing;
-                if (range_only) { ++record_.dyn_back_range; }
+                if (backing == Mismatch::Range) { ++record_.dyn_back_range; }
+                else if (backing == Mismatch::Base) { ++record_.dyn_back_base; }
+                else if (backing == Mismatch::Device) { ++record_.dyn_back_dev; }
+                else if (backing == Mismatch::Slab) { ++record_.dyn_back_slab; }
+                else { ++record_.dyn_back_pad; }
             }
             else if (layout_miss) { ++record_.miss_layout; }
             else { ++record_.miss_other; }

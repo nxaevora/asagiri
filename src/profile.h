@@ -42,6 +42,7 @@ struct Profile {
 
     Counter rec_upload{}, rec_access{}, rec_sets{}, rec_pipe_draw{}, rec_ops{}, rec_targets{}, rec_shader{};
     Counter miss_first_use{}, miss_no_id{}, miss_layout{}, miss_dyn_backing{}, miss_other{}, dyn_back_range{};
+    Counter dyn_back_pad{}, dyn_back_dev{}, dyn_back_base{}, dyn_back_slab{}, dyn_back_evict{};
 
     alignas(64) Counter rb_wait{};
     Counter rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{}, rb_inline{};
@@ -106,8 +107,8 @@ struct Profile {
         const auto self_us = std::max(0.0, prep_us - ubo_us - ssbo_us - texture_us);
         const auto total_us = average(prep_total) / 1000, decode_us = micros(decode), buffer_us = micros(buffer_stage);
         const auto validate_us = micros(prep_validate);
-        // UBO/SSBO wrappers include call overhead, and texel buffers bypass
-        // them. Subtract only the exact buffer time nested in prepare_stage.
+        // Texel buffers bypass the UBO/SSBO wrappers. Subtract the exact
+        // buffer time nested in prepare_stage, including these other bindings.
         const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
         const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us - external_buffer_us);
         std::snprintf(line, sizeof(line),
@@ -123,6 +124,7 @@ struct Profile {
                       "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
                       "rec_ops_us=%.1f rec_targets_us=%.1f rec_shader_us=%.1f "
                       "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f dyn_back_range=%.1f "
+                      "dyn_back_pad=%.1f dyn_back_dev=%.1f dyn_back_base=%.1f dyn_back_slab=%.1f dyn_back_evict=%.1f "
                       "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                       "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
                       "m_short_kb=%.1f m_clears=%.1f padded_up_kb=%.1f padded_slots=%llu "
@@ -144,7 +146,9 @@ struct Profile {
                       micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
                       micros(rec_ops), micros(rec_targets), micros(rec_shader),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
-                      average(miss_other), average(dyn_back_range), micros(prep_state), micros(prep_write), micros(prep_draw),
+                      average(miss_other), average(dyn_back_range), average(dyn_back_pad), average(dyn_back_dev),
+                      average(dyn_back_base), average(dyn_back_slab), average(dyn_back_evict),
+                      micros(prep_state), micros(prep_write), micros(prep_draw),
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears), average(padded_upload_bytes) / 1024,
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),

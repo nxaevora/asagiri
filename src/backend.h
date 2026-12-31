@@ -251,6 +251,7 @@ struct LastStageHit {
     uint64_t memo_gen = 0, shader_uid = 0;
     uint64_t bank0_key = 0, ssbo_key = 0, ssbo_bind_rev = 0, tex_gen = 0;
     uint32_t dynamic_mask = 0, batch_writes_rev = 0, cb2_rev = 0, pool_rev = 0, ubo_rev = 0;
+    Span regular_inputs[asagiri_vk::kMaxDynamicCb]{};
     Span handle_ubos[asagiri_vk::StageBindingMeta::kMaxMemoTexBanks]{};
     asagiri_vk::HotBufferSlot static_ubos[15]{};
 };
@@ -268,20 +269,11 @@ struct Batch {
     }
     uint64_t persist_memo_gen = 1, object_notify_gen = 1;
     uint32_t max_persist_memo_id = 0, transient_memo_id = kMaxPersistMemoIds + 1, next_sample_id = 0;
-    // Promote hits by swapping byte indices instead of copying the UBO snapshots.
-    static constexpr size_t kLastStageHitWays = 4;
+    static constexpr size_t kLastStageHitSlots = 16;
     struct StageHits {
-        LastStageHit entries[kLastStageHitWays];
-        std::array<uint8_t, kLastStageHitWays> order{};
-        StageHits() {
-            for (uint8_t i = 0; i < order.size(); ++i) { order[i] = i; }
-        }
-        LastStageHit& front() { return entries[order.front()]; }
-        LastStageHit& replace() {
-            const auto victim = order.back();
-            for (auto i = order.size() - 1; i; --i) { order[i] = order[i - 1]; }
-            order.front() = victim;
-            return front();
+        LastStageHit entries[kLastStageHitSlots];
+        LastStageHit& lookup(uint64_t uid) {
+            return entries[(uid ^ (uid >> 4)) & (kLastStageHitSlots - 1)];
         }
     } last_stage_hit[2];
     struct PaddedHit {
@@ -475,7 +467,8 @@ struct RecordContext {
     uint64_t targets_ticks = 0, shader_ticks = 0;
     uint64_t miss_first_use = 0, miss_no_id = 0, miss_layout = 0, miss_dyn_backing = 0, miss_other = 0;
 
-    uint64_t dyn_back_range = 0;
+    uint64_t dyn_back_range = 0, dyn_back_pad = 0, dyn_back_dev = 0, dyn_back_base = 0;
+    uint64_t dyn_back_slab = 0, dyn_back_evict = 0;
 
     struct TrackedView {
         uint16_t base_mip = 0, mip_count = 0, base_layer = 0, layer_count = 0;
@@ -484,7 +477,7 @@ struct RecordContext {
         bool operator==(const TrackedView&) const = default;
     };
     struct StageSetEntry {
-        uint8_t dyn_count = 0;
+        uint8_t dyn_count = 0, dyn_padded_mask = 0;
         VkDescriptorBufferInfo dyn_info[asagiri_vk::kMaxDynamicCb]{};
         uint32_t dyn_static_off[asagiri_vk::kMaxDynamicCb]{};
         // The owning slot retains sampled images across recordings.
@@ -590,7 +583,8 @@ struct SlotStageSetCache {
     uint32_t slot_bit = 0;
     uint64_t destroy_gen = 0, tex_gen = 0, memo_gen = 0;
     bool pending_reset = false;
-    static constexpr uint8_t kMaxExtraWaysPerBucket = 12;
+    // Only persistent IDs with many rotating backing regions grow beyond four ways.
+    static constexpr uint8_t kMaxExtraWaysPerBucket = 28;
     struct ExtraStageSetEntry {
         RecordContext::StageSetEntry entry;
         uint32_t next = UINT32_MAX;
