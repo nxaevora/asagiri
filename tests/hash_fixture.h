@@ -201,6 +201,10 @@ Result exercise(unsigned threads) {
                 while (!BufferCacheTest::compared(*cache)) { std::this_thread::yield(); }
                 CHECK(first_pad->computed == asagiri_mem::hash_bytes_128(first_pad->host, first_pad->size));
                 CHECK(first_sub->computed == asagiri_mem::hash_bytes_128(first_sub->host, first_sub->length));
+                // The writer must overturn an actual hit, even when the
+                // individual invalidation leaves the guest bytes unchanged.
+                const auto& small = plan.deferred_subpages[129];
+                CHECK(small.compared_gen && small.was_present && small.hit);
                 CHECK(target.was_present && !target.changed && !(chunk.dirty_hi & (1ull << 5)));
             }
             std::thread writer([&] {
@@ -210,6 +214,7 @@ Result exercise(unsigned threads) {
                     ++f.memory[sparse + 129 * 256][8];
                     cache->invalidate(0, UINT64_MAX);
                 } else {
+                    cache->invalidate(sparse + 129 * 256 + 8, 1);
                     cache->invalidate(base + late * page + 64, 1);
                     cache->invalidate(padded + 256 * 130 + 8, 1);
                 }
@@ -219,17 +224,23 @@ Result exercise(unsigned threads) {
         if (frame == 2) { retry_copy(*cache, plan, f, error); }
         else { CHECK(cache->finalize_stage(plan, error)); }
         CHECK(BufferCacheTest::drained(*cache));
+        if (frame == 3 || frame == 5) {
+            CHECK(!plan.deferred_subpages[129].hit);
+        }
+        CHECK(plan.prof_fin_lookup_ticks + plan.prof_fin_page_copy_ticks + plan.prof_fin_subpage_copy_ticks <=
+              plan.prof_fin_lookup_copy_ticks);
         if (frame == 3) {
             CHECK(target.changed && (chunk.dirty_hi & (1ull << 5))); // W18 M1
-            CHECK(plan.prof_digest_absent == 2 && plan.prof_digest_changed == 6);
+            CHECK(plan.prof_digest_absent == 3 && plan.prof_digest_changed == 6);
         }
         CHECK(plan.prof_hash_wait_ticks >= plan.prof_fin_pad_hash_ticks + plan.prof_fin_pad_copy_ticks +
               plan.prof_fin_subpage_ticks + plan.prof_fin_drain_work_ticks + plan.prof_fin_drain_wait_ticks +
               plan.prof_fin_lookup_copy_ticks);
         const auto pages = frame == 2 || frame == 5 ? count : frame == 3 ? 6u : 0u;
         // Frame two invalidated the last subpage, so it cannot publish
-        // a reusable digest until frame three.
-        const auto small = frame == 2 || frame == 5 ? count : frame == 3 ? 2u : 0u;
+        // a reusable digest until frame three. The late invalidation of
+        // subpage 129 similarly prevents publication until frame four.
+        const auto small = frame == 2 || frame == 5 ? count : frame == 3 ? 3u : 1u;
         const auto prefixes = frame == 2 ? count : frame == 3 || frame == 5 ? 1u : 0u;
         CHECK(plan.digests.size() == pages && plan.upload_bytes == pages * page + small * 16);
         CHECK(plan.uploads.size() == small && plan.subpage_digests.size() == small);

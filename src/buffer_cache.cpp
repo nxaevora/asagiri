@@ -927,8 +927,16 @@ void BufferCache::compare_page(HashChunk& chunk, size_t i) const {
     else { mask &= ~bit; }
 }
 
+// The caller holds the shared digest lock for the entire comparison.
+void BufferCache::compare_subpage(BufferPlan::DeferredSubpage& s, uint64_t generation) const {
+    const auto* prev = subpage_digests_.find(s.address, s.length);
+    s.was_present = prev != nullptr;
+    s.hit = prev && *prev == s.computed;
+    s.compared_gen = generation;
+}
+
 // Both helpers and the stealing submitter release hash_mutex_ before
-// entering here. Range jobs only write their own computed digests.
+// entering here. Range jobs only write their own output slots.
 void BufferCache::hash_job(HashJob job) {
     switch (job.kind) {
     case HashJob::Kind::PaddedRange:
@@ -937,12 +945,19 @@ void BufferCache::hash_job(HashJob job) {
             p.computed = asagiri_mem::hash_bytes_128(p.host, p.size);
         }
         break;
-    case HashJob::Kind::SubpageRange:
+    case HashJob::Kind::SubpageRange: {
         for (size_t i = 0; i < job.count; ++i) {
             auto& s = job.subpages[i];
             if (s.reusable) { s.computed = asagiri_mem::hash_bytes_128(s.host, s.length); }
         }
+        std::shared_lock lock(digest_mutex_);
+        const auto generation = digest_mutation_gen_.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < job.count; ++i) {
+            auto& s = job.subpages[i];
+            if (s.check_cache) { compare_subpage(s, generation); }
+        }
         break;
+    }
     case HashJob::Kind::Pages: {
         auto& chunk = *job.chunk;
         asagiri_mem::hash_pages_128(chunk.pages.data(), chunk.count);
@@ -1113,6 +1128,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
     pending.cache = nullptr;
     if (!plan.hash_page_total && plan.deferred_subpages.empty()) { return true; }
     BatchTimer lookup_copy(profile, plan.prof_fin_lookup_copy_ticks);
+    BatchTimer part(profile, plan.prof_fin_lookup_ticks);
     // Refresh after padded allocation. Writes during that allocation
     // must also invalidate any worker decisions on pages and subpages.
     bool clear_all;
@@ -1125,19 +1141,26 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
             merge_invalidations(dirty);
             for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
                 auto& s = plan.deferred_subpages[i];
-                if (clear_all || invalidated(dirty, s.address, s.length)) { hash_job({&s, 1}); }
+                if (s.reusable && (clear_all || invalidated(dirty, s.address, s.length))) {
+                    // An invalidation can occur between hashing and taking
+                    // the worker's shared lock. Recheck changed inputs even
+                    // if the worker already observed the new generation.
+                    const auto refreshed = asagiri_mem::hash_bytes_128(s.host, s.length);
+                    if (refreshed != s.computed) { s.compared_gen = 0; }
+                    s.computed = refreshed;
+                }
             }
             lock.lock();
         }
+        const auto generation = digest_mutation_gen_.load(std::memory_order_relaxed);
         for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
             auto& s = plan.deferred_subpages[i];
             if (!s.check_cache) {
                 if (profile) { ++plan.prof_digest_forced; }
                 continue;
             }
-            const auto* prev = subpage_digests_.find(s.address, s.length);
-            s.hit = prev && *prev == s.computed;
-            if (profile && !s.hit) { ++(prev ? plan.prof_digest_changed : plan.prof_digest_absent); }
+            if (s.compared_gen != generation) { compare_subpage(s, generation); }
+            if (profile && !s.hit) { ++(s.was_present ? plan.prof_digest_changed : plan.prof_digest_absent); }
         }
     }
 
@@ -1164,6 +1187,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
         return plan.hash_chunks[index / HashChunk::kCap]->pages[index % HashChunk::kCap];
     };
 
+    part.split(plan.prof_fin_page_copy_ticks);
     // A host mapping is contiguous only within its own run. Stage adjacent dirty pages together.
     size_t idx = 0;
     for (const auto& run : plan.deferred_runs) {
@@ -1190,6 +1214,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
             }
         }
     }
+    part.split(plan.prof_fin_subpage_copy_ticks);
     // upload() emits whole-page runs first, then these spans in capture order.
     for (size_t i = 0; i < plan.deferred_subpages.size(); ++i) {
         if (!finish_subpage(staging_, plan, plan.deferred_subpages[i], error)) { return false; }
@@ -1200,6 +1225,7 @@ bool BufferCache::finalize_stage(BufferPlan& plan, std::string& error) {
 void BufferCache::set_trust_write_notify(bool on) noexcept {
     std::lock_guard lock(digest_mutex_);
     if (on == trust_write_notify_) { return; }
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     record_prepare_invalidation_locked(0, UINT64_MAX);
     trust_write_notify_ = on;
     digests_.mark_dirty_range(0, UINT64_MAX);
@@ -1243,6 +1269,7 @@ void BufferCache::record_prepare_invalidation_locked(uint64_t address, uint64_t 
 
 void BufferCache::invalidate(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     const auto end = address + std::min(size, UINT64_MAX - address);
     if (trust_write_notify_) { digests_.mark_dirty_range(address, end); }
     else { digests_.erase_range(address, end); }
@@ -1252,6 +1279,7 @@ void BufferCache::invalidate(uint64_t address, uint64_t size) {
 
 void BufferCache::erase_digests(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
     digests_.erase_range(address, end);
     subpage_digests_.erase_range(address, end);
@@ -1261,6 +1289,7 @@ void BufferCache::erase_digests(uint64_t address, uint64_t size) {
 void BufferCache::seed_digests(std::span<const PendingDigest> pages, const RangeTable& live) {
     if (pages.empty()) { return; }
     std::lock_guard lock(digest_mutex_);
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     for (const auto& p : pages) {
         if (live.matches_gpu_written(p.page, kPage, p.token, p.serial)) {
             subpage_digests_.erase_range(p.page, p.page + kPage);
@@ -1272,6 +1301,7 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
 void BufferCache::commit_clean_digests(const BufferPlan& plan) {
     if (plan.digests.empty() && plan.reverified_pages.empty() && plan.subpage_digests.empty()) { return; }
     std::lock_guard lock(digest_mutex_);
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     // An invalidation during preparation must survive publication of this snapshot.
     auto& dirty = in_prepare_invalidated_;
     merge_invalidations(dirty);
@@ -1307,6 +1337,7 @@ void BufferCache::commit_clean_digests(const BufferPlan& plan) {
 
 void BufferCache::commit_writes(const BufferPlan& plan) noexcept {
     std::lock_guard lock(digest_mutex_);
+    digest_mutation_gen_.fetch_add(1, std::memory_order_relaxed);
     for (auto page : plan.erased_pages) { digests_.erase_range(page, page + kPage); }
     // Only invalidation can use the sorted byte union. The range table and
     // callbacks still consume every writer in its original order.

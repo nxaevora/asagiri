@@ -326,7 +326,8 @@ struct BufferPlan {
         uint32_t length;
         bool reusable, check_cache;
         asagiri_mem::Digest128 computed{};
-        bool hit = false;
+        bool hit = false, was_present = false;
+        uint64_t compared_gen = 0;
     };
     struct HashPageWork {
         uint64_t gva;
@@ -344,6 +345,7 @@ struct BufferPlan {
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
     uint64_t prof_buf_find_ticks = 0, prof_buf_subpage_ticks = 0, prof_buf_defer_ticks = 0;
     uint64_t prof_fin_pad_hash_ticks = 0, prof_fin_pad_copy_ticks = 0, prof_fin_subpage_ticks = 0;
+    uint64_t prof_fin_lookup_ticks = 0, prof_fin_page_copy_ticks = 0, prof_fin_subpage_copy_ticks = 0;
     uint64_t prof_fin_drain_work_ticks = 0, prof_fin_drain_wait_ticks = 0, prof_fin_lookup_copy_ticks = 0;
     uint64_t prof_padded_unaligned = 0, prof_padded_short = 0;
     uint64_t prof_digest_absent = 0, prof_digest_changed = 0, prof_digest_forced = 0;
@@ -394,6 +396,7 @@ struct BufferPlan {
         prof_buffer_stage_ticks = prof_hash_wait_ticks = prof_subpage_uploads = 0;
         prof_buf_find_ticks = prof_buf_subpage_ticks = prof_buf_defer_ticks = 0;
         prof_fin_pad_hash_ticks = prof_fin_pad_copy_ticks = prof_fin_subpage_ticks = 0;
+        prof_fin_lookup_ticks = prof_fin_page_copy_ticks = prof_fin_subpage_copy_ticks = 0;
         prof_fin_drain_work_ticks = prof_fin_drain_wait_ticks = prof_fin_lookup_copy_ticks = 0;
         prof_padded_unaligned = prof_padded_short = 0;
         prof_digest_absent = prof_digest_changed = prof_digest_forced = 0;
@@ -535,6 +538,8 @@ private:
     std::atomic<uint64_t>* destroy_gen_ = nullptr;
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
     std::shared_mutex digest_mutex_;
+    std::atomic<uint64_t> digest_mutation_gen_{1};
+    void compare_subpage(BufferPlan::DeferredSubpage& s, uint64_t generation) const;
     bool trust_write_notify_ = false;
     bool trust_write_notify_cached_ = false; // Only the submission thread reads this snapshot.
     bool in_prepare_ = false, in_prepare_clear_all_ = false;

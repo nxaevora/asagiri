@@ -677,6 +677,9 @@ void Batch::flush_profile_ticks() const {
     p.fin_subpage.fetch_add(plan.prof_fin_subpage_ticks, std::memory_order_relaxed);
     p.fin_drain_work.fetch_add(plan.prof_fin_drain_work_ticks, std::memory_order_relaxed);
     p.fin_drain_wait.fetch_add(plan.prof_fin_drain_wait_ticks, std::memory_order_relaxed);
+    p.fin_lookup.fetch_add(plan.prof_fin_lookup_ticks, std::memory_order_relaxed);
+    p.fin_page_copy.fetch_add(plan.prof_fin_page_copy_ticks, std::memory_order_relaxed);
+    p.fin_subpage_copy.fetch_add(plan.prof_fin_subpage_copy_ticks, std::memory_order_relaxed);
     p.fin_lookup_copy.fetch_add(plan.prof_fin_lookup_copy_ticks, std::memory_order_relaxed);
     p.padded_unaligned.fetch_add(plan.prof_padded_unaligned, std::memory_order_relaxed);
     p.padded_short.fetch_add(plan.prof_padded_short, std::memory_order_relaxed);

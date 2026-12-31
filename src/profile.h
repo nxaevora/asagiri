@@ -27,6 +27,7 @@ struct Profile {
     alignas(64) Counter decode{};
     Counter prep_total{}, prep_stage{}, stage_ubo{}, stage_ssbo{}, buffer_stage{}, texture_prepare{}, hash_wait{};
     Counter buf_find{}, buf_subpage{}, buf_defer{};
+    Counter fin_lookup{}, fin_page_copy{}, fin_subpage_copy{};
     Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
     Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
     Counter bind_runs{}, run_binds{}, bind_state{}, bind_program{}, bind_tex{}, bind_vertex{};
@@ -134,6 +135,7 @@ struct Profile {
                       "buf_find_us=%.1f buf_subpage_us=%.1f buf_defer_us=%.1f last_stage_hits=%.1f "
                       "fin_pad_hash_us=%.1f fin_pad_copy_us=%.1f fin_subpage_us=%.1f "
                       "fin_drain_work_us=%.1f fin_drain_wait_us=%.1f fin_lookup_copy_us=%.1f "
+                      "fin_lookup_us=%.1f fin_page_copy_us=%.1f fin_subpage_copy_us=%.1f "
                       "padded_unaligned=%.1f padded_short=%.1f digest_absent=%.1f digest_changed=%.1f digest_forced=%.1f "
                       "prep_ops=%.1f prep_expanded=%.1f "
                       "bind_runs=%.1f run_binds=%.1f bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
@@ -160,7 +162,8 @@ struct Profile {
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),
                       micros(buf_find), micros(buf_subpage), micros(buf_defer), average(last_stage_hits),
                       micros(fin_pad_hash), micros(fin_pad_copy), micros(fin_subpage), micros(fin_drain_work),
-                      micros(fin_drain_wait), micros(fin_lookup_copy), average(padded_unaligned), average(padded_short),
+                      micros(fin_drain_wait), micros(fin_lookup_copy), micros(fin_lookup), micros(fin_page_copy),
+                      micros(fin_subpage_copy), average(padded_unaligned), average(padded_short),
                       average(digest_absent), average(digest_changed), average(digest_forced), average(prep_ops),
                       average(prep_expanded),
                       average(bind_runs), average(run_binds), average(bind_state), average(bind_program), average(bind_tex), average(bind_vertex),

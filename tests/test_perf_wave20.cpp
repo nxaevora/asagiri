@@ -6,11 +6,14 @@
 
 #include <cstdlib>
 
+asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { \
     std::fprintf(stderr, "wave20 line %d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
 } } while (false)
+
+#include "hash_fixture.h"
 
 namespace {
 using namespace asagiri_res;
@@ -73,6 +76,17 @@ void dense_binds(Fixture& f) {
         same(*expected, *replay);
     }
     CHECK(fast->prof_prep_ops == 25000 && fast->prof_run_binds == b.binds.size() && fast->prof_bind_runs >= 250);
+    fast->flush_profile_ticks();
+    CHECK(profile->prep_ops == 25000 && profile->run_binds == b.binds.size());
+    std::string line;
+    profile->frames = 1;
+    profile->report(Profile::Clock::now(), Profile::fast_now(), false,
+                    [](void* out, asagiri_log_level, const char* msg) { *static_cast<std::string*>(out) = msg; }, &line);
+    for (auto key : {"bind_runs=", "run_binds=", "lsh_miss_uid=", "lsh_miss_write=", "lsh_miss_cb2=",
+                     "lsh_miss_dyn=", "lsh_miss_other=", "fin_lookup_us=", "fin_page_copy_us=", "fin_subpage_copy_us="}) {
+        CHECK(line.find(key) != std::string::npos);
+    }
+    CHECK(!profile->prep_ops && !profile->run_binds);
     const auto saved = b.binds.size();
     Words bad{kNvnOpBindBuffer, 32, 32, 0, 0, 0, 1, 0, 64, 0, 16, 0,
               kNvnOpBindBuffer, 56, 32, 24, 1, 0, 1, 0, 64, 0, 16, 0, 123, 24, 0, 0, 0, 0};
@@ -176,6 +190,7 @@ int main() {
     setenv("ASAGIRI_PROFILE", "1", 1);
 #endif
     stamps();
+    hash_fixture::run();
     stage_writes();
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
