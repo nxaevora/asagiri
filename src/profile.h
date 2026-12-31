@@ -26,6 +26,7 @@ struct Profile {
     using Counter = std::atomic<uint64_t>;
     alignas(64) Counter decode{};
     Counter prep_total{}, prep_stage{}, stage_ubo{}, stage_ssbo{}, buffer_stage{}, texture_prepare{}, hash_wait{};
+    Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
     Counter submit_wait{}, submit_commit{}, memo_ineligible{}, draws{}, xfb_draws{}, uploads{};
     Counter clean_skip_bytes{}, clean_fast_bytes{}, span_hits{};
 
@@ -97,8 +98,10 @@ struct Profile {
         const auto self_us = std::max(0.0, prep_us - ubo_us - ssbo_us - texture_us);
         const auto total_us = average(prep_total) / 1000, decode_us = micros(decode), buffer_us = micros(buffer_stage);
         const auto validate_us = micros(prep_validate);
-        const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us -
-                                            std::max(0.0, buffer_us - ubo_us - ssbo_us));
+        // UBO/SSBO wrappers include call overhead, and texel buffers bypass
+        // them. Subtract only the exact buffer time nested in prepare_stage.
+        const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
+        const auto other_us = std::max(0.0, total_us - decode_us - prep_us - validate_us - external_buffer_us);
         char line[2048];
         std::snprintf(line, sizeof(line),
                       "ASAGIRI_PROFILE frames=%llu decode_us=%.1f buffer_stage_us=%.1f texture_prepare_us=%.1f "
@@ -111,7 +114,8 @@ struct Profile {
                       "stage_hit_us=%.1f stage_miss_us=%.1f stage_handle_us=%.1f stage_indexed_us=%.1f "
                       "prep_validate_us=%.1f prep_other_us=%.1f subpage_uploads=%.1f decode_reallocs=%.1f "
                       "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
-                      "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f",
+                      "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f "
+                      "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f",
                       static_cast<unsigned long long>(frames), decode_us, buffer_us,
                       texture_us, average(record) / 1000, average(rb_wait) / 1000,
                       average(rb_copy) / 1000, average(rb_calls), average(rb_entries), average(rb_bytes) / 1024,
@@ -125,7 +129,7 @@ struct Profile {
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
                       micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
-                      average(miss_other));
+                      average(miss_other), micros(prep_state), micros(prep_write), micros(prep_draw));
         frames = 0;
         start = now;
         start_fast = now_fast;
@@ -141,10 +145,10 @@ public:
     BatchTimer(bool enabled, uint64_t& accum) : accum_(enabled ? &accum : nullptr) {
         if (enabled) { start_ = Profile::fast_now(); }
     }
-    uint64_t finish() {
+    uint64_t finish(uint64_t nested = 0) {
         if (!accum_) { return 0; }
         const auto elapsed = Profile::fast_now() - start_;
-        *accum_ += elapsed;
+        *accum_ += elapsed - std::min(elapsed, nested);
         accum_ = nullptr;
         return elapsed;
     }

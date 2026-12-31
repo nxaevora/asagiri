@@ -273,6 +273,23 @@ struct VkRecordResult {
     std::string error;
 };
 
+// Submission checks and applies one concrete value. Private replay receives
+// only validated ops, so it passes nullptr for validate.
+struct InlineUpdate {
+    VkRecordState& state;
+    const VkCommandFns* validate;
+    std::string& error;
+
+    bool apply(const asagiri_op::Viewport&) const;
+    bool apply(const asagiri_op::Scissor&) const;
+    bool apply(const asagiri_op::Stencil&) const;
+    bool apply(const asagiri_op::BlendColor&) const;
+    bool apply(const asagiri_op::AlphaRef&) const;
+    bool apply(const asagiri_op::DepthRange&) const;
+    bool apply(const asagiri_op::SetRaster&) const;
+    bool apply(const asagiri_op::BindTexture&) const;
+};
+
 // Checks the submission path without emitting commands or changing recording state.
 struct InlineStateOp {
     uint32_t code;

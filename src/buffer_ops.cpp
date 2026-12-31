@@ -21,8 +21,10 @@ bool fail(std::string& error, const char* reason) {
 // The interface has no guest clock callback, so sample monotonic time on the submit thread.
 uint64_t ticks(CounterState& state) {
     using namespace std::chrono;
-    const auto now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch());
-    const uint64_t ns = std::max(state.last_tick_ns + 16, uint64_t(now.count()));
+    if (!state.batch_now_ns) {
+        state.batch_now_ns = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+    }
+    const uint64_t ns = std::max(state.last_tick_ns + 16, state.batch_now_ns);
     state.last_tick_ns = ns;
     return ns / 625 * 384 + ns % 625 * 384 / 625;
 }

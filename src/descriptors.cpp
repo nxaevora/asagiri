@@ -326,6 +326,13 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_PROGRAM, active.program, active.generation};
     if (!id.address) { error = "no bound shader for stage " + std::to_string(stage); return false; }
     BatchTimer timer(batch.plan.profile != nullptr, batch.prof_prep_stage_ticks);
+    struct NestedBufferTime {
+        Batch& batch;
+        uint64_t initial;
+        ~NestedBufferTime() {
+            if (batch.plan.profile) { batch.prof_stage_buffer_ticks += batch.plan.prof_buffer_stage_ticks - initial; }
+        }
+    } buffers_in_stage{batch, batch.plan.prof_buffer_stage_ticks};
     const asagiri_vk::ShaderKey shader_key{id.address, id.generation, stage, active.set_ns};
     auto& memo = batch.program_slot(shader_key);
     if (!memo.desc) {

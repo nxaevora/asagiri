@@ -12,7 +12,7 @@ namespace asagiri_res {
 // Copy with logical queue state. Publish only after the complete submission is accepted.
 struct CounterState {
     uint64_t draws = 0;
-    uint64_t last_tick_ns = 0;
+    uint64_t last_tick_ns = 0, batch_now_ns = 0;
     uint32_t reset_mask = 0;
     std::array<uint64_t, 17> reset{};
     struct EventWord {

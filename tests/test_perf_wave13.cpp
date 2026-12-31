@@ -363,6 +363,326 @@ struct Wave13Test {
 };
 } // namespace asagiri_res
 
+namespace asagiri_res {
+struct BufferCacheTest {
+    static bool cached(BufferCache& cache, uint64_t address, uint32_t length) {
+        std::lock_guard lock(cache.digest_mutex_);
+        return cache.subpage_digests_.find(address, length);
+    }
+};
+} // namespace asagiri_res
+
+namespace wave13_buf {
+using namespace asagiri_res;
+using render_test::Fixture;
+constexpr uint32_t page = 4096, base = 0x800000, address = base + 256;
+
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave13 T5: %s\n", why); std::abort(); }
+}
+
+void table() {
+    SubpageDigestTable table;
+    for (uint64_t i = 0; i < 16384; ++i) {
+        table.insert({(i / 2) * page + i % 2 * 64, 32, {i, ~i}});
+    }
+    table.erase_range(33, 64);
+    table.erase_range(page + 97, page * 2 + 31);
+    table.erase_range(1000 * page + 64, 7000 * page + 63);
+    for (uint64_t i = 0; i < 16384; ++i) {
+        const auto* digest = table.find((i / 2) * page + i % 2 * 64, 32);
+        const bool erased = i == 4 || (i >= 2001 && i <= 14000);
+        check(erased ? !digest : digest && digest->lo == i, "point and wide erases preserve unrelated spans");
+    }
+    table.insert({page * 2, 32, {5, 7}});
+    check(table.find(page * 2, 32) && !table.find(page * 2, 31), "exact key on recycled slot");
+    table.erase_range(0, UINT64_MAX);
+    for (uint64_t i = 0; i <= 16384; ++i) { table.insert({i * page, 4, {i, ~i}}); }
+    check(!table.find(page, 4) && table.find(16384 * page, 4), "bounded cache reset");
+    table.erase_range(16384 * page, 16384 * page + 1);
+    check(!table.find(16384 * page, 4), "page index repopulated after reset");
+}
+
+void frames(Fixture& f, bool tracked) {
+    DeviceMemoryAllocator memory;
+    auto& vk = f.ctx.vk.loader;
+    memory.init(f.ctx.device, &vk, f.host_type, false);
+    StagingRing ring;
+    ring.init(f.ctx.device, &vk, &memory);
+    BufferCache cache;
+    cache.init(f.ctx.device, &vk, &memory, &ring);
+    cache.set_trust_write_notify(tracked);
+    auto& bytes = f.memory[base];
+    bytes.assign(page, 0x45);
+    auto* data = bytes.data() + (address - base);
+    BufferPlan plan;
+    Profile profile;
+    asagiri_callbacks cb{};
+    cb.memory_find = Fixture::find;
+    std::string error;
+    uint64_t serial = 0;
+    auto counter = [&] {
+        const uint64_t report[2]{serial, serial + 1};
+        check(plan.write_inline({base, 16}, report, error), "ReportCounter");
+    };
+    auto begin = [&](bool report = true) {
+        plan.reset();
+        plan.serial = ++serial;
+        plan.profile = &profile;
+        cache.begin_prepare();
+        if (report) { counter(); }
+    };
+    auto finish = [&](bool accept = true) {
+        check(cache.finalize_stage(plan, error), "finalize");
+        if (accept) {
+            cache.commit_clean_digests(plan);
+            cache.commit_writes(plan);
+        } else {
+            cache.end_prepare();
+        }
+        ring.discard_submission(serial);
+    };
+    auto stage = [&](uint32_t len, bool hit) {
+        check(cache.stage(plan, {address, len}, "ubo", cb, &f, error), "stage");
+        check(plan.prof_subpage_uploads == !hit && plan.clean_skip_bytes == (hit ? len : 0) &&
+              plan.staged_subpages.contains_entire(address, len), "upload and clean skip counters");
+        if (!hit) {
+            const auto& upload = plan.uploads.back();
+            check(upload.address == address && upload.source.size == len &&
+                  !std::memcmp(data, upload.source.mapped, len), "staged UBO bytes");
+        }
+        const auto hashed = plan.hash_bytes;
+        check(cache.stage(plan, {address + 4, len - 8}, "ubo", cb, &f, error) &&
+              plan.hash_bytes == hashed && plan.prof_subpage_uploads == !hit, "reuse staged subrange");
+    };
+    auto frame = [&](bool hit, uint32_t len = 64) {
+        begin();
+        stage(len, hit);
+        finish();
+    };
+    frame(false);
+    frame(true);
+    ++data[40];
+    frame(false);
+    begin();
+    check(plan.write({address + 56, 4}, error), "second consecutive write on the same page");
+    finish();
+    frame(false);
+
+    ++data[23];
+    begin();
+    stage(64, false);
+    finish(false);
+    frame(false);
+    cache.invalidate(address + 63, 1);
+    frame(false);
+    cache.erase_digests(address, 1);
+    frame(false);
+    for (bool invalidate : {false, true}) {
+        ++data[0];
+        begin();
+        stage(128, false);
+        if (invalidate) { cache.invalidate(address + 96, 1); }
+        finish();
+        check(BufferCacheTest::cached(cache, address, 128) == !invalidate, "mid-prepare invalidation");
+        --data[0];
+        frame(false);
+    }
+    for (bool partial : {false, true}) {
+        ++data[0];
+        begin(false);
+        check(cache.stage(plan, {base, page}, "whole", cb, &f, error), "whole-page stage");
+        if (partial) { counter(); }
+        finish();
+        check(plan.digests.size() == 1, "whole-page upload");
+        --data[0];
+        frame(false);
+    }
+    RangeTable live;
+    live.mark_gpu_written(base, page, 77, 1, 1, 0);
+    ++data[0];
+    const PendingDigest seed{base, 77, 0, asagiri_mem::hash_bytes_128(bytes.data(), page)};
+    cache.seed_digests({&seed, 1}, live);
+    --data[0];
+    frame(false);
+    frame(true);
+}
+
+void run() {
+    table();
+    Fixture f;
+    check(f.init(), "fixture");
+    frames(f, false);
+    frames(f, true);
+
+    // Confirm the device data as well as the prepare/commit counters.
+    constexpr uint32_t dst = 0x900000;
+    f.memory[dst].resize(128);
+    auto& bytes = f.memory[base];
+    for (uint32_t len : {64, 64, 128, 64}) {
+        bytes[address - base] = len == 128 ? 0x99 : 0x55;
+        check(f.submit({asagiri_op::kNvnOpReportCounter, 16, 16, 0, 1, 0, base, 0,
+                        asagiri_op::kNvnOpCopyBuffer, 24, 24, 0, address, 0, dst, 0, len, 0}), "submit UBO copy");
+        const asagiri_range range{sizeof(range), ASAGIRI_INTERFACE_VERSION, dst, len};
+        check(asagiri_range_need_read(f.instance, &range) == ASAGIRI_RESULT_OK &&
+              !std::memcmp(f.memory[dst].data(), bytes.data() + (address - base), len), "device ABA readback");
+    }
+}
+} // namespace wave13_buf
+
+namespace wave13_ops {
+using namespace asagiri_res;
+using namespace asagiri_vk;
+
+void check(bool pass, const char* reason) {
+    if (!pass) { std::fprintf(stderr, "wave13 ops: %s\n", reason); std::abort(); }
+}
+
+void run() {
+    Fixture f;
+    check(f.init(), "fixture");
+    setup(f);
+    check(f.submit(draw(0, kFloat), kTarget) && verify(f, 0), "compact draw");
+    asagiri_objects::Cache objects;
+    auto backend = std::make_unique<Backend>();
+    auto batch = std::make_unique<Batch>();
+    auto& loader = f.ctx.vk.loader;
+    asagiri_create_info info{};
+    info.host_memory_type_index = f.host_type;
+    info.user_data = &f;
+    info.callbacks.object_find = Fixture::object;
+    backend->init(f.ctx.device, loader, info, objects);
+    QueueState q;
+    State expected, replay;
+    std::string error;
+    auto same = [&](const State& s) {
+        const auto& a = s.pipeline;
+        const auto& b = expected.pipeline;
+        const auto& v = s.viewports[1];
+        const auto& w = expected.viewports[1];
+        auto equal = [](const BindStateValues& x, const BindStateValues& y) {
+            return x.sync == y.sync && !std::memcmp(&x, &y, offsetof(BindStateValues, condition) + sizeof(x.condition));
+        };
+        for (unsigned i = 0; i < kBindStateKindCount; ++i) {
+            check(a.has_bind_state[i] == b.has_bind_state[i] && equal(a.bind_state[i], b.bind_state[i]), "state payload");
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            check(a.has_blend_target[i] == b.has_blend_target[i] &&
+                  equal(a.blend_targets[i], b.blend_targets[i]), "blend payload");
+        }
+        check(s.fixed_state_rev == expected.fixed_state_rev && s.dynamic_dirty_mask == expected.dynamic_dirty_mask &&
+              s.dirty_mask == expected.dirty_mask && bits(a.alpha_ref) == bits(b.alpha_ref) &&
+              a.depth_range_mode == b.depth_range_mode && a.depth_range_index == b.depth_range_index &&
+              !std::memcmp(&a.raster, &b.raster, sizeof(a.raster)) &&
+              v.x == w.x && v.y == w.y && v.width == w.width && v.height == w.height &&
+              v.has_viewport == w.has_viewport && v.min_depth == w.min_depth && v.max_depth == w.max_depth &&
+              !std::memcmp(s.scissors, expected.scissors, sizeof(s.scissors)) &&
+              s.has_scissor[1] == expected.has_scissor[1] &&
+              !std::memcmp(s.blend_constants, expected.blend_constants, sizeof(s.blend_constants)) &&
+              !std::memcmp(s.stencil, expected.stencil, sizeof(s.stencil)), "state parity");
+    };
+    auto test = [&](uint32_t code, const Words& raw, const Words& native = {}, bool valid = true) {
+        const auto r = uint32_t(raw.size() * 4), n = uint32_t(native.size() * 4);
+        Words list{code, r + n, r, n};
+        list.insert(list.end(), raw.begin(), raw.end());
+        list.insert(list.end(), native.begin(), native.end());
+        const auto* bytes = reinterpret_cast<const uint8_t*>(list.data());
+        const auto decoded = decode_command_list(bytes, list.size() * 4);
+        DecodedStream stream;
+        check(decoded.code == DecodeResultCode::Ok &&
+              decode_command_stream_append(bytes, list.size() * 4, stream, error), "decode");
+        const auto& op = decoded.ops.front();
+        const auto result = validate_submission_op(loader.commands, op);
+        check((result.code == VkRecordResultCode::Ok) == valid, "expected validity");
+        for (auto* state : {&q.state, &expected, &replay}) { state->dirty_mask = state->dynamic_dirty_mask = 0; }
+        const auto rev = batch->pipe_rev;
+        check(backend->prepare(*batch, q, stream.ops.front(), stream, error) == valid, "direct validation");
+        check(error == result.error, "diagnostic parity");
+        if (valid) {
+            update_queue_state(expected, op);
+            check(backend->record(*batch, {}, replay, stream, stream.lists.front(), error), "private replay");
+        }
+        same(q.state);
+        if (code != kNvnOpBindTexture) { same(replay); }
+        if (code == kNvnOpSetRaster) { check(batch->pipe_rev == rev + (valid && raw[0] <= 3), "raster revision"); }
+    };
+    test(kNvnOpSetDepthRange, {1, 2, bits(0.25f), bits(0.75f)});
+    test(kNvnOpSetViewport, {1, bits(-1), bits(3), bits(10), bits(-4), 0});
+    test(kNvnOpSetScissor, {1, uint32_t(-3), 2, 6, 7, 0});
+    test(kNvnOpSetBlendColor, {bits(1), bits(-2), 0, 0x80000000u});
+    test(kNvnOpSetAlphaRef, {bits(0.25f), 0});
+    for (unsigned i = 0; i < 3; ++i) { test(kNvnOpSetStencil, {i, i + 1, 42, 0}); }
+    for (unsigned i = 0; i < 6; ++i) {
+        Words native{kNativeVersion, 16, i, 1};
+        if (i == 0 || i == 2) { native = {kNativeVersion, 24, i, 1, bits(0.25f), bits(0.75f)}; }
+        test(kNvnOpSetRaster, {i, 0, 0, 0}, native);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        test(kNvnOpBindTexture, {1, 3, 0x1234, i, 0, 0}, {kNativeVersion, 24, kTarget, 0, 1, 1});
+        check(q.state.bindings.cb2_rev[1] == 1 && q.state.bindings.cb2_words[1][14] == 0x1234 &&
+              batch->objects.size() == 1 && !replay.bindings.cb2_rev[1], "native texture pin and change-only CB2");
+    }
+    test(kNvnOpSetDepthRange, {1, 0, 0, bits(2)}, {}, false);
+    test(kNvnOpSetViewport, {16, 0, 0, 0, 0, 0}, {}, false);
+    test(kNvnOpSetViewport, {1, 0, 0, 0x7fc12345, 0, 0}, {}, false);
+    test(kNvnOpSetScissor, {1, INT32_MAX, 0, 1, 1, 0}, {}, false);
+    test(kNvnOpSetScissor, {1, 0, 0, uint32_t(-1), 1, 0}, {}, false);
+    test(kNvnOpSetStencil, {0, 4, 0, 0}, {}, false);
+    test(kNvnOpSetStencil, {3, 1, 0, 0}, {}, false);
+    test(kNvnOpSetRaster, {0, 0, 0, 0}, {kNativeVersion, 24, 0, 1, bits(1), bits(0)}, false);
+    const auto saved = loader.commands;
+    loader.commands = {};
+    test(kNvnOpSetBlendColor, {0, 0, 0, 0}, {}, false);
+    test(kNvnOpSetStencil, {2, 1, 0, 0}, {}, false);
+    loader.commands = saved;
+
+    constexpr unsigned sizes[]{56, 64, 56, 32, 72, 144, 16, 24, 32, 24, 32};
+    for (unsigned i = 0; i < std::size(sizes); ++i) {
+        Words native(sizes[i] / 4);
+        native[0] = kNativeVersion;
+        native[1] = sizes[i];
+        native[2] = i;
+        const Words raw{i, 1, 0, 0, 0, 0, 0, 0};
+        test(kNvnOpBindState, raw, native);
+        for (size_t field = 3; field < native.size(); ++field) {
+            native[field] = 0x80000000u;
+            test(kNvnOpBindState, raw, native);
+            test(kNvnOpBindState, raw, native);
+        }
+    }
+    Profile profile;
+    batch->plan.profile = &profile;
+    {
+        PrepTimer timer(*batch, batch->prof_state_ticks);
+        test(kNvnOpSetAlphaRef, {bits(0.5f), 0});
+        DecodedStream stream;
+        CompactOp op;
+        op.code = kNvnOpDraw;
+        check(backend->prepare(*batch, q, op, stream, error), "empty draw");
+        op.code = kNvnOpReportCounter;
+        ReportCounter report{};
+        report.address = 0x10000;
+        std::memcpy(op.data, &report, sizeof(report));
+        check(backend->prepare(*batch, q, op, stream, error), "first report");
+        const auto first = q.counters.last_tick_ns;
+        check(first && first == q.counters.batch_now_ns, "lazy clock");
+        check(backend->prepare(*batch, q, op, stream, error) && q.counters.last_tick_ns == first + 16 &&
+              q.counters.batch_now_ns == first, "second tick from submission clock");
+    }
+    batch->flush_profile_ticks();
+    check(profile.prep_state && profile.prep_write && profile.prep_draw && !profile.draws, "profile slices");
+    std::string line;
+    profile.report(profile.start + std::chrono::seconds(5), profile.start_fast + 5000000000ull, false,
+                   [](void* user, asagiri_log_level, const char* msg) { *static_cast<std::string*>(user) = msg; },
+                   &line);
+    check(line.contains(" prep_state_us=") && line.contains(" prep_write_us=") && line.contains(" prep_draw_us=") &&
+          !profile.prep_state && !profile.prep_write && !profile.prep_draw, "report drains all timers");
+    batch->reset();
+    check(!batch->prof_state_ticks && !batch->prof_write_ticks && !batch->prof_draw_ticks &&
+          !batch->prof_draws && !batch->prof_xfb_draws, "batch reset");
+}
+} // namespace wave13_ops
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -374,4 +694,6 @@ int main() {
     asagiri_res::Wave13Test::samples();
     asagiri_res::Wave13Test::stages();
     wave13_record::run();
+    wave13_buf::run();
+    wave13_ops::run();
 }

@@ -235,6 +235,7 @@ struct Batch {
     void reset() noexcept;
     size_t arena_bytes() const {
         return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
+               plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
                plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
                plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
@@ -323,6 +324,8 @@ struct Batch {
     void flush_profile_ticks() const;
     uint64_t prof_stage_hit_ticks = 0, prof_stage_handle_ticks = 0, prof_stage_indexed_ticks = 0;
     uint64_t prof_validate_ticks = 0, prof_decode_reallocs = 0;
+    uint64_t prof_draws = 0, prof_xfb_draws = 0;
+    uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;
@@ -347,6 +350,26 @@ struct Batch {
 
     bool resources() const { return work.size() != synthetic_count || !present.empty(); }
     std::string error;
+};
+
+// Time one entire state loop per command list to avoid an extra clock pair
+// per bind. Each parent sees its children's exclusive ticks exactly once:
+// list -> draw -> capture -> buffer, or draw -> stage -> buffer.
+class PrepTimer {
+    const Batch& batch_;
+    uint64_t start_;
+    BatchTimer timer_;
+
+    uint64_t nested() const {
+        return batch_.prof_draw_ticks + batch_.prof_write_ticks + batch_.prof_validate_ticks +
+               batch_.prof_prep_stage_ticks + batch_.plan.prof_buffer_stage_ticks - batch_.prof_stage_buffer_ticks;
+    }
+public:
+    PrepTimer(const Batch& batch, uint64_t& ticks)
+        : batch_(batch), start_(batch.plan.profile ? nested() : 0), timer_(batch.plan.profile != nullptr, ticks) {}
+    ~PrepTimer() {
+        if (batch_.plan.profile) { timer_.finish(nested() - start_); }
+    }
 };
 
 using asagiri_vk::DescriptorTemplateSlot;

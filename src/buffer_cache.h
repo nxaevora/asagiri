@@ -53,9 +53,11 @@ public:
 
 private:
     friend struct BufferCacheTest;
+    friend class SubpageDigestTable;
     struct Slot {
         uint64_t page = 0;
         uint32_t epoch = 0;
+        uint32_t head = UINT32_MAX; // Optional index of the first digest for this page.
     };
     std::vector<Slot> slots_;
     uint32_t epoch_ = 1;
@@ -86,6 +88,38 @@ private:
     void erase(size_t hole);
 };
 
+struct SubpageDigest {
+    uint64_t address;
+    uint32_t length;
+    asagiri_mem::Digest128 digest;
+};
+
+// The exact-key table probes indices. Nodes keep stable indices across backward
+// shifts, so an erase only walks chains on the pages touched by the write.
+class SubpageDigestTable {
+public:
+    const asagiri_mem::Digest128* find(uint64_t address, uint32_t length) const;
+    void erase_range(uint64_t lo, uint64_t hi) noexcept;
+    void insert(const SubpageDigest& entry); // Caller erased every overlapping span.
+
+private:
+    friend struct BufferCacheTest;
+    static constexpr uint32_t kMaxSubpageEntries = 16384, kNone = UINT32_MAX;
+    struct Node {
+        uint64_t address;
+        uint32_t length, next;
+        asagiri_mem::Digest128 digest;
+    };
+    std::vector<Node> nodes_;
+    std::vector<uint32_t> slots_;
+    PageSet subpage_pages_;
+    uint32_t count_ = 0, free_ = kNone;
+    size_t locate(uint64_t address, uint32_t length) const;
+    void erase_slot(size_t hole) noexcept;
+    void erase_page(PageSet::Slot& page, uint64_t lo, uint64_t hi) noexcept;
+    void clear() noexcept;
+};
+
 struct PendingDigest {
     uint64_t page, token, serial;
     asagiri_mem::Digest128 digest;
@@ -101,6 +135,7 @@ public:
     bool contains_entire(uint64_t address, uint64_t size) const;
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     bool mark_gpu_written(uint64_t address, uint64_t size);
+    void mark_gap(size_t pos, uint64_t start, uint64_t end);
     const std::vector<Interval>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
 private:
@@ -153,8 +188,9 @@ struct BufferPlan {
     std::vector<OwnedSpans::Interval> requests;
     uint64_t last_req_start = 0, last_req_end = 0;
     std::vector<std::pair<uint64_t, asagiri_mem::Digest128>> digests;
+    std::vector<SubpageDigest> subpage_digests;
     PageSet written_pages;
-    PageSet staged_pages;
+    PageSet staged_pages, restaged_pages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
     std::vector<std::unique_ptr<HashChunk>> hash_chunks;
@@ -191,6 +227,8 @@ struct BufferPlan {
         staged_subpages.clear();
         requests.clear();
         digests.clear();
+        subpage_digests.clear();
+        restaged_pages.clear();
         written_pages.clear();
         staged_pages.clear();
         uploads.clear();
@@ -251,7 +289,6 @@ private:
     StagingRing* staging_ = nullptr;
     std::atomic<uint64_t>* destroy_gen_ = nullptr;
     bool warned_unmapped_ = false; // Submission thread only, one cache per instance.
-    std::vector<uint8_t> stage_scratch_;
     std::mutex digest_mutex_;
     bool trust_write_notify_ = false;
     bool trust_write_notify_cached_ = false; // Only the submission thread reads this snapshot.
@@ -261,6 +298,7 @@ private:
     void record_prepare_invalidation_locked(uint64_t address, uint64_t end) noexcept;
     void reset_prepare_locked(bool active) noexcept;
     PageDigestTable digests_;
+    SubpageDigestTable subpage_digests_;
 
     // Only the submission thread publishes work. All workers finish before the batch leaves prepare.
     friend struct BufferCacheTest;

@@ -209,8 +209,29 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
         }
         return true;
     }
+    if (compact.flags) { return prepare_expanded(batch, candidate, compact, stream, error); }
     auto& state = candidate.state;
+    static constexpr VkCommandFns unavailable{};
+    const InlineUpdate update{state, vk_ ? &vk_->commands : &unavailable, error};
     switch (compact.code) {
+        case kNvnOpSetViewport: return update.apply(compact.copy_inline<Viewport>());
+        case kNvnOpSetScissor: return update.apply(compact.copy_inline<Scissor>());
+        case kNvnOpSetStencil: return update.apply(compact.copy_inline<Stencil>());
+        case kNvnOpSetBlendColor: return update.apply(compact.copy_inline<BlendColor>());
+        case kNvnOpSetAlphaRef: return update.apply(compact.copy_inline<AlphaRef>());
+        case kNvnOpSetDepthRange: return update.apply(compact.copy_inline<DepthRange>());
+        case kNvnOpSetRaster: {
+            const auto raster = compact.raster();
+            if (!update.apply(raster)) { return false; }
+            if (raster.which <= 3) { ++batch.pipe_rev; }
+            return true;
+        }
+        case kNvnOpBindTexture: {
+            const auto tex = compact.copy_inline<BindTexture>();
+            if (tex.has_native && tex.resolved &&
+                !pin_payload(batch, {ASAGIRI_OBJECT_TEXTURE, tex.texture, tex.generation}, error)) { return false; }
+            return update.apply(tex);
+        }
         case kNvnOpBindState: {
             bool fixed_changed;
             if (!apply_compact_bind_state(state, compact, stream, fixed_changed, error)) { return false; }
@@ -233,10 +254,12 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
             return true;
         }
         case kNvnOpDraw: {
+            PrepTimer timer(batch, batch.prof_draw_ticks);
             const auto draw = compact.copy_inline<Draw>();
             return empty_draw(draw) || prepare_draw(batch, candidate, add_work(batch, compact), draw, error);
         }
         case kNvnOpClearColor: {
+            PrepTimer timer(batch, batch.prof_draw_ticks);
             const auto clear = compact.copy_inline<ClearColor>();
             if (clear.index >= kMaxRenderTargets || clear.mask > 15) {
                 return fail(error, "invalid color clear slot or mask");
@@ -249,6 +272,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
                    validate_render(batch, work, state, clear, 0, error, true);
         }
         case kNvnOpClearDepthStencil: {
+            PrepTimer timer(batch, batch.prof_draw_ticks);
             const auto clear = compact.copy_inline<ClearDepthStencil>();
             if (!state.framebuffer.depth.texture || (!clear.depth_enable && !(clear.stencil_mask & 0xffu))) {
                 return true;
@@ -257,27 +281,19 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
             return prepare_targets(batch, candidate, false, error) &&
                    validate_render(batch, work, state, clear, 0, error, true);
         }
-        case kNvnOpTransformFeedback:
+        case kNvnOpTransformFeedback: {
+            PrepTimer timer(batch, batch.prof_write_ticks);
             return prepare_feedback(batch, candidate, add_work(batch, compact),
                                     compact.copy_inline<TransformFeedback>(), error);
+        }
         case kNvnOpReportCounter:
         case kNvnOpReportValue:
-        case kNvnOpResetCounter:
+        case kNvnOpResetCounter: {
+            PrepTimer timer(batch, batch.prof_write_ticks);
             return prepare_counter(compact, candidate.counters, add_work(batch, compact).buffer, batch.plan, error);
+        }
         case kNvnOpBarrier: return validate_barrier(vk_->commands, error);
         default: break;
-    }
-    InlineStateOp small;
-    if (small.decode(compact)) {
-        const auto check = validate_inline(vk_->commands, small);
-        if (check.code != VkRecordResultCode::Ok) { error = check.error; return false; }
-        if (const auto* t = std::get_if<BindTexture>(&small.value); t && t->has_native && t->resolved &&
-            !pin_payload(batch, {ASAGIRI_OBJECT_TEXTURE, t->texture, t->generation}, error)) { return false; }
-        apply_inline(candidate.state, small);
-        if (const auto* raster = std::get_if<SetRaster>(&small.value); raster && raster->which <= 3) {
-            ++batch.pipe_rev;
-        }
-        return true;
     }
     return prepare_expanded(batch, candidate, compact, stream, error);
 }
@@ -310,10 +326,12 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
     auto& state = candidate.state;
     if (!capture_op(batch, op, error)) { return false; }
     if (buffer_op(op.code)) {
+        PrepTimer timer(batch, batch.prof_write_ticks);
         return prepare_buffer_op(op, candidate.counters, add_work(batch, compact).buffer, buffers, batch.plan,
                                  batch.objects, callbacks_, user_, error);
     }
     if (op.code == kNvnOpClearTexture || op.code == kNvnOpCopyTexture) {
+        PrepTimer timer(batch, batch.prof_write_ticks);
         auto& work = add_work(batch, compact);
         const auto* copy = std::get_if<CopyTexture>(&op.value);
         const auto& dest = copy ? copy->dst : std::get<ClearTexture>(op.value).target;
@@ -335,6 +353,7 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
         return true;
     }
     if (op.code == kNvnOpDispatch) {
+        PrepTimer timer(batch, batch.prof_draw_ticks);
         const auto& d = std::get<Dispatch>(op.value);
         if (!d.x || !d.y || !d.z) { return true; }
         if (d.x > 65535 || d.y > 65535 || d.z > 65535) { return fail(error, "oversized dispatch"); }
@@ -421,10 +440,13 @@ bool Backend::prepare_draw(Batch& batch, QueueState& candidate, Work& work, cons
         const auto& b = state.bindings.vb[slot];
         if (!buffers.stage(batch.plan, {b.addr, b.size}, "vertex", callbacks_, user_, error)) { return false; }
     }
-    if (candidate.capturing && !prepare_capture(batch, work, state, error)) { return false; }
-    if (auto* profile = batch.plan.profile) {
-        profile->draws.fetch_add(1, std::memory_order_relaxed);
-        if (work.feedback_mask) { profile->xfb_draws.fetch_add(1, std::memory_order_relaxed); }
+    if (candidate.capturing) {
+        PrepTimer timer(batch, batch.prof_write_ticks);
+        if (!prepare_capture(batch, work, state, error)) { return false; }
+    }
+    if (batch.plan.profile) {
+        ++batch.prof_draws;
+        batch.prof_xfb_draws += work.feedback_mask != 0;
     }
     ++candidate.counters.draws;
     return true;
@@ -504,6 +526,12 @@ void Batch::flush_profile_ticks() const {
     p.stage_miss.fetch_add(prof_prep_stage_ticks - prof_stage_hit_ticks, std::memory_order_relaxed);
     p.stage_handle.fetch_add(prof_stage_handle_ticks, std::memory_order_relaxed);
     p.stage_indexed.fetch_add(prof_stage_indexed_ticks, std::memory_order_relaxed);
+    p.draws.fetch_add(prof_draws, std::memory_order_relaxed);
+    p.xfb_draws.fetch_add(prof_xfb_draws, std::memory_order_relaxed);
+    p.prep_state.fetch_add(prof_state_ticks, std::memory_order_relaxed);
+    p.prep_write.fetch_add(prof_write_ticks, std::memory_order_relaxed);
+    p.prep_draw.fetch_add(prof_draw_ticks, std::memory_order_relaxed);
+    p.stage_buffer.fetch_add(prof_stage_buffer_ticks, std::memory_order_relaxed);
     p.prep_validate.fetch_add(prof_validate_ticks, std::memory_order_relaxed);
     p.subpage_uploads.fetch_add(plan.prof_subpage_uploads, std::memory_order_relaxed);
     p.decode_reallocs.fetch_add(prof_decode_reallocs, std::memory_order_relaxed);
@@ -590,6 +618,8 @@ void Batch::reset() noexcept {
     prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
     prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
     prof_validate_ticks = prof_decode_reallocs = 0;
+    prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
+    prof_draws = prof_xfb_draws = 0;
     prof_set_hit = prof_set_miss = 0;
     prof_memo_hit = prof_memo_miss = 0;
     ++render_rev;
@@ -658,10 +688,20 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
         ~Close() { ctx.barrier(vk, cb); }
     } close{record_, *vk_, cb};
     const VkRecordContext context{cb, vk_->commands};
+    const InlineUpdate update{state, nullptr, error};
     for (const auto& compact : std::span(stream.ops).subspan(list.op_begin, list.op_count)) {
         const auto index = compact.work_index;
         bool changed;
-        switch (compact.code) {
+        // Only BindBuffer uses flags on the compact path.
+        const bool expanded = compact.flags && compact.code != kNvnOpBindBuffer;
+        switch (expanded ? 0 : compact.code) {
+            case kNvnOpSetViewport: update.apply(compact.copy_inline<Viewport>()); continue;
+            case kNvnOpSetScissor: update.apply(compact.copy_inline<Scissor>()); continue;
+            case kNvnOpSetStencil: update.apply(compact.copy_inline<Stencil>()); continue;
+            case kNvnOpSetBlendColor: update.apply(compact.copy_inline<BlendColor>()); continue;
+            case kNvnOpSetAlphaRef: update.apply(compact.copy_inline<AlphaRef>()); continue;
+            case kNvnOpSetDepthRange: update.apply(compact.copy_inline<DepthRange>()); continue;
+            case kNvnOpSetRaster: update.apply(compact.raster()); continue;
             case kNvnOpBindBuffer: {
                 const auto b = compact_binding(compact);
                 if (b.kind == 2 || b.kind == 3) { apply_buffer(state, b); }
@@ -727,11 +767,6 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
                 continue;
             }
             default: {
-                InlineStateOp small;
-                if (small.decode(compact)) {
-                    apply_inline(state, small);
-                    continue;
-                }
                 if (record_expanded(batch, cb, state, compact, stream, error)) { continue; }
                 break;
             }

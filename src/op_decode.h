@@ -399,6 +399,21 @@ struct BindStateValues {
     uint64_t sync = 0;
 };
 
+// Active decoded fields within BindStateValues. Render-enable's sync follows
+// the payload separately so its alignment padding never participates in equality.
+struct BindStateFields {
+    uint32_t kind;
+    uint16_t offset, size;
+    const uint8_t* data;
+    uint64_t sync;
+
+    void store(BindStateValues& dst) const noexcept {
+        dst.kind = kind;
+        std::memcpy(reinterpret_cast<uint8_t*>(&dst) + offset, data, size);
+        dst.sync = sync;
+    }
+};
+
 struct BindState {
     uint32_t kind = 0;
     uint32_t words = 0;
@@ -554,7 +569,7 @@ struct alignas(8) CompactOp {
     }
     // Only for entries validated by decode_command_stream_append.
     ProgramBinding program(const DecodedStream&, uint32_t* feedback_stride = nullptr) const noexcept;
-    void bind_state(const DecodedStream&, BindStateValues&) const noexcept;
+    BindStateFields bind_state(const DecodedStream&) const noexcept;
     SetRaster raster() const noexcept;
     void expand(const DecodedStream& stream, DecodedOp& out) const noexcept;
 };

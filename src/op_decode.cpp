@@ -448,6 +448,24 @@ bool decode_clear_depth_stencil(const uint8_t* p, uint32_t raw_bytes, uint32_t n
     return true;
 }
 
+// All fields between adjacent offsets are contiguous 32-bit scalars or arrays.
+// Index in native state-kind order, ending before the gap preceding sync.
+constexpr uint16_t field_offsets[] = {
+    offsetof(BindStateValues, logic_op), offsetof(BindStateValues, depth_test_enable),
+    offsetof(BindStateValues, target), offsetof(BindStateValues, cull_face),
+    offsetof(BindStateValues, enable), offsetof(BindStateValues, channel_mask),
+    offsetof(BindStateValues, patches), offsetof(BindStateValues, inner_levels),
+    offsetof(BindStateValues, outer_levels), offsetof(BindStateValues, restart_enable),
+    offsetof(BindStateValues, form), offsetof(BindStateValues, condition) + sizeof(BindStateValues::condition)
+};
+static_assert(std::size(field_offsets) == kStateRenderEnable + 2);
+
+constexpr uint16_t field_size(uint32_t kind) { return field_offsets[kind + 1] - field_offsets[kind]; }
+
+constexpr size_t compact_state_size(uint32_t kind) {
+    return kind > kStateRenderEnable ? 0 : field_size(kind) + (kind == kStateRenderEnable ? sizeof(uint64_t) : 0);
+}
+
 uint32_t bind_state_native_size(uint32_t kind) {
     switch (kind) {
         case kStateColor0: return 56;
@@ -593,7 +611,7 @@ uint32_t raster_native_size(uint32_t which) {
     }
 }
 
-bool decode_set_raster_values(const uint8_t* n, uint32_t which, RasterValues& out, EntryError& err) {
+void decode_set_raster_values(const uint8_t* n, uint32_t which, RasterValues& out) {
     switch (which) {
         case kRasterDepthBounds:
             out.depth_bounds_enabled = read_u32(n + 12);
@@ -609,11 +627,7 @@ bool decode_set_raster_values(const uint8_t* n, uint32_t which, RasterValues& ou
         case kRasterDepthClamp: out.depth_clamp_near = read_u32(n + 12); break;
         case kRasterLineWidth: out.line_width = read_f32(n + 12); break;
         case kRasterPointSize: out.point_size = read_f32(n + 12); break;
-        default:
-            return set_error(err, DecodeResultCode::InvalidNativeBlock,
-                             "raster which " + std::to_string(which) + " is not 0..5");
     }
-    return true;
 }
 
 bool decode_set_raster(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, SetRaster& out,
@@ -641,7 +655,8 @@ bool decode_set_raster(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
                              std::to_string(out.which));
     }
     out.values.which = out.which;
-    return decode_set_raster_values(n, out.which, out.values, err);
+    decode_set_raster_values(n, out.which, out.values);
+    return true;
 }
 
 bool decode_bind_vertex_attrib(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes,
@@ -1230,7 +1245,7 @@ size_t arena_bytes(const uint8_t* p, size_t raw, size_t native) {
         return offsetof(T, words) + 4 * count(p, raw, 24, kMaxProgramWords) + 8 +
                sizeof(ProgramStage) * count(p + raw, native, 36, kMaxProgramStages);
     } else if constexpr (std::is_same_v<T, BindState>) {
-        return offsetof(T, values) + (raw >= 4 ? bind_state_native_size(read_u32(p)) : 0);
+        return offsetof(T, values) + (raw >= 4 ? compact_state_size(read_u32(p)) : 0);
     } else if constexpr (std::is_same_v<T, RenderTargets>) {
         auto slots = count(p, raw, 0, kMaxRenderTargets);
         // Legacy lists can also carry nonempty inactive targets. Trim only the empty suffix.
@@ -1333,7 +1348,12 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
                                 bytes - prefix);
                 } else if constexpr (std::is_same_v<T, BindState>) {
                     std::memcpy(dst, &value, offsetof(T, values));
-                    std::memcpy(dst + offsetof(T, values), p + raw, native);
+                    auto* payload = dst + offsetof(T, values);
+                    const auto* fields = reinterpret_cast<const uint8_t*>(&value.values);
+                    std::memcpy(payload, fields + field_offsets[value.kind], field_size(value.kind));
+                    if (value.kind == kStateRenderEnable) {
+                        std::memcpy(payload + field_size(value.kind), &value.values.sync, sizeof(value.values.sync));
+                    }
                 } else if constexpr (std::is_same_v<T, RenderTargets>) {
                     std::memcpy(dst, &value.depth, sizeof(Target));
                     std::memcpy(dst + sizeof(Target), &value, bytes - sizeof(Target));
@@ -1357,12 +1377,15 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
     return false;
 }
 
-void CompactOp::bind_state(const DecodedStream& stream, BindStateValues& value) const noexcept {
+BindStateFields CompactOp::bind_state(const DecodedStream& stream) const noexcept {
     const auto* src = reinterpret_cast<const uint8_t*>(stream.arena.data() + arena.word);
-    std::memcpy(&value.kind, src + offsetof(BindState, kind), sizeof(value.kind));
-    if (value.kind > kStateRenderEnable) { return; }
-    EntryError err;
-    decode_bind_state_values(src + offsetof(BindState, values), value.kind, value, err);
+    uint32_t kind;
+    std::memcpy(&kind, src + offsetof(BindState, kind), sizeof(kind));
+    if (kind > kStateRenderEnable) { return {kind, 0, 0, nullptr, 0}; }
+    const auto* data = src + offsetof(BindState, values);
+    uint64_t sync = 0;
+    if (kind == kStateRenderEnable) { std::memcpy(&sync, data + field_size(kind), sizeof(sync)); }
+    return {kind, field_offsets[kind], field_size(kind), data, sync};
 }
 
 ProgramBinding CompactOp::program(const DecodedStream& stream, uint32_t* feedback_stride) const noexcept {
@@ -1410,8 +1433,7 @@ SetRaster CompactOp::raster() const noexcept {
     const auto* p = reinterpret_cast<const uint8_t*>(data);
     value.values.which = value.which = read_u32(p);
     for (unsigned i = 0; i < kRasterWordCount; ++i) { value.w[i] = read_u32(p + 4 + i * 4); }
-    EntryError err;
-    decode_set_raster_values(p + kLegacySetRasterBytes, value.which, value.values, err);
+    decode_set_raster_values(p + kLegacySetRasterBytes, value.which, value.values);
     return value;
 }
 
@@ -1438,7 +1460,7 @@ void CompactOp::expand(const DecodedStream& stream, DecodedOp& out) const noexce
                             arena.bytes - prefix);
             } else if constexpr (std::is_same_v<T, BindState>) {
                 std::memcpy(static_cast<void*>(&value), src, offsetof(T, values));
-                bind_state(stream, value.values);
+                bind_state(stream).store(value.values);
             } else if constexpr (std::is_same_v<T, RenderTargets>) {
                 std::memcpy(&value.depth, src, sizeof(Target));
                 std::memcpy(static_cast<void*>(&value), src + sizeof(Target), arena.bytes - sizeof(Target));

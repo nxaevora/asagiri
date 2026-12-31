@@ -929,6 +929,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                                   asagiri_res::QueueState& candidate, const char** out_reason) {
     ProfileTimer timer_total(instance->profile.get(), &Profile::prep_total);
     instance->backend.begin_prepare(*snapshot.batch);
+    candidate.counters.batch_now_ns = 0;
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
@@ -946,9 +947,9 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     }
     auto* reallocs = instance->profile ? &snapshot.batch->prof_decode_reallocs : nullptr;
     stream.reserve_bytes(total_bytes, reallocs);
+    std::string error;
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
-        std::string error;
         {
             asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
@@ -959,6 +960,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                 return reject_list(instance, i, error, out_reason);
             }
         }
+        asagiri_res::PrepTimer prep(*snapshot.batch, snapshot.batch->prof_state_ticks);
         for (auto& op : std::span(stream.ops).subspan(stream.lists.back().op_begin)) {
             if (!instance->backend.prepare(*snapshot.batch, candidate, op, stream, error)) {
                 const std::string location = "offset " + std::to_string(op.offset) + ": " +
@@ -993,7 +995,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
             if (const char* error = capture_present(instance, snapshot, copy)) {
                 return reject_submission(instance, error, out_reason, ASAGIRI_RESULT_UNSUPPORTED);
             }
-            std::string error;
+            error.clear();
             if (!instance->backend.prepare_upload(*snapshot.batch, copy.texture, snapshot.batch->display_upload, error) ||
                 !instance->backend.validate_present(*snapshot.batch, copy.texture, error)) {
                 return reject_list(instance, submission.command_list_count, "present: " + error, out_reason);

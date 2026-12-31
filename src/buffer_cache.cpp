@@ -202,6 +202,108 @@ void PageDigestTable::erase_range(uint64_t lo, uint64_t hi) {
     }
 }
 
+static size_t subpage_home(uint64_t address, uint32_t length, size_t capacity) {
+    const auto hash = (address * 0x9e3779b185ebca87ull) ^ (length * 0xbf58476d1ce4e5b9ull);
+    return hash >> (64 - std::countr_zero(capacity));
+}
+
+size_t SubpageDigestTable::locate(uint64_t address, uint32_t length) const {
+    size_t i = subpage_home(address, length, slots_.size());
+    while (slots_[i] != kNone) {
+        const auto& node = nodes_[slots_[i]];
+        if (node.address == address && node.length == length) { break; }
+        i = (i + 1) & (slots_.size() - 1);
+    }
+    return i;
+}
+
+const asagiri_mem::Digest128* SubpageDigestTable::find(uint64_t address, uint32_t length) const {
+    if (!count_) { return nullptr; }
+    const auto index = slots_[locate(address, length)];
+    return index == kNone ? nullptr : &nodes_[index].digest;
+}
+
+void SubpageDigestTable::clear() noexcept {
+    slots_.clear();
+    nodes_.clear();
+    subpage_pages_.clear();
+    count_ = 0;
+    free_ = kNone;
+}
+
+void SubpageDigestTable::insert(const SubpageDigest& entry) {
+    if (count_ == kMaxSubpageEntries) { clear(); }
+    if (slots_.empty()) { slots_.assign(2 * kMaxSubpageEntries, kNone); }
+    const auto page = entry.address & ~(kPage - 1);
+    subpage_pages_.insert(page);
+    auto& head = subpage_pages_.slots_[subpage_pages_.find(page)].head;
+    uint32_t index = free_;
+    if (index == kNone) {
+        index = uint32_t(nodes_.size());
+        nodes_.emplace_back();
+    } else {
+        free_ = nodes_[index].next;
+    }
+    nodes_[index] = {entry.address, entry.length, head, entry.digest};
+    slots_[locate(entry.address, entry.length)] = index;
+    head = index;
+    ++count_;
+}
+
+void SubpageDigestTable::erase_slot(size_t hole) noexcept {
+    const size_t mask = slots_.size() - 1;
+    for (size_t i = (hole + 1) & mask; slots_[i] != kNone; i = (i + 1) & mask) {
+        const auto& node = nodes_[slots_[i]];
+        const auto start = subpage_home(node.address, node.length, slots_.size());
+        if (((hole - start) & mask) < ((i - start) & mask)) {
+            slots_[hole] = slots_[i];
+            hole = i;
+        }
+    }
+    slots_[hole] = kNone;
+}
+
+void SubpageDigestTable::erase_page(PageSet::Slot& page, uint64_t lo, uint64_t hi) noexcept {
+    auto* link = &page.head;
+    while (*link != kNone) {
+        const auto index = *link;
+        auto& node = nodes_[index];
+        if (node.address < hi && node.address + node.length > lo) {
+            erase_slot(locate(node.address, node.length));
+            *link = node.next;
+            node.next = free_;
+            free_ = index;
+            --count_;
+        } else {
+            link = &node.next;
+        }
+    }
+    if (page.head == kNone) { subpage_pages_.erase(page.page); }
+}
+
+void SubpageDigestTable::erase_range(uint64_t lo, uint64_t hi) noexcept {
+    if (!count_ || hi <= lo) { return; }
+    if (!lo && hi == UINT64_MAX) { clear(); return; }
+    auto& pages = subpage_pages_;
+    const auto first = lo / kPage, last = (hi - 1) / kPage;
+    if ((hi - lo) / kPage <= std::max<size_t>(64, pages.count_ / 4)) {
+        for (auto i = first; count_ && i <= last; ++i) {
+            auto& page = pages.slots_[pages.find(i * kPage)];
+            if (page.epoch == pages.epoch_) { erase_page(page, lo, hi); }
+        }
+        return;
+    }
+    for (size_t i = 0; count_ && i < pages.slots_.size();) {
+        auto& page = pages.slots_[i];
+        if (page.epoch == pages.epoch_ && page.page >= first * kPage && page.page < hi) {
+            const auto before = pages.count_;
+            erase_page(page, lo, hi);
+            if (before != pages.count_) { continue; } // Backward shift may have filled this slot.
+        }
+        ++i;
+    }
+}
+
 DeviceBuffer::~DeviceBuffer() {
     if (buffer) {
         evict();
@@ -292,6 +394,21 @@ bool OwnedSpans::mark_gpu_written(uint64_t address, uint64_t size) {
     return true;
 }
 
+// The caller has already located this uncovered gap. Fold either adjacent
+// interval without a second search through the staged bytes.
+void OwnedSpans::mark_gap(size_t pos, uint64_t start, uint64_t end) {
+    auto it = entries_.begin() + pos;
+    const bool right = it != entries_.end() && it->start == end;
+    if (pos && it[-1].end == start) {
+        it[-1].end = right ? it->end : end;
+        if (right) { entries_.erase(it); }
+    } else if (right) {
+        it->start = start;
+    } else {
+        entries_.insert(it, {start, end});
+    }
+}
+
 bool OwnedSpans::erase_range(uint64_t address, uint64_t size) {
     const auto end = address + std::min(size, UINT64_MAX - address);
     auto first = std::lower_bound(entries_.begin(), entries_.end(), address,
@@ -328,11 +445,18 @@ bool BufferPlan::write_inline(Span span, const void* bytes, std::string& error, 
     bool invalidated = staged_subpages.erase_range(span.address, span.size);
     if (span.size > 64 * kPage) {
         has_large_write = true;
+        // Only boundary pages can have uncovered bytes after a large write.
+        for (auto p : {span.address & ~(kPage - 1), (span.address + span.size - 1) & ~(kPage - 1)}) {
+            if (staged_pages.contains(p)) { restaged_pages.insert(p); }
+        }
         invalidated |= staged_pages.erase_range_and_check(span.address, span.address + span.size);
     } else {
         for (auto p = span.address & ~(kPage - 1); p < span.address + span.size; p += kPage) {
             written_pages.insert(p);
-            invalidated |= staged_pages.erase_and_check(p);
+            if (staged_pages.erase_and_check(p)) {
+                restaged_pages.insert(p);
+                invalidated = true;
+            }
         }
     }
     if (invalidated) { has_fallback = true; }
@@ -574,8 +698,11 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
             const auto limit = cursor + n;
             while (cursor < limit) {
                 const auto& spans = plan.staged_subpages.entries();
-                auto it = std::lower_bound(spans.begin(), spans.end(), cursor,
-                                           [](auto e, uint64_t at) { return e.end <= at; });
+                auto it = spans.end();
+                if (!spans.empty() && spans.back().end > cursor) {
+                    it = std::lower_bound(spans.begin(), spans.end(), cursor,
+                                          [](auto e, uint64_t at) { return e.end <= at; });
+                }
                 if (it != spans.end() && it->start <= cursor) {
                     has_data = true;
                     cursor = std::min(limit, it->end);
@@ -585,20 +712,34 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
                 // Small writes already erase their own pages at commit.
                 if (plan.written_pages.insert(page)) { plan.erased_pages.push_back(page); }
                 const auto* bytes = static_cast<const uint8_t*>(callbacks.memory_find(user, cursor, len));
+                // The gap is contained in one page. A failed exact lookup is a
+                // sparse hole, so hash and copy zeros without an intermediate copy.
+                static constexpr uint8_t zeros[kPage]{};
                 if (bytes) { has_data = true; }
-                else {
-                    stage_scratch_.resize(len);
-                    bool mapped;
-                    if (!asagiri_mem::copy_from_guest(callbacks, user, cursor, stage_scratch_.data(), len, &mapped)) {
-                        error = "invalid guest buffer read at " + std::to_string(cursor);
-                        return false;
+                else { bytes = zeros; }
+                const bool reusable = !plan.batch_writes.overlaps_gpu_written(cursor, len);
+                const auto length = uint32_t(len);
+                asagiri_mem::Digest128 digest;
+                bool hit = false;
+                if (reusable) {
+                    digest = asagiri_mem::hash_bytes_128(bytes, len);
+                    if (plan.profile) { plan.hash_bytes += len; }
+                    // A whole-page upload preceding an interleaved GPU write
+                    // can replace these bytes before subpage copies execute.
+                    if (!plan.restaged_pages.contains(page)) {
+                        std::lock_guard lock(digest_mutex_);
+                        const auto* prev = subpage_digests_.find(cursor, length);
+                        hit = prev && *prev == digest;
                     }
-                    has_data |= mapped;
-                    bytes = stage_scratch_.data();
                 }
-                if (!upload(cursor, bytes, len)) { return false; }
-                if (plan.profile) { ++plan.prof_subpage_uploads; }
-                plan.staged_subpages.mark_gpu_written(cursor, len);
+                if (hit) {
+                    if (plan.profile) { plan.clean_skip_bytes += len; }
+                } else {
+                    if (!upload(cursor, bytes, len)) { return false; }
+                    if (reusable) { plan.subpage_digests.push_back({cursor, length, digest}); }
+                    if (plan.profile) { ++plan.prof_subpage_uploads; }
+                }
+                plan.staged_subpages.mark_gap(size_t(it - spans.begin()), cursor, cursor + len);
                 cursor += len;
             }
 
@@ -786,6 +927,7 @@ void BufferCache::invalidate(uint64_t address, uint64_t size) {
     const auto end = address + std::min(size, UINT64_MAX - address);
     if (trust_write_notify_) { digests_.mark_dirty_range(address, end); }
     else { digests_.erase_range(address, end); }
+    subpage_digests_.erase_range(address, end);
     record_prepare_invalidation_locked(address, end);
 }
 
@@ -793,6 +935,7 @@ void BufferCache::erase_digests(uint64_t address, uint64_t size) {
     std::lock_guard lock(digest_mutex_);
     const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
     digests_.erase_range(address, end);
+    subpage_digests_.erase_range(address, end);
     record_prepare_invalidation_locked(address, end);
 }
 
@@ -801,13 +944,14 @@ void BufferCache::seed_digests(std::span<const PendingDigest> pages, const Range
     std::lock_guard lock(digest_mutex_);
     for (const auto& p : pages) {
         if (live.matches_gpu_written(p.page, kPage, p.token, p.serial)) {
+            subpage_digests_.erase_range(p.page, p.page + kPage);
             digests_.insert_or_assign(p.page, p.digest);
         }
     }
 }
 
 void BufferCache::commit_clean_digests(const BufferPlan& plan) {
-    if (plan.digests.empty() && plan.reverified_pages.empty()) { return; }
+    if (plan.digests.empty() && plan.reverified_pages.empty() && plan.subpage_digests.empty()) { return; }
     std::lock_guard lock(digest_mutex_);
     // An invalidation during preparation must survive publication of this snapshot.
     auto& dirty = in_prepare_invalidated_;
@@ -823,8 +967,8 @@ void BufferCache::commit_clean_digests(const BufferPlan& plan) {
         }
         dirty.resize(count);
     }
-    auto can_mark_clean = [&](uint64_t page) {
-        if (!trust_write_notify_ || in_prepare_clear_all_) { return false; }
+    auto valid = [&](uint64_t page) {
+        if (in_prepare_clear_all_) { return false; }
         if (dirty.empty()) { return true; }
         auto it = std::lower_bound(dirty.begin(), dirty.end(), page,
                                    [](auto e, uint64_t at) { return e.end <= at; });
@@ -837,11 +981,22 @@ void BufferCache::commit_clean_digests(const BufferPlan& plan) {
                (!plan.has_large_write || !plan.batch_writes.overlaps_gpu_written(page, kPage));
     };
     for (const auto& [address, digest] : plan.digests) {
-        if (read_only(address)) { digests_.insert_or_assign(address, digest, can_mark_clean(address)); }
+        // The upload replaces old bytes even if an interleaved write
+        // prevents publication of the whole-page digest.
+        subpage_digests_.erase_range(address, address + kPage);
+        if (read_only(address)) { digests_.insert_or_assign(address, digest, trust_write_notify_ && valid(address)); }
+    }
+    for (const auto& entry : plan.subpage_digests) {
+        // Erase even on a mid-prepare invalidation. An older, shorter
+        // overlapping span may not have been covered by that notification.
+        subpage_digests_.erase_range(entry.address, entry.address + entry.length);
+        if (valid(entry.address & ~(kPage - 1)) && !plan.batch_writes.overlaps_gpu_written(entry.address, entry.length)) {
+            subpage_digests_.insert(entry);
+        }
     }
     if (trust_write_notify_ && !in_prepare_clear_all_) {
         for (auto address : plan.reverified_pages) {
-            if (read_only(address) && can_mark_clean(address)) { digests_.mark_clean(address); }
+            if (read_only(address) && valid(address)) { digests_.mark_clean(address); }
         }
     }
 }
@@ -855,6 +1010,7 @@ void BufferCache::commit_writes(const BufferPlan& plan) noexcept {
     for (const auto& w : plan.writes) {
         const auto end = w.span.address + w.span.size;
         const auto page = (end - 1) / kPage;
+        subpage_digests_.erase_range(w.span.address, end);
         if (page == last_page && w.span.address / kPage == page) { continue; }
         digests_.erase_range(w.span.address, end);
         last_page = page;
