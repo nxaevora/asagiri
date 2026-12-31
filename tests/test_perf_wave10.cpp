@@ -2,14 +2,101 @@
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
 #include "textured_fixture.h"
+#include "record_counts.h"
+
+#include <atomic>
+#include <thread>
 
 #include <cstdlib>
+
+bool asagiri_test_has_reader(asagiri*);
 
 namespace asagiri_res {
 namespace {
 std::string error;
 void check(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "wave10: %s (%s)\n", why, error.c_str()); std::abort(); }
+}
+
+void retire_ranges() {
+    auto owner = std::make_shared<DeviceBuffer>();
+    RangeTable table;
+    for (unsigned i = 0; i < 9; ++i) {
+        table.mark_gpu_written(i * 16, 16, i + 1, 0, 1, i * 16, owner);
+    }
+    check(owner.use_count() == 10, "nine owners");
+    table.mark_read_back(0, 16, 1);
+    table.mark_read_back(16, 16, 2);
+    check(owner.use_count() == 8 && table.raw_entries().size() == 9, "release owners without shifting");
+    table.invalidate(32, 32);
+    table.mark_read_back(64, 8, 5);
+    table.mark_read_back(72, 8, 5);
+    check(!table.overlaps_gpu_written(0, 80) && table.raw_entries().size() > 7, "retire both halves");
+    const auto& entries = table.entries();
+    check(entries.size() == 7 && entries[0].state == RangeState::CLEAN && entries[0].end == 32 &&
+          entries[1].state == RangeState::INVALIDATED && entries[2].device_offset == 64, "compact on query");
+    table.clear();
+    for (unsigned i = 0; i < 9; ++i) {
+        table.mark_gpu_written(16 * i, 16, i, 0, 1, 16 * i);
+    }
+    std::array<RangeEntry, 8> stack;
+    std::vector<RangeEntry> overflow;
+    const auto few = table.query_gpu_written(8, 120, stack, overflow);
+    check(few.data() == stack.data() && few.size() == 8 && !overflow.capacity() &&
+          few[0].device_offset == 8, "eight on stack");
+    const auto many = table.query_gpu_written(0, 144, stack, overflow);
+    check(many.data() == overflow.data() && many.size() == 9, "ninth spills");
+}
+
+void reader_shutdown() {
+    Fixture f;
+    constexpr uint32_t base = 0x80000;
+    static std::atomic<unsigned> waiting;
+    static std::atomic<bool> release;
+    f.find_run = [](void* data, uint64_t addr, uint64_t len, uint64_t* run) {
+        if (addr >= base + 16) {
+            ++waiting;
+            while (!release.load()) { std::this_thread::yield(); }
+        }
+        *run = len;
+        return Fixture::find(data, addr, len);
+    };
+    check(f.init(), "reader fixture");
+    auto& bytes = f.memory[base];
+    bytes.assign(16 * 9, 0xcd);
+    Words commands;
+    for (unsigned i = 0; i < 9; ++i) {
+        commands.insert(commands.end(), {kNvnOpReportCounter, 16, 16, 0, 1, 0, base + 16 * i, 0});
+    }
+    check(f.submit(commands), "publish counters");
+    asagiri_test_wait_retired(f.instance);
+    auto read = [&](uint64_t offset) {
+        asagiri_range range{sizeof(range), kVersion, base + offset, 8};
+        return asagiri_range_need_read(f.instance, &range);
+    };
+    check(read(0) == ASAGIRI_RESULT_OK && read(8) == ASAGIRI_RESULT_OK &&
+          !asagiri_test_has_reader(f.instance), "split counter balances readers");
+    std::thread readers[8];
+    unsigned i = 0;
+    for (auto& t : readers) {
+        t = std::thread([&, offset = 16 * ++i] { check(read(offset) == ASAGIRI_RESULT_OK, "reader exits"); });
+    }
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (waiting.load() != 8) {
+        check(std::chrono::steady_clock::now() < limit, "all readers reach mapping callback");
+        std::this_thread::yield();
+    }
+    // Blocked readers keep the instance alive until shutdown refuses new snapshots.
+    std::thread destroy([&] { check(asagiri_destroy(f.instance) == ASAGIRI_RESULT_OK, "destroy"); });
+    while (read(0) == ASAGIRI_RESULT_OK) {
+        check(std::chrono::steady_clock::now() < limit, "shutdown stops readers");
+        std::this_thread::yield();
+    }
+    release = true;
+    for (auto& t : readers) { t.join(); }
+    destroy.join();
+    f.instance = nullptr;
+    for (unsigned j = 0; j < 9; ++j) { check(bytes[16 * j] != 0xcd, "counter landed before destroy"); }
 }
 
 constexpr uint32_t bank = 0x600000;
@@ -205,6 +292,8 @@ struct PrepareTest {
 } // namespace asagiri_res
 
 int main() {
+    asagiri_res::retire_ranges();
+    asagiri_res::reader_shutdown();
     Fixture f;
     asagiri_res::check(f.init(), "fixture");
     setup(f);

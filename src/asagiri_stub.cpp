@@ -600,13 +600,28 @@ ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSli
     return error;
 }
 
-ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& written, size_t& completed,
+constexpr size_t kLocalReads = 8;
+struct ReadSnapshot {
+    std::array<RangeEntry, kLocalReads> local;
+    std::vector<RangeEntry> overflow;
+    std::span<const RangeEntry> entries;
+
+    void clear() {
+        for (auto& entry : local) { entry.owner.reset(); }
+        overflow.clear();
+        entries = {};
+    }
+};
+
+ReadbackError copy_entries_to_host(asagiri* instance, ReadSnapshot& snapshot, size_t& completed,
                                    std::vector<PendingDigest>& seeds) {
     ProfileTimer timer(instance->profile.get(), &Profile::rb_copy);
     // Resolve every mapping on the caller thread before taking the staging lock.
-    std::vector<uint8_t*> hosts;
-    hosts.reserve(written.size());
-    // Keep the common one-run path allocation-free apart from the host pointers.
+    auto& written = snapshot.entries;
+    uint8_t* local[kLocalReads];
+    std::vector<uint8_t*> extra;
+    size_t count = 0;
+    if (written.size() > kLocalReads) { extra.reserve(written.size()); }
     // A split or hole needs a separate completion list so only mapped bytes land.
     std::vector<RangeEntry> mapped;
     bool split = false, warned = false;
@@ -636,11 +651,21 @@ ReadbackError copy_entries_to_host(asagiri* instance, std::vector<RangeEntry>& w
                     std::memcpy(piece.inline_data.data(), entry.inline_data.data() + (addr - entry.start), run);
                 }
             }
-            hosts.push_back(static_cast<uint8_t*>(host));
+            if (count < kLocalReads) {
+                local[count] = static_cast<uint8_t*>(host);
+            } else {
+                if (count == kLocalReads) { extra.assign(local, local + count); }
+                extra.push_back(static_cast<uint8_t*>(host));
+            }
+            ++count;
             addr += run;
         }
     }
-    if (split) { written.swap(mapped); }
+    auto* hosts = count > kLocalReads ? extra.data() : local;
+    if (split) {
+        snapshot.overflow.swap(mapped);
+        written = snapshot.overflow;
+    }
     if (written.empty()) { return {}; }
 
     auto is_inline = [](const RangeEntry& entry) {
@@ -726,34 +751,61 @@ bool is_inline_immediate(const RangeEntry& entry) {
     return entry.inline_immediate && entry.inline_len && entry.inline_len == entry.end - entry.start;
 }
 
+struct ReaderGuard {
+    asagiri* instance;
+    bool active = false;
+
+    void leave_locked() {
+        if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
+        active = false;
+    }
+    ~ReaderGuard() {
+        if (!active) { return; }
+        std::lock_guard lock(instance->range_mutex);
+        leave_locked();
+    }
+};
+
 ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range& range,
-                                          std::vector<RangeEntry>& written) {
-    ProfileTimer timer(instance->profile.get(), &Profile::rb_wait);
-    std::vector<asagiri_vulkan_handle> fences;
+                                          ReadSnapshot& snapshot, ReaderGuard& reader) {
+    asagiri_vulkan_handle local[kLocalReads];
+    std::vector<asagiri_vulkan_handle> extra;
+    std::span<asagiri_vulkan_handle> fences;
+    auto& written = snapshot.entries;
+    std::unique_lock lock(instance->range_mutex);
+    ++instance->readers;
+    reader.active = true;
+    auto* profile = instance->profile.get();
+    if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
+    ProfileTimer timer(profile, &Profile::rb_wait);
     {
-        std::unique_lock lock(instance->range_mutex);
         for (;;) {
             if (instance->stop.load(std::memory_order_acquire) ||
                 instance->sticky_device_error.load(std::memory_order_acquire)) { return {ASAGIRI_RESULT_UNSUPPORTED}; }
-            written.clear();
-            instance->range_table.query_gpu_written(range.address, range.length, written);
+            written = instance->range_table.query_gpu_written(range.address, range.length, snapshot.local,
+                                                               snapshot.overflow);
             if (std::none_of(written.begin(), written.end(), [&](const auto& entry) {
                     return !is_inline_immediate(entry) && entry.writer_fence &&
                            entry.writer_serial > instance->recorded_serial;
                 })) { break; }
             instance->record_done_cv.wait(lock);
         }
+        if (written.size() > kLocalReads) { extra.resize(written.size()); }
+        auto* storage = extra.empty() ? local : extra.data();
+        fences = {storage, size_t(0)};
         for (const RangeEntry& entry : written) {
             if (is_inline_immediate(entry)) { continue; }
             if (entry.writer_serial && !entry.device_buffer) { return {ASAGIRI_RESULT_UNSUPPORTED}; }
             const auto fence = entry.writer_fence;
             if (fence != 0 && std::find(fences.begin(), fences.end(), fence) == fences.end()) {
-                fences.push_back(fence);
+                storage[fences.size()] = fence;
+                fences = {storage, fences.size() + 1};
             }
         }
         if (fences.empty()) { return {}; }
         // Pin the snapshot after all allocations succeed, before completion can retire a fence.
         ++instance->range_fence_waiters;
+        lock.unlock();
     }
     // Release the pin before any engine callback or readback submission, even on a failed wait.
     struct WaiterGuard {
@@ -1451,36 +1503,28 @@ extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagi
     asagiri_range copy{};
     const asagiri_result check = validate_range_call(instance, range, kRangeReadCall, &copy);
     if (check != ASAGIRI_RESULT_OK) { return check; }
-    std::vector<RangeEntry> written;
-    {
-        std::lock_guard lock(instance->range_mutex);
-        ++instance->readers;
-    }
-    struct Reader {
-        asagiri* instance;
-        ~Reader() {
-            std::lock_guard lock(instance->range_mutex);
-            if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
-        }
-    } reader{instance};
-    if (auto* profile = instance->profile.get()) {
-        profile->rb_calls.fetch_add(1, std::memory_order_relaxed);
-    }
+    ReaderGuard reader{instance};
     try {
-        const auto wait = wait_for_range_writers(instance, copy, written);
+        ReadSnapshot snapshot;
+        const auto wait = wait_for_range_writers(instance, copy, snapshot, reader);
         if (wait.vk != VK_SUCCESS) {
             log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait.vk);
         }
         if (wait.result != ASAGIRI_RESULT_OK) { return wait.result; }
         size_t completed = 0;
         std::vector<PendingDigest> seeds;
-        const auto error = copy_entries_to_host(instance, written, completed, seeds);
-        if (completed) {
+        const auto error = copy_entries_to_host(instance, snapshot, completed, seeds);
+        {
             std::lock_guard lock(instance->range_mutex);
-            if (error.result == ASAGIRI_RESULT_OK && !seeds.empty()) {
-                instance->backend.buffers.seed_digests(seeds, instance->range_table);
+            if (completed) {
+                if (error.result == ASAGIRI_RESULT_OK && !seeds.empty()) {
+                    instance->backend.buffers.seed_digests(seeds, instance->range_table);
+                }
+                instance->range_table.mark_read_back(snapshot.entries.first(completed));
             }
-            instance->range_table.mark_read_back(std::span(written).first(completed));
+            // Destruction may reclaim the device as soon as the last reader leaves.
+            snapshot.clear();
+            if (error.result == ASAGIRI_RESULT_OK) { reader.leave_locked(); }
         }
         if (error.result != ASAGIRI_RESULT_OK) { log_readback_error(instance, error); }
         return error.result;

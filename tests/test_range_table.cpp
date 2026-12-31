@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -22,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+bool asagiri_test_has_reader(asagiri*);
 asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance);
 extern "C" const char* asagiri_validate_range(const asagiri_range* range);
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
@@ -1134,7 +1136,9 @@ void test_range_differential() {
         }
         std::array<Byte, 128> actual{};
         uint64_t previous = 0;
-        for (const auto& e : table.entries()) {
+        // Check the raw intervals too, leaving adjacent completions unmerged across operations.
+        const auto& snapshot = trial % 32 ? table.raw_entries() : table.entries();
+        for (const auto& e : snapshot) {
             if (e.start < previous || e.end <= e.start || e.end > actual.size() ||
                 (e.inline_len && (e.inline_len != e.end - e.start || e.inline_len > kRangeInlineMaxBytes))) {
                 expect_true("valid differential intervals", false);
@@ -1499,6 +1503,10 @@ void test_range_need_read_wait_failure_keeps_range() {
     asagiri_range read_range = make_range(kBaseAddress, kRangeSize);
     expect_result("range_need_read wait failure", asagiri_range_need_read(instance, &read_range),
                   ASAGIRI_RESULT_UNSUPPORTED);
+    if (asagiri_test_has_reader(instance)) {
+        std::fprintf(stderr, "reader leaked after fence failure\n");
+        std::abort();
+    }
     expect_true("wait failure logs one error", state.error_count == 1);
     expect_true("wait failure does not call memory_find", state.finds.empty());
     const std::vector<EntryView> entries = read_entries(instance);

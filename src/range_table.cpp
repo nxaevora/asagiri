@@ -319,6 +319,28 @@ bool RangeTable::overlaps_gpu_written(uint64_t address, uint64_t length) const n
     return false;
 }
 
+// Keep small snapshots on the caller's stack. Fall back to the full query
+// only when a ninth disjoint writer actually overlaps the requested range.
+std::span<const RangeEntry> RangeTable::query_gpu_written(uint64_t address, uint64_t length,
+                                                         std::span<RangeEntry> scratch,
+                                                         std::vector<RangeEntry>& overflow) const {
+    if (!range_ok(address, length)) { return {}; }
+    const uint64_t end = address + length;
+    size_t count = 0;
+    for (auto it = first_after(entries_, address); it != entries_.end() && it->start < end; ++it) {
+        if (it->state != RangeState::GPU_WRITTEN) { continue; }
+        auto piece = clipped(*it, std::max(it->start, address), std::min(it->end, end));
+        if (count && merge_adjacent(scratch[count - 1], piece)) { continue; }
+        if (count == scratch.size()) {
+            overflow.clear();
+            query_gpu_written(address, length, overflow);
+            return overflow;
+        }
+        scratch[count++] = std::move(piece);
+    }
+    return scratch.first(count);
+}
+
 void RangeTable::query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const {
     if (!range_ok(address, length)) { return; }
     const uint64_t end = address + length;
@@ -362,12 +384,23 @@ void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writ
 }
 
 void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
-    compact_if_needed();
-    // Reconcile the snapshot with live ownership in one pass. A concurrent CPU
-    // invalidation or a newer submission can split or replace any old writer.
+    // A concurrent CPU invalidation or newer submission may have split or
+    // replaced a writer. Retire exact matches without moving the suffix.
     if (completed.size() <= 16) {
         for (const auto& entry : completed) {
-            if (entry.start < entry.end) { transition(entries_, entry.start, entry.end, &entry); }
+            if (entry.start >= entry.end) { continue; }
+            auto it = first_after(entries_, entry.start);
+            if (it == entries_.end() || it->start != entry.start || it->end != entry.end) {
+                transition(entries_, entry.start, entry.end, &entry);
+                continue;
+            }
+            if (it->state != RangeState::GPU_WRITTEN || it->writer_sync_token != entry.writer_sync_token ||
+                it->writer_serial != entry.writer_serial) { continue; }
+            *it = {it->start, it->end, RangeState::CLEAN, 0, 0, it->device_buffer, it->device_offset, {}};
+            if ((it != entries_.begin() && can_merge(it[-1], *it)) ||
+                (it + 1 != entries_.end() && can_merge(*it, it[1]))) {
+                needs_compact_ = true;
+            }
         }
         return;
     }
@@ -391,6 +424,7 @@ void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
         push_clipped(out, entry, cursor, entry.end);
     }
     entries_.swap(out);
+    needs_compact_ = false;
 }
 
 void RangeTable::invalidate(uint64_t address, uint64_t length) {

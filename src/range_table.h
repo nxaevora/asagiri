@@ -63,6 +63,8 @@ public:
     bool overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept;
     // Appends the GPU_WRITTEN sub-ranges that overlap [address, address + length), clipped to it.
     void query_gpu_written(uint64_t address, uint64_t length, std::vector<RangeEntry>& out) const;
+    std::span<const RangeEntry> query_gpu_written(uint64_t address, uint64_t length, std::span<RangeEntry> scratch,
+                                                 std::vector<RangeEntry>& overflow) const;
     // Retires a completed writer's fence without discarding its pending device data.
     void clear_writer_fence(uint64_t writer_sync_token, uint64_t serial = 0) noexcept;
     // Marks [address, address + length) CLEAN only where the state is GPU_WRITTEN and the token matches.
@@ -76,7 +78,7 @@ public:
         compact_if_needed();
         return entries_;
     }
-    // Sorted and disjoint. Adjacent invalidated entries may still be separate.
+    // Sorted and disjoint. Adjacent clean or invalidated entries may still be separate.
     const std::vector<RangeEntry>& raw_entries() const noexcept { return entries_; }
 
 private:
