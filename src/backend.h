@@ -245,7 +245,7 @@ struct PrepareCache {
 };
 
 // Snapshot of the inputs to one validated memo entry. A new batch expires
-// both snapshots, and a table clear or replacement invalidates the index.
+// all snapshots, and a table clear or replacement invalidates the index.
 struct LastStageHit {
     uint32_t epoch = 0, memo_index = 0, memo_id = 0, key_words = 0;
     uint64_t memo_gen = 0, shader_uid = 0;
@@ -268,7 +268,28 @@ struct Batch {
     }
     uint64_t persist_memo_gen = 1, object_notify_gen = 1;
     uint32_t max_persist_memo_id = 0, transient_memo_id = kMaxPersistMemoIds + 1, next_sample_id = 0;
-    LastStageHit last_stage_hit[2];
+    // Promote hits by swapping byte indices instead of copying the UBO snapshots.
+    static constexpr size_t kLastStageHitWays = 4;
+    struct StageHits {
+        LastStageHit entries[kLastStageHitWays];
+        std::array<uint8_t, kLastStageHitWays> order{};
+        StageHits() {
+            for (uint8_t i = 0; i < order.size(); ++i) { order[i] = i; }
+        }
+        LastStageHit& front() { return entries[order.front()]; }
+        LastStageHit& replace() {
+            const auto victim = order.back();
+            for (auto i = order.size() - 1; i; --i) { order[i] = order[i - 1]; }
+            order.front() = victim;
+            return front();
+        }
+    } last_stage_hit[2];
+    struct PaddedHit {
+        Span span;
+        uint64_t serial = 0;
+        uint32_t writes = 0, slot = 0;
+    };
+    std::array<PaddedHit, 16> padded_hit_cache{};
     uint32_t stage_memo_epoch = 1;
     struct ProgramCacheSlot {
         asagiri_vk::ShaderKey key;

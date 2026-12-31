@@ -226,7 +226,8 @@ struct BufferPlan {
         uint64_t page = UINT64_MAX;
         size_t write_rev = 0;
     };
-    std::array<StagedPageCacheEntry, 8> last_staged_page{};
+    static constexpr size_t kLastStagedPages = 64;
+    std::array<StagedPageCacheEntry, kLastStagedPages> last_staged_page{};
 
     struct StagedSpanSlot {
         uint64_t address = 0;

@@ -244,7 +244,7 @@ struct PrepareTest {
         check(issue(1) == id && lookups == 1, "consecutive hit skips handle reads");
         sparse = true;
         // Force both caches cold against the synthetic sparse mapping.
-        b.last_stage_hit[1].epoch = 0;
+        for (auto& last : b.last_stage_hit[1].entries) { last.epoch = 0; }
         b.ubo_page_cache.fill({});
         lookups = 0;
         check(issue(1) == id && lookups == 10, "sparse words match");

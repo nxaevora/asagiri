@@ -189,7 +189,7 @@ void pages(Fixture& f) {
     };
     auto slot = [&](uint64_t address) -> const BufferPlan::StagedPageCacheEntry& {
         const auto p = address / page;
-        return plan.last_staged_page[(p ^ (p >> 5)) & 7];
+        return plan.last_staged_page[(p ^ (p >> 6)) & (BufferPlan::kLastStagedPages - 1)];
     };
     reset();
     for (unsigned i = 0; i < 8; ++i) {

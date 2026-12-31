@@ -425,15 +425,24 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         if (span.valid()) {
             span.size = std::min<uint64_t>(span.size, meta.dyn_cb_bytes[d]);
-            if (!batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
-                uint32_t slot, epoch;
+            // A successfully staged slot stays pinned for this serial. Any new
+            // GPU-written interval requires a fresh ownership check.
+            const auto hash = (span.address ^ (span.size << 32)) * 0x9e3779b185ebca87ull;
+            auto& hit = batch.padded_hit_cache[hash >> 60];
+            uint32_t slot = UINT32_MAX;
+            if (hit.serial == batch.plan.serial && hit.writes == batch.plan.batch_writes_rev &&
+                hit.span.address == span.address && hit.span.size == span.size) {
+                slot = hit.slot;
+            } else if (!batch.plan.owned.overlaps_gpu_written(span.address, span.size)) {
+                uint32_t epoch;
                 if (!padded(span, slot, epoch)) { return false; }
-                if (slot != UINT32_MAX) {
-                    pass.dyn_cb[d] = {slot, 0};
-                    pass.dyn_padded_mask |= uint8_t(1u << d);
-                    dynamic_mask |= 1u << d;
-                    continue;
-                }
+                if (slot != UINT32_MAX) { hit = {span, batch.plan.serial, batch.plan.batch_writes_rev, slot}; }
+            }
+            if (slot != UINT32_MAX) {
+                pass.dyn_cb[d] = {slot, 0};
+                pass.dyn_padded_mask |= uint8_t(1u << d);
+                dynamic_mask |= 1u << d;
+                continue;
             }
         }
         static_mask |= 1u << (e.source_bank - 3);
@@ -479,7 +488,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const uint64_t ssbo_key = meta.uses_bank0 && !no_gfx_ssbos(b) ? batch.ssbo_bind_rev + 1 : 0;
     const auto tex_gen = submit_tex_init_.generation();
     auto remember = [&](const StageMemo& entry) {
-        auto& last = batch.last_stage_hit[stage];
+        auto& last = batch.last_stage_hit[stage].replace();
         last.epoch = batch.stage_memo_epoch;
         last.memo_gen = persist_memo_gen_;
         last.memo_index = uint32_t(&entry - persist_stage_memo_[stage].data());
@@ -505,8 +514,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     };
     if (eligible) {
         auto& table = persist_stage_memo_[stage];
-        auto& last = batch.last_stage_hit[stage];
-        auto matches = [&] {
+        auto& hits = batch.last_stage_hit[stage];
+        auto matches = [&](const LastStageHit& last) {
             if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
                 last.shader_uid != pass.shader->uid || last.dynamic_mask != dynamic_mask ||
                 last.batch_writes_rev != batch.plan.batch_writes_rev || last.memo_index >= table.size()) {
@@ -554,7 +563,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
             return true;
         };
-        if (matches()) {
+        for (auto& way : hits.order) {
+            auto& last = hits.entries[way];
+            if (!matches(last)) { continue; }
+            std::swap(way, hits.order.front());
             last.ubo_rev = b.ubo_rev[stage];
             if (batch.plan.profile) { ++batch.prof_last_stage_hits; }
             return reuse(table[last.memo_index]);

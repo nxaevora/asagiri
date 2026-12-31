@@ -205,6 +205,126 @@ void run() {
 }
 } // namespace wave18_buffers
 
+namespace asagiri_res {
+struct PrepareTest {
+    static const Stage& vertex(Backend& backend, Batch& batch) {
+        Work work;
+        Draw draw{};
+        std::string error;
+        CHECK(backend.prepare_stage(batch, work, batch.initial, 0, &draw, error));
+        return batch.stages.back();
+    }
+};
+} // namespace asagiri_res
+
+namespace wave18_cache {
+using namespace asagiri_res;
+
+// T2. Each program creates distinct VS and FS shader UIDs. Warm up the
+// texture upload first so even the first FS can populate the memo.
+void alternating(Fixture& f) {
+    auto list = draw(0, kFloat, kUniform, 4);
+    CHECK(f.submit(list, kTarget) && verify(f, 0));
+    asagiri_test_wait_retired(f.instance);
+    const auto& p = *asagiri_test_profile(f.instance);
+    const auto hits = p.last_stage_hits.load(), shorts = p.padded_short.load();
+    Words program;
+    for (size_t i = 0; i < list.size();) {
+        const auto end = i + 4 + list[i + 1] / 4;
+        if (list[i] == kNvnOpBindProgram) { program.assign(list.begin() + i, list.begin() + end); }
+        i = end;
+    }
+    CHECK(!program.empty());
+    const Words issue(list.end() - 14, list.end());
+    for (unsigned i = 1; i < 60; ++i) {
+        const auto id = kProgram + i % 3;
+        f.programs[id] = f.programs[kProgram];
+        program[4] = program[4 + program[2] / 4 + 2] = id;
+        list.insert(list.end(), program.begin(), program.end());
+        list.insert(list.end(), issue.begin(), issue.end());
+    }
+    CHECK(f.submit(list, kTarget) && verify(f, 0));
+    asagiri_test_wait_retired(f.instance);
+    CHECK(p.last_stage_hits == hits + 2 * (60 - 3));
+    CHECK(p.padded_short == shorts + 1);
+}
+
+void run() {
+    auto fixture = std::make_unique<Fixture>();
+    auto& f = *fixture;
+    CHECK(f.init());
+    setup(f);
+    alternating(f);
+
+    auto profile = std::make_unique<Profile>();
+    auto objects = std::make_unique<asagiri_objects::Cache>();
+    auto backend = std::make_unique<Backend>();
+    auto batch = std::make_unique<Batch>();
+    asagiri_create_info info{};
+    info.host_memory_type_index = f.host_type;
+    info.user_data = &f;
+    info.callbacks.memory_find = Fixture::find;
+    info.callbacks.object_find = Fixture::object;
+    info.callbacks.shader_get = [](void* user, uint64_t, uint64_t, uint32_t stage, asagiri_shader* shader) {
+        *shader = static_cast<Fixture*>(user)->shaders.at(stage);
+        return ASAGIRI_RESULT_OK;
+    };
+    backend->init(f.ctx.device, f.ctx.vk.loader, info, *objects);
+    auto& cache = backend->buffers;
+    auto& plan = batch->plan;
+    plan.profile = profile.get();
+    plan.defer_subpages = true;
+    plan.serial = 1;
+    cache.begin_prepare();
+    std::string error;
+
+    // New offsets on the second pass exclude hits in the exact span cache.
+    constexpr uint64_t base = 0x800000, page = 4096;
+    f.memory[base].resize(64 * page);
+    for (uint64_t off : {0u, 64u}) {
+        for (unsigned i = 0; i < 64; ++i) {
+            const Span span{base + i * page + off, 16};
+            CHECK(cache.stage(plan, span, "UBO", info.callbacks, &f, error));
+        }
+    }
+    CHECK(plan.span_hits == 64 && plan.hash_page_total == 64);
+
+    auto& bindings = batch->initial.bindings;
+    bindings.active_program[0] = {kProgram, 1, 1, 1, 1};
+    bindings.set_buffer(0, 0, 0, kUniform, 4);
+    auto issue = [&]() -> const Stage& { return PrepareTest::vertex(*backend, *batch); };
+    CHECK(issue().dyn_padded_mask == 1 && issue().dyn_padded_mask == 1 && plan.prof_padded_short == 1);
+    CHECK(plan.write({kUniform + 8, 4}, error));
+    CHECK(issue().dyn_padded_mask == 1);
+    const auto after_disjoint = plan.prof_padded_short;
+    CHECK(plan.write({kUniform, 4}, error));
+    const auto& owned = issue();
+    CHECK(!owned.dyn_padded_mask && !owned.dynamic(0));
+    CHECK(after_disjoint == 2);
+    const auto device = owned.descriptors.view(batch->descriptors).front().device;
+    CHECK(device.address == kUniform && device.size == 4);
+
+    // Pin the remaining slots in this serial. Two attempts at the same new
+    // address must both reach the pool and use the host fallback.
+    for (uint32_t i = 1; i < kMaxPaddedSlots; ++i) {
+        uint32_t slot, epoch;
+        CHECK(cache.stage_padded_ubo(plan, {base + i * 16, 4}, "UBO", info.callbacks, &f, slot, epoch, error));
+        CHECK(slot == i);
+    }
+    bindings.set_buffer(0, 0, 0, kUniform + 256, 4);
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto before = plan.prof_padded_short;
+        const auto& fallback = issue();
+        CHECK(!fallback.dynamic(0) && fallback.descriptors.view(batch->descriptors).front().host.buffer);
+        CHECK(plan.prof_padded_short > before);
+        for (auto& entry : batch->padded_hit_cache) { CHECK(entry.slot != UINT32_MAX); }
+    }
+    cache.end_prepare();
+    cache.rollback_padded_ubos(plan);
+    backend->staging.discard_submission(plan.serial);
+}
+} // namespace wave18_cache
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -212,4 +332,5 @@ int main() {
     setenv("ASAGIRI_PROFILE", "1", 1);
 #endif
     wave18_buffers::run();
+    wave18_cache::run();
 }

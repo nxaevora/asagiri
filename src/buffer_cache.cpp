@@ -573,7 +573,7 @@ bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asa
     const auto end = span.address + span.size;
     const auto page = span.address / kPage;
     const bool single = !plan.has_large_write && span.size <= kPage && page == (end - 1) / kPage;
-    auto& cached = plan.last_staged_page[(page ^ (page >> 5)) & 7];
+    auto& cached = plan.last_staged_page[(page ^ (page >> 6)) & (BufferPlan::kLastStagedPages - 1)];
     if (single && cached.page == page && cached.write_rev == plan.writes.size()) {
         if (plan.profile) { ++plan.span_hits; }
         return true;

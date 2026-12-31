@@ -238,9 +238,9 @@ struct PrepareTest {
               "T6 identical packed handles across page boundary");
         check(page_calls == 2 && (split ? exact_calls == 3 : !exact_calls), "T6 fast hit skips second read");
         // A stale index must fall back to re-reading the split handle words.
-        auto& last = b.last_stage_hit[0];
-        ++last.memo_id;
-        check(issue().memo_id == id && last.memo_id == id && page_calls == 2 &&
+        auto& hits = b.last_stage_hit[0];
+        ++hits.front().memo_id;
+        check(issue().memo_id == id && hits.front().memo_id == id && page_calls == 2 &&
               (split ? exact_calls == 6 : !exact_calls), "T6 stale ID, cached pair or exact fallback");
         check(b.plan.write({kBank + 4096, 4}, error), "T6 second page becomes owned");
         Work work;
