@@ -433,6 +433,19 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const DecodedTic& tic, uint3
     desc.tile_z = tic.tile_z;
     auto image = create_image(desc, format, error);
     if (image) {
+        // find_tic prefers newer entries at the same base and nearer array aliases.
+        // An overlapping insertion can supersede a previously resolved view without an eviction.
+        bool shadows = false;
+        for (auto it = by_gva_.upper_bound(tic.gva); it != by_gva_.begin();) {
+            --it;
+            const auto delta = tic.gva - it->first;
+            if (delta >= max_storage_size_) { break; }
+            if (delta < it->second.image->storage_size) {
+                shadows = true;
+                ++it->second.image->layout_rev;
+            }
+        }
+        if (shadows) { ++generation_; }
         by_gva_.emplace(tic.gva, Entry{0, image});
         max_storage_size_ = std::max(max_storage_size_, image->storage_size);
     }
@@ -651,7 +664,7 @@ std::shared_ptr<TextureSampler> TextureCache::fallback_sampler(std::string& erro
 }
 
 bool TextureCache::null_sampled(VkCommandBuffer cb, VkImageViewType type, bool shadow, VkDescriptorImageInfo& out,
-                                std::string& error) {
+                                std::string& error, std::shared_ptr<TextureSampler>* out_sampler) {
     out = {};
     auto image = fallback(shadow ? FormatKind::Depth : FormatKind::Unorm, type, error);
     if (!image) { return false; }
@@ -697,6 +710,7 @@ bool TextureCache::null_sampled(VkCommandBuffer cb, VkImageViewType type, bool s
         }
     }
     out = {sample->sampler, sampled_view, layout};
+    if (out_sampler) { *out_sampler = sample; }
     return true;
 }
 

@@ -29,7 +29,7 @@ bool fail(std::string& error, const char* reason) {
 } // namespace
 
 Backend::~Backend() {
-    if (constants_) { vk_->destroyBuffer(device_, constants_, nullptr); }
+    if (auto buffer = constants_.load(std::memory_order_relaxed)) { vk_->destroyBuffer(device_, buffer, nullptr); }
     if (constants_memory_) { memory_.free_host_dedicated(constants_memory_); }
     pipelines_.reset();
     shaders_.shutdown();
@@ -432,7 +432,9 @@ bool Backend::prepare_draw(Batch& batch, QueueState& candidate, Work& work, cons
 
 // All offsets satisfy the maximum Vulkan uniform buffer alignment. No submission rewrites this storage.
 bool Backend::init_constants(std::string& error) {
-    if (constants_) { return true; }
+    if (constants_buffer()) { return true; }
+    std::lock_guard lock(constants_mutex_);
+    if (constants_.load(std::memory_order_relaxed)) { return true; }
     VkBufferCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     info.size = 66560;
@@ -472,8 +474,8 @@ bool Backend::init_constants(std::string& error) {
         if (memory) { memory_.free_host_dedicated(memory); }
         return fail(error, "constant buffer initialization failed");
     }
-    constants_ = buffer;
     constants_memory_ = memory;
+    constants_.store(buffer, std::memory_order_release);
     return true;
 }
 
@@ -512,12 +514,36 @@ void Batch::flush_profile_ticks() const {
     p.hash_wait.fetch_add(plan.prof_hash_wait_ticks, std::memory_order_relaxed);
 }
 
+void Backend::clear_memo() noexcept {
+    for (auto& table : persist_stage_memo_) { table.clear(); }
+    std::memset(stage_memo_rr_, 0, sizeof(stage_memo_rr_));
+    persist_keys_.clear();
+    transient_keys_.clear();
+    persist_memo_descs_.clear();
+    persist_memo_sample_refs_.clear();
+    next_persist_memo_id_ = 0;
+    ++persist_memo_gen_;
+}
+
+void Backend::begin_prepare(Batch& batch) noexcept {
+    // Never recycle an ID in a batch. Use transient IDs until the next submission boundary.
+    if (next_persist_memo_id_ >= kMaxPersistMemoIds) { clear_memo(); }
+    transient_keys_.clear();
+    batch.persist_memo_gen = persist_memo_gen_;
+    batch.object_notify_gen = object_notify_gen_.load(std::memory_order_acquire);
+}
+
+void Backend::rollback_textures() noexcept {
+    submit_tex_init_.finish(false);
+    persist_samples_.clear();
+    clear_memo();
+}
+
 void Batch::reset() noexcept {
     prep_cache = {};
-    stage_memo_keys.clear();
-    memo_tex_spans.clear();
+    max_persist_memo_id = next_sample_id = 0;
+    transient_memo_id = kMaxPersistMemoIds + 1;
     if (!++stage_memo_epoch) {
-        for (auto& table : stage_memo) { table.clear(); }
         program_cache.fill({});
         ubo_page_cache.fill({});
         stage_memo_epoch = 1;
@@ -527,6 +553,7 @@ void Batch::reset() noexcept {
     zero_cb = {};
     scratch = nullptr;
     arena = nullptr;
+    slot_stage_sets = nullptr;
     invalidations.clear();
     initial = {};
     plan.reset();
@@ -540,7 +567,6 @@ void Batch::reset() noexcept {
     stages.clear();
     descriptors.clear();
     desc_samples.clear();
-    samples.clear();
     indexed_stages.clear();
     indexed_samples.clear();
     upload_levels.clear();
@@ -592,9 +618,26 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     batch.storage_images.clear();
     if (batch.arena) { batch.arena->updates = 0; }
     record_.resolved_samples.clear();
-    record_.resolved_samples.resize(size_t(batch.samples.max_id()) + 1);
-    record_.stage_sets.clear();
-    record_.stage_sets.resize(size_t(batch.prep_cache.next_memo_id) + 1);
+    record_.resolved_samples.resize(size_t(batch.next_sample_id) + 1);
+    ++record_.barrier_serial;
+    const size_t ids = batch.transient_memo_id > kMaxPersistMemoIds + 1
+                       ? batch.transient_memo_id : size_t(batch.max_persist_memo_id) + 1;
+    if (record_.memo_access.size() < ids) { record_.memo_access.resize(ids); }
+    record_.transient_stage_sets.clear();
+    if (auto* slot = batch.slot_stage_sets) {
+        const auto dgen = resource_destroy_gen(), tgen = textures_.generation();
+        if (slot->pending_reset || slot->destroy_gen != dgen || slot->tex_gen != tgen ||
+            slot->memo_gen != batch.persist_memo_gen) {
+            slot->reset(dgen, tgen, batch.persist_memo_gen);
+        }
+        if (batch.max_persist_memo_id >= slot->buckets.size()) {
+            slot->buckets.resize(size_t(batch.max_persist_memo_id) + 1);
+        }
+        record_.transient_stage_sets.resize(batch.transient_memo_id - (kMaxPersistMemoIds + 1));
+    } else {
+        // Standalone command recordings have no persistent owner.
+        record_.transient_stage_sets.resize(ids);
+    }
     batch.previous_counters = feedback_counters_;
     batch.previous_offset = counter_offset_;
     batch.recording_started = true;
@@ -746,6 +789,11 @@ bool Backend::record_expanded(Batch& batch, VkCommandBuffer cb, State& state, co
 
 void Backend::finish(Batch& batch, bool submitted) {
     record_.memo = {};
+    // Only the current batch and its slot may retain leases after recording.
+    for (auto& sample : record_.resolved_samples) {
+        sample.image.reset();
+        sample.sampler.reset();
+    }
     if (auto* p = batch.plan.profile; p && batch.recording_started) {
         p->memo_hit.fetch_add(batch.prof_memo_hit, std::memory_order_relaxed);
         p->memo_miss.fetch_add(batch.prof_memo_miss, std::memory_order_relaxed);

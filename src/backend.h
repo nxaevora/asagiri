@@ -52,7 +52,12 @@ struct UploadLevel {
     uint32_t mip, layer;
 };
 
+inline constexpr uint32_t kMaxPersistSamples = 8192;
+inline constexpr uint32_t kMaxPersistMemoIds = 4096;
+
 struct Sample {
+    uint64_t persist_stamp = 0;
+    uint32_t persist_slot_id = UINT32_MAX;
     uint32_t cache_id = 0;
     asagiri_tex::DecodedTic tic;
     asagiri_tex::SamplerKey sampler;
@@ -74,28 +79,27 @@ public:
     };
     struct Entry {
         Key key{};
-        uint64_t tex_gen = 0;
-        uint32_t epoch = 0, sample_index = UINT32_MAX;
+        Sample value;
+        std::array<uint32_t, 8> tic_words{}, tsc_words{};
         Span tic, tsc, image;
-        uint32_t writes = 0;
-        bool valid = false;
+        uint64_t tex_gen = 0, object_notify_gen = 0, validated_serial = 0;
+        uint32_t writes = 0, batch_sample_index = UINT32_MAX, persist_slot_id = 0;
+        bool valid = false, cross_frame_ok = false;
     };
     Entry& lookup(Key key);
-    uint32_t epoch() const noexcept { return epoch_; }
-    uint32_t max_id() const noexcept { return next_id_; }
-    uint32_t issue_id() noexcept { return next_id_ == UINT32_MAX ? 0 : ++next_id_; }
+    Entry& at(uint32_t index) { return entries_[index]; }
+    uint64_t gen() const noexcept { return generation_; }
+    size_t size() const noexcept { return entries_.size(); }
     void clear() noexcept {
-        used_ = next_id_ = 0;
-        if (!++epoch_) {
-            for (auto& slot : slots_) { slot.epoch = 0; }
-            epoch_ = 1;
-        }
+        entries_.clear();
+        std::fill(slots_.begin(), slots_.end(), 0);
+        ++generation_;
     }
 private:
-    uint32_t next_id_ = 0, epoch_ = 1;
-    std::vector<Entry> slots_;
-    size_t used_ = 0;
-    Entry& locate(Key key);
+    uint64_t generation_ = 1;
+    std::vector<Entry> entries_;
+    std::vector<uint32_t> slots_; // Dense index + 1. Rehashing never renumbers live samples.
+    uint32_t& locate(Key key);
 };
 
 struct Descriptor {
@@ -135,14 +139,16 @@ inline void split_dynamic_offset(VkDeviceSize raw, VkDeviceSize& base, uint32_t&
 
 struct Stage {
     Span dyn_cb[asagiri_vk::kMaxDynamicCb]{};
+    uint64_t static_dev_mask = 0;
     uint32_t memo_id = 0;
+    bool static_dev_overflow = false;
     // Batch::shaders owns the bases and their specialized interfaces until reset.
     asagiri_vk::CachedShader* shader = nullptr;
     asagiri_vk::InterfaceKey interface_key;
     Slice<Descriptor> descriptors;
     uint32_t indexed_stage = UINT32_MAX;
 };
-static_assert(std::is_trivially_destructible_v<Stage> && sizeof(Stage) <= 112);
+static_assert(std::is_trivially_destructible_v<Stage> && sizeof(Stage) <= 120);
 
 struct IndexedStageData {
     Slice<Sample> table, shadows;
@@ -189,16 +195,16 @@ struct alignas(64) StageMemo {
     using Key = std::array<uint64_t, 9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16)>;
     static_assert(9 + (asagiri_vk::kMaxMemoTex + 1) / 2 + 2 * (15 + 16) <= Key{}.size());
     static_assert(Key{}.size() <= UINT8_MAX);
-    uint64_t hash = 0;
-    uint32_t epoch = 0, key_begin = 0, writes = 0;
-    uint32_t tex_span_begin = 0, tex_span_count = 0;
-    uint32_t id = 0;
-    Slice<Descriptor> descriptors;
+    uint64_t hash = 0, validated_serial = 0, bank1 = 0;
+    uint64_t tex_gen = 0, object_notify_gen = 0, samples_gen = 0, static_dev_mask = 0;
+    uint32_t key_begin = 0, writes = 0, tex_span_begin = 0, tex_span_count = 0, id = 0;
+    uint32_t sample_begin = 0, sample_count = 0;
+    Slice<Descriptor> template_descriptors, batch_descriptors;
     asagiri_vk::InterfaceKey interface_key;
     uint8_t key_words = 0;
-    bool has_host_ubo = false;
+    bool has_host_ubo = false, persist_ok = false, static_dev_overflow = false;
 };
-static_assert(sizeof(StageMemo) <= 64);
+static_assert(sizeof(StageMemo) <= 128);
 
 bool same_framebuffer(const asagiri_vk::FramebufferKey&, const asagiri_vk::FramebufferKey&);
 
@@ -209,7 +215,6 @@ struct PrepareCache {
         asagiri_vk::HotBufferSlot slots[5][16]{};
         StagingSlice slice;
     } driver_cb;
-    uint32_t next_memo_id = 0;
     struct Cb2Cache {
         uint32_t rev = 0;
         StagingSlice slice;
@@ -233,17 +238,13 @@ struct Batch {
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
                plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
                plan.deferred_uploads.capacity() * sizeof(BufferPlan::Upload) +
-               (stage_memo[0].capacity() + stage_memo[1].capacity()) * sizeof(StageMemo) +
-               stage_memo_keys.capacity() * sizeof(uint64_t) +
-               memo_tex_spans.capacity() * sizeof(Span) + work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
+               work.capacity() * sizeof(Work) + stages.capacity() * sizeof(Stage) +
                descriptors.capacity() * sizeof(Descriptor) + desc_samples.capacity() * sizeof(Sample);
     }
-    // Allocate each table on first use and keep it outside the per-batch reset.
-    std::vector<StageMemo> stage_memo[2];
-    std::vector<uint64_t> stage_memo_keys;
-    uint8_t stage_memo_rr[2][1024]{};
+    uint64_t persist_memo_gen = 1, object_notify_gen = 1;
+    uint32_t max_persist_memo_id = 0, transient_memo_id = kMaxPersistMemoIds + 1, next_sample_id = 0;
+    // Only the program and UBO page pointers expire at batch reset.
     uint32_t stage_memo_epoch = 1;
-    // These caches share the stage memo epoch. Their pointers expire at batch reset.
     struct ProgramCacheSlot {
         asagiri_vk::ShaderKey key;
         uint32_t epoch = 0;
@@ -266,12 +267,12 @@ struct Batch {
         bool clean_page = false;
     };
     std::array<UboPage, 256> ubo_page_cache{};
-    std::vector<Span> memo_tex_spans;
     PrepareCache prep_cache;
     uint64_t pipe_rev = 1, ssbo_bind_rev = 0;
     StagingSlice zero_cb;
     DeviceScratchRing* scratch = nullptr;
     DescriptorPoolArena* arena = nullptr;
+    struct SlotStageSetCache* slot_stage_sets = nullptr;
     std::vector<Span> invalidations;
     State initial;
     BufferPlan plan;
@@ -289,7 +290,6 @@ struct Batch {
     std::vector<Stage> stages;
     std::vector<Descriptor> descriptors;
     std::vector<Sample> desc_samples;
-    PreparedSampleCache samples;
     std::vector<IndexedStageData> indexed_stages;
     std::vector<Sample> indexed_samples;
     std::vector<UploadLevel> upload_levels;
@@ -388,7 +388,7 @@ public:
                           uint64_t shader_uid, uint64_t gen, VkDescriptorSet&, std::string&);
     uint64_t updates = 0;
     std::vector<VkBufferView> views;
-    bool reset(const VulkanLoader&, VkDevice, uint64_t gen);
+    bool reset(const VulkanLoader&, VkDevice, uint64_t gen, bool* out_invalidated = nullptr);
     void destroy(const VulkanLoader&, VkDevice);
     bool resolve(const VulkanLoader&, VkDevice, VkDescriptorSetLayout,
                  std::span<VkWriteDescriptorSet>, uint64_t gen, VkDescriptorSet&, std::string&);
@@ -406,11 +406,12 @@ struct RecordContext {
         uint8_t dyn_count = 0;
         VkDescriptorBufferInfo dyn_info[asagiri_vk::kMaxDynamicCb]{};
         uint32_t dyn_static_off[asagiri_vk::kMaxDynamicCb]{};
-        // Non-owning image keys are pinned in batch.images until recording completes.
-        static constexpr uint8_t kMaxDynImages = 8;
+        // The owning slot retains sampled images across recordings.
+        static constexpr uint8_t kMaxDynImages = 16;
         const TextureImage* dyn_images[kMaxDynImages]{};
         uint64_t dyn_image_revs[kMaxDynImages]{};
-        uint8_t dyn_image_count = 0, dyn_depth_mask = 0;
+        uint16_t dyn_depth_mask = 0;
+        uint8_t dyn_image_count = 0;
         bool dyn_image_overflow = false;
         uint64_t layout_rev = 0, effect_rev = 0, shader_uid = 0;
         const TextureImage* depth = nullptr;
@@ -420,18 +421,23 @@ struct RecordContext {
         VkDescriptorSet set{};
     };
     struct StageSetBucket {
-        StageSetEntry ways[2];
+        StageSetEntry ways[4];
         uint8_t rr = 0;
-        uint64_t access_barrier = 0;
+    };
+    struct MemoAccessStamp {
+        uint64_t check_barrier = 0, check_written_rev = 0, pub_barrier = 0;
     };
     uint64_t image_layout_rev = 1, effect_point_rev = 1, barrier_serial = 1;
-    std::vector<StageSetBucket> stage_sets;
+    std::vector<StageSetBucket> transient_stage_sets;
+    std::vector<MemoAccessStamp> memo_access;
     struct ResolvedSampleEntry {
         uint64_t layout_rev = 0;
         const TextureImage* raw_image = nullptr;
         VkDescriptorImageInfo info{};
         bool is_depth = false, is_fallback = false, valid = false, is_static = false;
         uint64_t image_layout_rev = 0, effect_rev = 0;
+        Image image;
+        Sampler sampler;
     };
     std::vector<ResolvedSampleEntry> resolved_samples;
     struct Memo {
@@ -480,8 +486,32 @@ struct RecordContext {
     void access(Batch&, Work&, const State&, const asagiri_op::Draw*, const VulkanLoader&, VkCommandBuffer);
 };
 
+// One cache per submission slot. Only the recorder changes masks and leases.
+struct SlotStageSetCache {
+    uint32_t slot_bit = 0;
+    uint64_t destroy_gen = 0, tex_gen = 0, memo_gen = 0;
+    bool pending_reset = false;
+    std::vector<RecordContext::StageSetBucket> buckets;
+    std::vector<Image> pinned_images;
+    std::vector<Sampler> pinned_samplers;
+
+    void pin(const Image& image, const Sampler& sampler) {
+        if (!(image->pinned_slot_mask & slot_bit)) {
+            pinned_images.push_back(image);
+            image->pinned_slot_mask |= slot_bit;
+        }
+        if (!(sampler->pinned_slot_mask & slot_bit)) {
+            pinned_samplers.push_back(sampler);
+            sampler->pinned_slot_mask |= slot_bit;
+        }
+    }
+    void clear_lookup(uint64_t dgen, uint64_t tgen);
+    void reset(uint64_t dgen, uint64_t tgen, uint64_t mgen);
+};
+
 class Backend {
     friend struct PrepareTest;
+    friend struct Wave13Test;
     // Like memory_, this outlives all device resources, including slot and readback leases.
     std::atomic<uint64_t> resource_destroy_gen_{1};
     DeviceMemoryAllocator memory_;
@@ -493,9 +523,15 @@ public:
     void drain_invalidations(Batch& batch);
     void apply_invalidations(const Batch& batch);
     void commit_textures() noexcept { submit_tex_init_.finish(true); pending_invalid_.clear(); }
-    void rollback_textures() noexcept { submit_tex_init_.finish(false); }
+    void begin_prepare(Batch& batch) noexcept;
+    void rollback_textures() noexcept;
     bool validate_present(Batch& batch, asagiri_objects::Identity id, std::string& error);
-    void notify(const asagiri_object_event& event) { shaders_.notify(event); }
+    void notify(const asagiri_object_event& event) {
+        if (event.kind == ASAGIRI_OBJECT_TEXTURE || event.kind == ASAGIRI_OBJECT_POOL) {
+            object_notify_gen_.fetch_add(1, std::memory_order_release);
+        }
+        shaders_.notify(event);
+    }
     QueueState queue;
     StagingRing staging;
     BufferCache buffers;
@@ -558,7 +594,31 @@ private:
     std::vector<VkWriteDescriptorSet> writes_;
     std::vector<VkBufferView> texels_;
     std::vector<VkDescriptorImageInfo> colors_, shadows_;
-    VkBuffer constants_{};
+    // Only the submit thread touches these arenas. Published batches own all their values.
+    struct MemoArena {
+        std::vector<uint64_t> keys;
+        std::vector<Span> spans;
+        void clear() noexcept { keys.clear(); spans.clear(); }
+    } persist_keys_, transient_keys_;
+    struct SampleRef {
+        uint32_t descriptor;
+        uint64_t stamp; // A pool edit can replace a value without changing its dense index.
+    };
+    PreparedSampleCache persist_samples_;
+    std::vector<StageMemo> persist_stage_memo_[2];
+    uint8_t stage_memo_rr_[2][2048]{};
+    std::vector<Descriptor> persist_memo_descs_;
+    std::vector<SampleRef> persist_memo_sample_refs_;
+    uint64_t persist_memo_gen_ = 1, next_sample_stamp_ = 0;
+    uint32_t next_persist_memo_id_ = 0;
+    std::atomic<uint64_t> object_notify_gen_{1};
+    void clear_memo() noexcept;
+    bool validate_persist_sample(Batch&, const State&, uint32_t slot_id, uint32_t& index, std::string& error);
+
+    std::atomic<VkBuffer> constants_{VK_NULL_HANDLE};
+    std::mutex constants_mutex_;
+    VkBuffer constants_buffer() const noexcept { return constants_.load(std::memory_order_acquire); }
+    bool ensure_constants(std::string& error) { return init_constants(error); }
     VkDeviceMemory constants_memory_{};
     bool init_constants(std::string& error);
     bool hoist_uploads(Batch&, VkCommandBuffer, std::string&);
@@ -607,7 +667,8 @@ private:
                    uint8_t& color_general_mask, std::string& error);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
-                 VkDescriptorImageInfo& out, std::string& error, const TextureImage** out_dynamic = nullptr);
+                 VkDescriptorImageInfo& out, std::string& error, Image* out_image = nullptr,
+                 Sampler* out_sampler = nullptr);
     bool render_dispatch(Batch&, Work&, VkCommandBuffer, State&, const asagiri_op::Dispatch&, std::string&);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);

@@ -144,6 +144,9 @@ void Backend::import_target_layouts() {
         if (!entry.owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(entry.layout))) {
             throw std::bad_alloc();
         }
+        // A cross-frame cache hit must observe layouts imported outside Backend::move.
+        ++entry.owned_image->layout_rev;
+        ++record_.image_layout_rev;
         entry.released = false;
     }
 }

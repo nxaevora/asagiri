@@ -261,7 +261,9 @@ struct PrepareTest {
         };
         auto d = issue();
         const auto offset = d[0].host.offset;
-        check(b.zero_cb.valid() && d[1].host.offset == offset && d[2].host.offset != offset, "immutable zero slice");
+        check(!b.zero_cb.valid() && !offset && d[0].host.buffer == backend.constants_buffer() &&
+              d[1].host.buffer == d[0].host.buffer && !d[1].host.offset && d[2].host.buffer != d[0].host.buffer,
+              "immutable zero constants");
         check(issue()[0].host.offset == offset, "reuse across draws");
         draw.kind = asagiri_vk::kDrawKindBaseVertex;
         draw.base_vertex = 1;

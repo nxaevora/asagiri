@@ -85,7 +85,7 @@ bool Backend::scale_vertex(Batch& batch, VkCommandBuffer cb, asagiri_vk::VertexS
     for (VkDeviceSize base = 0; base < size; base += kScaleChunk) {
         const VkDeviceSize bytes = std::min(kScaleChunk, size - base);
         VkDescriptorSet set{};
-        const VkDescriptorBufferInfo info[] = {{scratch->buffer, base, bytes}, {constants_, mode, 16}};
+        const VkDescriptorBufferInfo info[] = {{scratch->buffer, base, bytes}, {constants_buffer(), mode, 16}};
         VkWriteDescriptorSet writes[2]{};
         for (uint32_t i = 0; i < 2; ++i) {
             auto& write = writes[i];

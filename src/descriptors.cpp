@@ -10,6 +10,24 @@
 
 namespace asagiri_res {
 
+void SlotStageSetCache::clear_lookup(uint64_t dgen, uint64_t tgen) {
+    // Previously bound sets can still be in use in this command buffer.
+    buckets.clear();
+    destroy_gen = dgen;
+    tex_gen = tgen;
+    pending_reset = true;
+}
+
+void SlotStageSetCache::reset(uint64_t dgen, uint64_t tgen, uint64_t mgen) {
+    clear_lookup(dgen, tgen);
+    for (auto& image : pinned_images) { image->pinned_slot_mask &= ~slot_bit; }
+    for (auto& sampler : pinned_samplers) { sampler->pinned_slot_mask &= ~slot_bit; }
+    pinned_images.clear();
+    pinned_samplers.clear();
+    memo_gen = mgen;
+    pending_reset = false;
+}
+
 void DescriptorPoolArena::destroy(const VulkanLoader& vk, VkDevice device) {
     for (auto view : views) { vk.destroyBufferView(device, view, nullptr); }
     for (auto& chunk : chunks_) { vk.destroyDescriptorPool(device, chunk.pool, nullptr); }
@@ -22,14 +40,16 @@ void DescriptorPoolArena::invalidate(uint64_t gen) {
     cached_destroy_gen_ = gen;
 }
 
-bool DescriptorPoolArena::reset(const VulkanLoader& vk, VkDevice device, uint64_t gen) {
+bool DescriptorPoolArena::reset(const VulkanLoader& vk, VkDevice device, uint64_t gen, bool* out_invalidated) {
     // Slot fence complete. A warm set remains exclusively owned by its key, so leave the
     // cursor past all such sets. Rewind only if all keys have been discarded.
     const bool had_views = !views.empty();
     for (auto view : views) { vk.destroyBufferView(device, view, nullptr); }
     views.clear();
     const bool reclaim = active_ || total_sets_ > kMaxRecycledSets;
-    if (!reclaim && !had_views && cached_destroy_gen_ == gen) { return true; }
+    const bool invalidated = reclaim || had_views || cached_destroy_gen_ != gen;
+    if (out_invalidated) { *out_invalidated = invalidated; }
+    if (!invalidated) { return true; }
     invalidate(gen);
     if (!reclaim) {
         for (auto& [layout, stock] : stocks_) { stock.cursor = 0; }
@@ -339,9 +359,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         std::memset(slice.mapped, 0, size);
         return true;
     };
-    auto zero = [&](uint32_t bytes, StagingSlice& out) {
+    auto zero = [&](uint32_t bytes, VkDescriptorBufferInfo& out) {
+        if (bytes <= 65504 && vk_->createBuffer) {
+            if (!ensure_constants(error)) { return false; }
+            out = {constants_buffer(), 0, bytes};
+            return true;
+        }
         if (batch.zero_cb.size < bytes && !allocate(std::max(2048u, bytes), batch.zero_cb)) { return false; }
-        out = batch.zero_cb;
+        out = host_info(batch.zero_cb, bytes);
         return true;
     };
     const auto base_v = draw && draw->kind >= asagiri_vk::kDrawKindBaseVertex ? draw->base_vertex : 0u;
@@ -399,6 +424,15 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto stage_ubo = [&](Span span) {
         BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ubo_ticks);
         return buffers.stage(batch.plan, span, "UBO", callbacks_, user_, error);
+    };
+    auto stage_device = [&](size_t i, Span span) {
+        if (meta.entries[i].kind == ASAGIRI_BINDING_CB) { return stage_ubo(span); }
+        BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ssbo_ticks);
+        return buffers.stage(batch.plan, span, "SSBO", callbacks_, user_, error);
+    };
+    auto dynamic = [&](size_t i) {
+        const auto d = meta.dynamic_cb_slot[i];
+        return d != UINT8_MAX && pass.dyn_cb[d].valid();
     };
     if (eligible) {
         const auto& b = state.bindings;
@@ -463,32 +497,80 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         };
         pack(static_mask, b.ubo[stage]);
         pack(meta.ssbo_mask, b.ssbo[stage]);
-        auto& table = batch.stage_memo[stage];
-        if (table.empty()) { table.resize(2048); }
-        const size_t set_idx = hash >> 54;
+        auto& table = persist_stage_memo_[stage];
+        if (table.empty()) { table.resize(4096); }
+        const size_t set_idx = hash >> 53;
         auto* ways = &table[set_idx * 2];
+        const auto serial = batch.plan.serial;
+        auto live = [serial](const StageMemo& way) {
+            return way.id && (way.persist_ok || way.validated_serial == serial);
+        };
         for (unsigned w = 0; w < 2; ++w) {
             auto& way = ways[w];
-            if (way.epoch == batch.stage_memo_epoch && way.hash == hash && way.id && way.key_words == words &&
-                std::equal(key.begin(), key.begin() + words, batch.stage_memo_keys.begin() + way.key_begin)) {
+            if (!live(way) || way.hash != hash || way.key_words != words) { continue; }
+            const auto& arena = way.persist_ok ? persist_keys_ : transient_keys_;
+            if (std::equal(key.begin(), key.begin() + words, arena.keys.begin() + way.key_begin)) {
                 cached = &way;
                 break;
             }
         }
         bool hit = cached != nullptr;
         if (!cached) {
-            if (ways[0].epoch != batch.stage_memo_epoch) { cached = &ways[0]; }
-            else if (ways[1].epoch != batch.stage_memo_epoch) { cached = &ways[1]; }
+            if (!live(ways[0])) { cached = &ways[0]; }
+            else if (!live(ways[1])) { cached = &ways[1]; }
             else {
-                auto& rr = batch.stage_memo_rr[stage][set_idx];
+                auto& rr = stage_memo_rr_[stage][set_idx];
                 cached = &ways[rr];
                 rr ^= 1;
             }
-        }
-        if (hit && cached->writes != batch.plan.batch_writes_rev) {
+        } else if (cached->validated_serial != serial) {
+            // SSBO revisions are batch-local. Recheck the zero driver and the program's bank 1.
+            hit = cached->tex_gen == submit_tex_init_.generation() &&
+                  cached->object_notify_gen == batch.object_notify_gen && cached->samples_gen == persist_samples_.gen() &&
+                  cached->bank1 == bank_span(1).address && (!meta.uses_bank0 || zero_driver());
+            const auto tpl = cached->template_descriptors.view(persist_memo_descs_);
+            const auto refs = std::span(persist_memo_sample_refs_).subspan(cached->sample_begin, cached->sample_count);
+            for (const auto& ref : refs) {
+                if (!hit) { break; }
+                const auto slot = tpl[ref.descriptor].sample_index;
+                if (persist_samples_.at(slot).value.persist_stamp != ref.stamp) { hit = false; break; }
+                uint32_t index;
+                if (!validate_persist_sample(batch, state, slot, index, error)) { return false; }
+                hit = index != UINT32_MAX;
+            }
+            if (hit) {
+                auto* dst = &pass.descriptors.append(batch.descriptors, uint32_t(tpl.size()));
+                std::copy(tpl.begin(), tpl.end(), dst);
+                for (const auto& ref : refs) {
+                    auto& index = dst[ref.descriptor].sample_index;
+                    index = persist_samples_.at(index).batch_sample_index;
+                }
+                for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
+                    if (pass.dyn_cb[d].valid()) { dst[meta.dyn_cb_entries[d]].device = pass.dyn_cb[d]; }
+                }
+                if (cached->static_dev_overflow) {
+                    for (size_t i = 0; i < tpl.size(); ++i) {
+                        if (dst[i].device.valid() && !dynamic(i) && !stage_device(i, dst[i].device)) { return false; }
+                    }
+                } else {
+                    for (auto mask = cached->static_dev_mask; mask; mask &= mask - 1) {
+                        const auto i = std::countr_zero(mask);
+                        if (!stage_device(i, dst[i].device)) { return false; }
+                    }
+                }
+                cached->validated_serial = serial;
+                cached->batch_descriptors = pass.descriptors;
+                cached->writes = batch.plan.batch_writes_rev;
+            } else {
+                cached->persist_ok = false;
+                cached->validated_serial = 0;
+                cached->id = 0;
+            }
+        } else if (cached->writes != batch.plan.batch_writes_rev) {
             hit = !cached->has_host_ubo;
+            const auto& arena = cached->persist_ok ? persist_keys_ : transient_keys_;
             for (uint32_t k = 0; hit && k < cached->tex_span_count; ++k) {
-                const auto span = batch.memo_tex_spans[cached->tex_span_begin + k];
+                const auto span = arena.spans[cached->tex_span_begin + k];
                 if (batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size)) { hit = false; }
             }
             if (hit) { cached->writes = batch.plan.batch_writes_rev; }
@@ -498,9 +580,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 if (pass.dyn_cb[d].valid() && !stage_ubo(pass.dyn_cb[d])) { return false; }
             }
             if (batch.plan.profile) { ++batch.prof_memo_hit; }
-            pass.descriptors = cached->descriptors;
+            pass.descriptors = cached->batch_descriptors;
             pass.interface_key = cached->interface_key;
             pass.memo_id = cached->id;
+            pass.static_dev_mask = cached->static_dev_mask;
+            pass.static_dev_overflow = cached->static_dev_overflow;
+            if (cached->persist_ok) { batch.max_persist_memo_id = std::max(batch.max_persist_memo_id, cached->id); }
             if (batch.plan.profile) { batch.prof_stage_hit_ticks += timer.finish(); }
             return true;
         }
@@ -528,12 +613,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         std::vector<Span>& spans;
         size_t begin;
         ~SpanRollback() { spans.resize(begin); }
-    } rollback{batch.memo_tex_spans, batch.memo_tex_spans.size()};
+    } rollback{transient_keys_.spans, transient_keys_.spans.size()};
     auto read_tex_handle_word = [&](uint32_t bank, uint64_t index) {
         if (cached && bank != 2) {
             const auto span = bank_span(bank);
             if (span.valid() && index < span.size / 4) {
-                batch.memo_tex_spans.push_back({span.address + index * 4, 4});
+                transient_keys_.spans.push_back({span.address + index * 4, 4});
             }
         }
         return word(bank, index);
@@ -572,8 +657,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             } else {
                 StagingSlice slice;
                 if (!bank && zero_driver()) {
-                    if (!zero(bytes, slice)) { return false; }
-                    dst.host = host_info(slice, bytes);
+                    if (!zero(bytes, dst.host)) { return false; }
                     continue;
                 }
                 if (!bank && draw && driver_matches(bytes)) {
@@ -631,8 +715,8 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 // A writable fallback must never alias the immutable constants.
                 if (entry.aux_flags & 1) {
                     if (!allocate(256, slice)) { return false; }
-                } else if (!zero(256, slice)) { return false; }
-                dst.host = host_info(slice, 256);
+                    dst.host = host_info(slice, 256);
+                } else if (!zero(256, dst.host)) { return false; }
                 dst.device = {};
             } else if (dst.device.address & 63u) {
                 error = "unaligned storage buffer";
@@ -666,7 +750,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                 if (flags & (1u << 21)) { handle |= read_tex_handle_word(entry.aux_bank, flags & 0xffff); }
             }
             if (!prepare_texture_index(batch, state, dst.sample_index, handle, flags, error, false,
-                                       cached ? &batch.memo_tex_spans : nullptr)) { return false; }
+                                       cached ? &transient_keys_.spans : nullptr)) { return false; }
             if (batch.desc_samples[dst.sample_index].upload) { cached = nullptr; }
         } else if (entry.kind == ASAGIRI_BINDING_IMG) {
             const uint32_t flags = entry.aux_flags;
@@ -699,19 +783,30 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             }
         }
         if (stale) { error = "indirect descriptor depends on GPU-written bytes"; return false; }
-        if (dst.device.size) {
-            if (entry.kind == ASAGIRI_BINDING_CB) {
-                if (!stage_ubo(dst.device)) { return false; }
-            } else {
-                BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ssbo_ticks);
-                if (!buffers.stage(batch.plan, dst.device, "SSBO", callbacks_, user_, error)) { return false; }
-            }
-        }
+        if (dst.device.size && !stage_device(i, dst.device)) { return false; }
     }
+    bool persist = cached && !has_host_ubo && (!meta.uses_tex || meta.memo_tex_handles) &&
+                   next_persist_memo_id_ < kMaxPersistMemoIds;
+    pass.static_dev_overflow = meta.entries.size() > 64;
     // All input descriptors on this stage see bytes from before the draw/dispatch.
     for (size_t i = 0; i < meta.entries.size(); ++i) {
         const auto& entry = meta.entries[i];
         auto span = descs[i].device;
+        if (span.valid() && !dynamic(i) && i < 64) { pass.static_dev_mask |= uint64_t{1} << i; }
+        if (persist) {
+            if (entry.kind == ASAGIRI_BINDING_TEX) {
+                const auto& sample = batch.desc_samples[descs[i].sample_index];
+                const auto slot = sample.persist_slot_id;
+                persist = slot < persist_samples_.size() && persist_samples_.at(slot).cross_frame_ok &&
+                          persist_samples_.at(slot).value.persist_stamp == sample.persist_stamp;
+            } else if (descs[i].host.buffer && descs[i].host.buffer != constants_buffer()) {
+                persist = false;
+            } else if (entry.kind == ASAGIRI_BINDING_CB && span.valid() &&
+                       ((span.address & 255) || span.size < entry.source_offset)) {
+                // An owned short/unaligned UBO can become a host copy in the next batch.
+                persist = false;
+            }
+        }
         if (entry.kind == ASAGIRI_BINDING_TEX && entry.binding >= 34 && entry.binding < 66) {
             const auto& sample = batch.desc_samples[descs[i].sample_index];
             const uint32_t slot = entry.binding - 34;
@@ -727,21 +822,48 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (!batch.plan.write(span, error)) { return false; }
         }
     }
-    if (cached && batch.prep_cache.next_memo_id != UINT32_MAX &&
-        batch.memo_tex_spans.size() <= UINT32_MAX && batch.stage_memo_keys.size() <= UINT32_MAX - words) {
+    auto& arena = persist ? persist_keys_ : transient_keys_;
+    const auto span_count = rollback.spans.size() - rollback.begin;
+    if (cached && batch.transient_memo_id != UINT32_MAX && arena.keys.size() <= UINT32_MAX - words &&
+        rollback.spans.size() <= UINT32_MAX && (!persist || arena.spans.size() <= UINT32_MAX - span_count)) {
+        *cached = {};
         cached->hash = hash;
-        cached->key_begin = uint32_t(batch.stage_memo_keys.size());
-        batch.stage_memo_keys.insert(batch.stage_memo_keys.end(), key.begin(), key.begin() + words);
-        cached->epoch = batch.stage_memo_epoch;
+        cached->key_begin = uint32_t(arena.keys.size());
+        arena.keys.insert(arena.keys.end(), key.begin(), key.begin() + words);
         cached->key_words = uint8_t(words);
         cached->writes = batch.plan.batch_writes_rev;
         cached->has_host_ubo = has_host_ubo;
-        cached->tex_span_begin = uint32_t(rollback.begin);
-        cached->tex_span_count = uint32_t(batch.memo_tex_spans.size() - rollback.begin);
-        rollback.begin = batch.memo_tex_spans.size();
-        cached->descriptors = pass.descriptors;
+        cached->validated_serial = batch.plan.serial;
+        cached->batch_descriptors = pass.descriptors;
         cached->interface_key = pass.interface_key;
-        cached->id = pass.memo_id = ++batch.prep_cache.next_memo_id;
+        cached->static_dev_mask = pass.static_dev_mask;
+        cached->static_dev_overflow = pass.static_dev_overflow;
+        cached->tex_span_count = uint32_t(span_count);
+        if (persist) {
+            cached->persist_ok = true;
+            cached->bank1 = bank_span(1).address;
+            cached->tex_gen = submit_tex_init_.generation();
+            cached->object_notify_gen = batch.object_notify_gen;
+            cached->samples_gen = persist_samples_.gen();
+            cached->tex_span_begin = uint32_t(arena.spans.size());
+            arena.spans.insert(arena.spans.end(), rollback.spans.begin() + rollback.begin, rollback.spans.end());
+            auto* tpl = &cached->template_descriptors.append(persist_memo_descs_, pass.descriptors.count);
+            std::copy_n(descs, pass.descriptors.count, tpl);
+            cached->sample_begin = uint32_t(persist_memo_sample_refs_.size());
+            for (uint32_t i = 0; i < pass.descriptors.count; ++i) {
+                if (meta.entries[i].kind != ASAGIRI_BINDING_TEX) { continue; }
+                const auto& sample = batch.desc_samples[tpl[i].sample_index];
+                tpl[i].sample_index = sample.persist_slot_id;
+                persist_memo_sample_refs_.push_back({i, sample.persist_stamp});
+                ++cached->sample_count;
+            }
+            batch.max_persist_memo_id = cached->id = ++next_persist_memo_id_;
+        } else {
+            cached->tex_span_begin = uint32_t(rollback.begin);
+            rollback.begin = rollback.spans.size();
+            cached->id = batch.transient_memo_id++;
+        }
+        pass.memo_id = cached->id;
     }
     return true;
 }
@@ -844,10 +966,17 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
                 auto& sample = batch.desc_samples[binding.sample_index];
                 if (sample.upload) { cached = nullptr; }
                 binding.image = {};
-                const TextureImage* image = nullptr;
+                Image image;
+                Sampler sampler;
                 if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general,
-                             binding.image, error, &image)) { return false; }
-                if (cached && image) { track_image(*cached, image, image == depth.get()); }
+                             binding.image, error, cached ? &image : nullptr, cached ? &sampler : nullptr)) { return false; }
+                if (cached) {
+                    // A read-only image this frame may become an attachment next frame.
+                    track_image(*cached, image.get(), image == depth);
+                    if (batch.slot_stage_sets && stage.memo_id <= kMaxPersistMemoIds) {
+                        batch.slot_stage_sets->pin(image, sampler);
+                    }
+                }
             }
             if (tmpl) {
                 slots[n].image.sampler = binding.image.sampler;
@@ -858,8 +987,8 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
             auto& info = tmpl ? slots[n].buffer : local_bufs[n];
             info = binding.host;
             if (e.kind == ASAGIRI_BINDING_AUX) {
-                if (e.binding == kRs) { info = {constants_, 65536, 32}; }
-                if (e.binding == kSmap) { info = {constants_, 65792, 256}; }
+                if (e.binding == kRs) { info = {constants_buffer(), 65536, 32}; }
+                if (e.binding == kSmap) { info = {constants_buffer(), 65792, 256}; }
             }
             const auto ds = meta.dynamic_cb_slot[i];
             const bool resolved = ds != UINT8_MAX && stage.dyn_cb[ds].valid();
@@ -930,7 +1059,7 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
         std::copy_n(resolved_dyn, meta.dyn_cb_count, cached->dyn_info);
         std::copy_n(offsets, meta.dyn_cb_count, cached->dyn_static_off);
         cached->set = set;
-        bucket->rr ^= 1;
+        bucket->rr = (bucket->rr + 1) & 3;
     }
     return true;
 }
@@ -990,8 +1119,22 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             split_dynamic_offset(span.address - buffer->start, resolved_dyn[d].offset, offsets[d]);
         }
 
-        auto* bucket = !compute && stage.memo_id && batch.storage_images.empty()
-                     ? &record_.stage_sets[stage.memo_id] : nullptr;
+        RecordContext::StageSetBucket* bucket = nullptr;
+        if (!compute && stage.memo_id && batch.storage_images.empty()) {
+            auto* slot = batch.slot_stage_sets;
+            if (slot && stage.memo_id <= kMaxPersistMemoIds) {
+                // Earlier stages can evict resources while resolving their descriptors.
+                const auto dgen = resource_destroy_gen(), tgen = textures_.generation();
+                if (slot->destroy_gen != dgen || slot->tex_gen != tgen) {
+                    slot->clear_lookup(dgen, tgen);
+                    slot->buckets.resize(size_t(batch.max_persist_memo_id) + 1);
+                }
+                bucket = &slot->buckets[stage.memo_id];
+            } else {
+                const auto base = slot ? kMaxPersistMemoIds + 1 : 0;
+                bucket = &record_.transient_stage_sets[stage.memo_id - base];
+            }
+        }
         RecordContext::StageSetEntry* cached = nullptr;
         bool layout_miss = false, backing_miss = false;
         if (bucket) {
@@ -1024,7 +1167,8 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         if (batch.plan.profile) {
             ++batch.prof_set_miss;
             if (!stage.memo_id) { ++record_.miss_no_id; }
-            else if (bucket && !bucket->ways[0].set && !bucket->ways[1].set) { ++record_.miss_first_use; }
+            else if (bucket && std::none_of(std::begin(bucket->ways), std::end(bucket->ways),
+                                           [](const auto& way) { return way.set; })) { ++record_.miss_first_use; }
             else if (backing_miss) { ++record_.miss_dyn_backing; }
             else if (layout_miss) { ++record_.miss_layout; }
             else { ++record_.miss_other; }

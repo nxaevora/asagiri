@@ -100,24 +100,25 @@ struct PrepareTest {
         const auto second = collide(2);
         check(first && second && first != second && collide(1) == first && collide(2) == second,
               "T7 full hash collision preserves both keys");
-        auto& table = b.stage_memo[0];
-        check(table.size() == 2048 && table[0].hash == 0 && table[1].hash == 0 &&
-              table[0].key_words == 4 && table[1].key_begin == 4 && b.stage_memo_keys.size() == 8,
+        auto& table = backend.persist_stage_memo_[0];
+        check(table.size() == 4096 && table[0].hash == 0 && table[1].hash == 0 &&
+              table[0].key_words == 4 && table[1].key_begin == 4 && backend.transient_keys_.keys.size() == 8,
               "T7 compact arena");
         const auto third = collide(3);
         check(third != first && third != second && collide(2) == second && collide(1) != first &&
               collide(3) == third, "T7 round-robin eviction");
         --table[0].key_words;
         check(collide(3) != third, "T7 key length mismatch");
-        const auto cap = b.stage_memo_keys.capacity();
+        const auto cap = backend.transient_keys_.keys.capacity();
         const auto epoch = b.stage_memo_epoch;
         backend.staging.discard_submission(1);
         b.reset();
         b.plan.serial = 2;
-        check(b.stage_memo_keys.empty() && b.stage_memo_keys.capacity() == cap && b.stage_memo_epoch != epoch,
+        backend.begin_prepare(b);
+        check(backend.transient_keys_.keys.empty() && backend.transient_keys_.keys.capacity() == cap && b.stage_memo_epoch != epoch,
               "T7 reset retains key arena");
         setup_driver();
-        check(collide(1) == 1 && b.stage_memo_keys.size() == 4, "T7 stale keys ignored");
+        check(collide(1) == kMaxPersistMemoIds + 1 && backend.transient_keys_.keys.size() == 4, "T7 stale keys ignored");
     }
 
     void programs() {
@@ -166,9 +167,9 @@ struct PrepareTest {
               use(handle) == view && b.desc_samples.size() == 2, "T9 share only upload-free sample");
         for (unsigned i = 2; i < 80; ++i) { use(i); }
         check(use(handle) == view && b.desc_samples.size() == 80, "T9 growth preserves sample index");
-        const auto epoch = b.samples.epoch();
-        b.samples.clear();
-        check(b.samples.epoch() != epoch && !b.samples.max_id() &&
+        const auto epoch = backend.persist_samples_.gen();
+        backend.persist_samples_.clear();
+        check(backend.persist_samples_.gen() != epoch && !backend.persist_samples_.size() &&
               use(handle) != view && b.desc_samples.size() == 81, "T9 epoch invalidation");
     }
 
@@ -226,7 +227,7 @@ struct PrepareTest {
         page_calls = exact_calls = 0;
         state.bindings.set_buffer(0, 0, 0, kBank, 8192);
         const auto id = issue().memo_id;
-        check(id && issue().memo_id == id && b.stage_memo_keys.at(2) == (uint64_t{81} << 32 | 37),
+        check(id && issue().memo_id == id && backend.persist_keys_.keys.at(2) == (uint64_t{81} << 32 | 37),
               "T6 identical packed handles across page boundary");
         check(page_calls == 2 && (split ? exact_calls == 6 : !exact_calls), "T6 cached pair or exact fallback");
         check(b.plan.write({kBank + 4096, 4}, error), "T6 second page becomes owned");

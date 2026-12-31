@@ -38,6 +38,7 @@ struct ImageViewKey {
 ImageViewKey sampled_range(const asagiri_tex::DecodedTic& tic, uint32_t base_layer, uint32_t levels);
 
 struct TextureImage {
+    uint32_t pinned_slot_mask = 0;
     uint64_t pinned_serial = 0, touched_serial = 0; // Recorder only.
     uint64_t layout_rev = 1; // Recorder only.
     TextureImage() = default;
@@ -67,6 +68,7 @@ private:
 };
 
 struct TextureSampler {
+    uint32_t pinned_slot_mask = 0;
     uint64_t pinned_serial = 0;
     TextureSampler() = default;
     ~TextureSampler();
@@ -108,7 +110,7 @@ public:
 
     // Record first use outside rendering. On a failed queue submit, invalidate the pending initializations.
     bool null_sampled(VkCommandBuffer cb, VkImageViewType type, bool shadow, VkDescriptorImageInfo& out,
-                      std::string& error);
+                      std::string& error, std::shared_ptr<TextureSampler>* out_sampler = nullptr);
     void finish_recording(bool submitted);
 
     std::shared_ptr<TextureImage> fallback(asagiri_tex::FormatKind kind, VkImageViewType type, std::string& error);

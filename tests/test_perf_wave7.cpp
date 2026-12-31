@@ -323,17 +323,17 @@ struct PrepareTest {
         auto id = issue(4);
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         // Find two draw bases in one set without assuming a particular hash value.
-        auto& table = b.stage_memo[0];
-        check(table.size() == 2048, "two ways per set");
+        auto& table = backend.persist_stage_memo_[0];
+        check(table.size() == 4096, "two ways per set");
         bool collided = false;
-        for (uint32_t base = 10; base < 1035 && !collided; ++base) {
+        for (uint32_t base = 10; base < 2059 && !collided; ++base) {
             const auto fresh = issue(base);
             for (size_t i = 0; i < table.size(); i += 2) {
                 const auto& a = table[i];
                 const auto& other = table[i + 1];
                 if (!a.id || other.id != fresh) { continue; }
                 const auto prior = a.id;
-                const auto prior_base = uint32_t(b.stage_memo_keys[a.key_begin + 2] >> 32);
+                const auto prior_base = uint32_t(backend.transient_keys_.keys[a.key_begin + 2] >> 32);
                 check(issue(prior_base, true) == prior && issue(base, true) == fresh, "both ways resident");
                 collided = true;
                 break;
@@ -342,8 +342,9 @@ struct PrepareTest {
         check(collided, "exercise a memo collision");
         backend.finish(b, false);
         b.stage_memo_epoch = UINT32_MAX;
+        backend.rollback_textures();
         b.reset();
-        check(b.stage_memo_epoch == 1 && b.stage_memo[0].empty(), "memo epoch wrap");
+        check(b.stage_memo_epoch == 1 && backend.persist_stage_memo_[0].empty(), "memo epoch wrap");
         auto replacement = std::make_shared<asagiri_objects::Payload>(program);
         b.objects[key] = replacement;
         check(backend.pin_payload(b, key, error) == replacement.get(), "pin refreshed after reset");

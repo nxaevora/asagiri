@@ -111,7 +111,7 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             }
             // Always check for hazards. Only deduplicate read-span publication.
             if (publish && stage.memo_id && !work.buffer_writer) {
-                auto& seen = stage_sets[stage.memo_id].access_barrier;
+                auto& seen = memo_access[stage.memo_id].pub_barrier;
                 if (seen == barrier_serial) { continue; }
                 seen = barrier_serial;
             }
@@ -538,7 +538,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         for (uint32_t slot = 0; slot < 17; ++slot) {
             if (!bindings.used[slot]) { continue; }
             used |= 1u << slot;
-            VkBuffer vertex = constants_;
+            VkBuffer vertex = constants_buffer();
             VkDeviceSize offset = 65504;
             if (slot != 16) {
                 const auto source = bindings.source[slot];

@@ -216,7 +216,7 @@ bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<U
                        [&](UploadLevel level) { out.append(batch.upload_levels) = level; }, error);
 }
 
-PreparedSampleCache::Entry& PreparedSampleCache::locate(Key key) {
+uint32_t& PreparedSampleCache::locate(Key key) {
     uint64_t hash = key.texture ^ std::rotl(key.sampler, 19) ^ (uint64_t(key.handle) << 32) ^ key.flags;
     hash ^= (uint64_t(key.texture_generation) << 32) | key.sampler_generation;
     hash ^= uint64_t(key.storage) << 63;
@@ -224,27 +224,87 @@ PreparedSampleCache::Entry& PreparedSampleCache::locate(Key key) {
     hash = (hash ^ (hash >> 27)) * 0x94d049bb133111ebull;
     const auto mask = slots_.size() - 1;
     size_t i = (hash ^ (hash >> 31)) & mask;
-    while (slots_[i].epoch == epoch_ && slots_[i].key != key) { i = (i + 1) & mask; }
+    while (slots_[i] && entries_[slots_[i] - 1].key != key) { i = (i + 1) & mask; }
     return slots_[i];
 }
 
 PreparedSampleCache::Entry& PreparedSampleCache::lookup(Key key) {
-    if (used_ * 2 >= slots_.size()) {
-        std::vector<Entry> old(std::max<size_t>(16, 2 * slots_.size()));
-        slots_.swap(old);
-        for (auto& slot : old) {
-            if (slot.epoch == epoch_) { locate(slot.key) = std::move(slot); }
-        }
+    if (slots_.empty()) { slots_.resize(kMaxPersistSamples * 2); }
+    auto& index = locate(key);
+    if (index) { return entries_[index - 1]; }
+    if (entries_.size() == kMaxPersistSamples) {
+        clear();
+        return lookup(key);
     }
-    auto& slot = locate(key);
-    if (slot.epoch != epoch_) {
-        slot.key = key;
-        slot.epoch = epoch_;
-        slot.valid = false;
-        slot.sample_index = UINT32_MAX;
-        ++used_;
-    }
+    auto& slot = entries_.emplace_back();
+    index = uint32_t(entries_.size());
+    slot.key = key;
+    slot.persist_slot_id = index - 1;
     return slot;
+}
+
+// A soft miss leaves index invalid. Only an object pin failure rejects the submission here.
+bool Backend::validate_persist_sample(Batch& batch, const State& state, uint32_t slot_id, uint32_t& index,
+                                      std::string& error) {
+    index = UINT32_MAX;
+    auto& cached = persist_samples_.at(slot_id);
+    if (!cached.valid || cached.tex_gen != submit_tex_init_.generation()) { return true; }
+    const auto writes = batch.plan.batch_writes_rev;
+    if (cached.validated_serial == batch.plan.serial) {
+        if (cached.writes != writes) {
+            for (auto span : {cached.tic, cached.tsc, cached.image}) {
+                if (span.size && batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size)) { return true; }
+            }
+            cached.writes = writes;
+        }
+        index = cached.batch_sample_index;
+        return true;
+    }
+    if (!cached.cross_frame_ok || cached.object_notify_gen != batch.object_notify_gen) { return true; }
+    // A notification can race the batch snapshot. Check the pinned pool mapping as well.
+    bool changed = false;
+    auto pin = [&](const asagiri_op::Pool& pool, uint32_t kind, uint32_t entry, Span span) {
+        if (!pool.pool) { return true; }
+        auto* payload = pin_payload(batch, {ASAGIRI_OBJECT_POOL, pool.pool, pool.generation}, error);
+        if (!payload) { return false; }
+        const auto& desc = std::get<asagiri_pool_desc>(*payload);
+        const auto offset = uint64_t(entry) * sizeof(Words);
+        const bool present = entry < desc.entry_count && offset + sizeof(Words) <= desc.byte_size;
+        changed |= desc.pool_kind != kind || present != bool(span.size) ||
+                   (present && (!desc.gpu_address || offset > UINT64_MAX - desc.gpu_address ||
+                                desc.gpu_address + offset != span.address));
+        return true;
+    };
+    const auto handle = cached.key.handle;
+    if (!pin(state.bindings.texture_pool, ASAGIRI_POOL_TEXTURE, handle & 0xfffff, cached.tic) ||
+        (cached.tsc.size && !pin(state.bindings.sampler_pool, ASAGIRI_POOL_SAMPLER, handle >> 20, cached.tsc))) {
+        return false;
+    }
+    if (changed) { return true; }
+    for (auto span : {cached.tic, cached.tsc, cached.image}) {
+        if (span.size && batch.plan.owned.overlaps_gpu_written(span.address, span.size)) { return true; }
+    }
+    auto unchanged = [&](Span span, const Words& raw) {
+        if (!span.size) { return true; }
+        Words split;
+        const void* host = callbacks_.memory_find(user_, span.address, sizeof(raw));
+        if (!host) {
+            if (!asagiri_mem::copy_from_guest_strict(callbacks_, user_, span.address, split.data(), sizeof(raw))) {
+                return false;
+            }
+            host = split.data();
+        }
+        return std::memcmp(host, raw.data(), sizeof(raw)) == 0;
+    };
+    if (!unchanged(cached.tic, cached.tic_words) || !unchanged(cached.tsc, cached.tsc_words)) { return true; }
+
+    if (batch.desc_samples.size() >= UINT32_MAX) { throw std::bad_alloc(); }
+    index = cached.batch_sample_index = uint32_t(batch.desc_samples.size());
+    auto& sample = batch.desc_samples.emplace_back(cached.value);
+    sample.cache_id = batch.next_sample_id == UINT32_MAX ? 0 : ++batch.next_sample_id;
+    cached.validated_serial = batch.plan.serial;
+    cached.writes = writes;
+    return true;
 }
 
 void Sample::classify(bool d24s8) {
@@ -274,7 +334,7 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
     BatchTimer timer(batch.plan.profile != nullptr, batch.prof_texture_prepare_ticks);
     const auto& texture = state.bindings.texture_pool;
     const auto& sampler = state.bindings.sampler_pool;
-    auto& cached = batch.samples.lookup({texture.pool, sampler.pool, texture.generation, sampler.generation,
+    auto& cached = persist_samples_.lookup({texture.pool, sampler.pool, texture.generation, sampler.generation,
                                          handle, flags, storage});
     auto remember_spans = [&] {
         if (!out_spans) { return; }
@@ -282,14 +342,8 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
             if (span.size) { out_spans->push_back(span); }
         }
     };
-    const auto writes = batch.plan.batch_writes_rev;
-    auto changed = [&](Span span) {
-        return span.size && batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size);
-    };
-    if (cached.valid && cached.tex_gen == submit_tex_init_.generation() &&
-        (cached.writes == writes || (!changed(cached.tic) && !changed(cached.tsc) && !changed(cached.image)))) {
-        cached.writes = writes;
-        out_index = cached.sample_index;
+    if (!validate_persist_sample(batch, state, cached.persist_slot_id, out_index, error)) { return false; }
+    if (out_index != UINT32_MAX) {
         remember_spans();
         return true;
     }
@@ -299,6 +353,9 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
     auto remember = [&] {
         sample.classify(memory_.d24s8_supported());
         cached.tex_gen = submit_tex_init_.generation();
+        cached.validated_serial = batch.plan.serial;
+        cached.object_notify_gen = batch.object_notify_gen;
+        cached.cross_frame_ok = !sample.upload;
         auto& samples = batch.desc_samples;
         if (samples.size() > UINT32_MAX - (sample.upload ? 2u : 1u)) { throw std::bad_alloc(); }
         out_index = uint32_t(samples.size());
@@ -307,10 +364,13 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
             samples.push_back(sample);
             sample.upload.reset();
         }
-        sample.cache_id = batch.samples.issue_id();
-        cached.sample_index = uint32_t(samples.size());
+        sample.persist_slot_id = cached.persist_slot_id;
+        sample.persist_stamp = ++next_sample_stamp_;
+        cached.value = sample;
+        sample.cache_id = batch.next_sample_id == UINT32_MAX ? 0 : ++batch.next_sample_id;
+        cached.batch_sample_index = uint32_t(samples.size());
         samples.push_back(std::move(sample));
-        cached.writes = writes;
+        cached.writes = batch.plan.batch_writes_rev;
         cached.valid = true;
         remember_spans();
         return true;
@@ -334,6 +394,8 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
         }
         auto& source = kind == ASAGIRI_POOL_TEXTURE ? cached.tic : cached.tsc;
         source = {desc.gpu_address + offset, sizeof(words)};
+        // Preserve the guest sampler before applying shader-specific shadow overrides.
+        (kind == ASAGIRI_POOL_TEXTURE ? cached.tic_words : cached.tsc_words) = words;
         return true;
     };
     Words tic{}, tsc{};
@@ -468,16 +530,16 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
 
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                       std::span<const Image> attachments, uint8_t& color_general_mask,
-                      VkDescriptorImageInfo& out, std::string& error, const TextureImage** out_dynamic) {
+                      VkDescriptorImageInfo& out, std::string& error, Image* out_image, Sampler* out_sampler) {
     auto* cached = sample.cache_id && !sample.upload && batch.storage_images.empty() &&
                    sample.cache_id < record_.resolved_samples.size() ? &record_.resolved_samples[sample.cache_id] : nullptr;
-    if (cached && cached->valid && (cached->is_static ||
-        (cached->raw_image && cached->image_layout_rev == cached->raw_image->layout_rev &&
-         cached->effect_rev == record_.effect_point_rev && !color_attachment_mask(attachments, cached->raw_image) &&
-         (cached->raw_image == depth.get()) == cached->is_depth))) {
+    if (cached && cached->valid && cached->image_layout_rev == cached->image->layout_rev &&
+        (cached->is_static || (cached->effect_rev == record_.effect_point_rev &&
+         !color_attachment_mask(attachments, cached->raw_image) && (cached->image == depth) == cached->is_depth))) {
         out = cached->info;
         read_only |= cached->is_depth;
-        if (out_dynamic) { *out_dynamic = cached->is_static ? nullptr : cached->raw_image; }
+        if (out_image) { *out_image = cached->image; }
+        if (out_sampler) { *out_sampler = cached->sampler; }
         return true;
     }
     const auto& tic = sample.tic;
@@ -487,9 +549,14 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         if (image->layout.state(0, 0)->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             record_.pass.end(*vk_, cb);
         }
-        if (!textures_.null_sampled(cb, sample.shader_type, sample.shadow, out, error)) { return false; }
-        if (cached) { *cached = {record_.image_layout_rev, nullptr, out, false, true, true, true}; }
-        if (out_dynamic) { *out_dynamic = nullptr; }
+        Sampler sampler;
+        if (!textures_.null_sampled(cb, sample.shader_type, sample.shadow, out, error, &sampler)) { return false; }
+        if (cached) {
+            *cached = {record_.image_layout_rev, image.get(), out, false, true, true, true, image->layout_rev,
+                       record_.effect_point_rev, image, sampler};
+        }
+        if (out_image) { *out_image = image; }
+        if (out_sampler) { *out_sampler = sampler; }
         return true;
     }
     uint32_t base_layer = 0;
@@ -522,9 +589,10 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     const bool is_static = !mask && image != depth && !storage && !batch.was_layout_mutated(image->gva);
     if (cached && !mask) {
         *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true, is_static,
-                   image->layout_rev, record_.effect_point_rev};
+                   image->layout_rev, record_.effect_point_rev, image, sampler};
     }
-    if (out_dynamic) { *out_dynamic = is_static ? nullptr : image.get(); }
+    if (out_image) { *out_image = image; }
+    if (out_sampler) { *out_sampler = sampler; }
     return true;
 }
 

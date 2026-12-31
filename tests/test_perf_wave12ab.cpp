@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 const asagiri_res::Backend& asagiri_test_backend(asagiri*);
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri*, unsigned);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 
 namespace asagiri_res {
@@ -118,6 +119,15 @@ void dynamic_images() {
     Words clear(a.begin(), a.begin() + 132);
     clear[6] = source;
     clear.insert(clear.end(), {kNvnOpClearColor, 24, 24, 0, 0, 15, bits(1), 0, 0, bits(1)});
+    // First creation of each attachment invalidates slot lookups. Measure only layout transitions.
+    auto prime = clear;
+    for (auto target : {kTarget, other}) {
+        auto next = clear;
+        next[6] = target;
+        prime.insert(prime.end(), next.begin(), next.end());
+    }
+    check(f.submit(prime), "initialize attachments");
+    asagiri_test_wait_retired(f.instance);
     Words passes = clear;
     passes.insert(passes.end(), a.begin(), a.end());
     passes.insert(passes.end(), b.begin(), b.end());
@@ -126,20 +136,22 @@ void dynamic_images() {
     passes.insert(passes.end(), a.end() - 14, a.end());
     check(f.submit(passes), "unrelated target transition");
     const auto& r = PrepareTest::retired(f.instance);
-    const auto& fs = r.stage_sets.at(2);
+    const auto& buckets = asagiri_test_stage_sets(f.instance, 0).buckets;
+    const auto& fs = buckets.at(2);
     const auto& sample = r.resolved_samples.at(1);
     check(fs.ways[0].set && !fs.ways[1].set && fs.ways[0].dyn_image_count == 1 && !fs.ways[0].dyn_image_overflow &&
           !sample.is_static && sample.raw_image == fs.ways[0].dyn_images[0] && sample.raw_image->gva == kTexture &&
-          sample.layout_rev == fs.ways[0].layout_rev && sample.layout_rev < r.stage_sets.at(3).ways[0].layout_rev,
+          sample.layout_rev == fs.ways[0].layout_rev && sample.layout_rev < buckets.at(3).ways[0].layout_rev,
           "T9 retain both stage and resolved sample across unrelated passes");
     passes.insert(passes.end(), clear.begin(), clear.end());
     passes.insert(passes.end(), a.begin(), a.end());
     check(f.submit(passes), "sample after source transition");
     PrepareTest::retired(f.instance);
-    const auto& ways = r.stage_sets.at(2).ways;
+    const auto& ways = buckets.at(2).ways;
     const auto& current = r.resolved_samples.at(1);
-    check(ways[0].set && ways[1].set && ways[0].dyn_image_revs[0] < ways[1].dyn_image_revs[0] &&
-          ways[1].dyn_image_revs[0] == current.image_layout_rev && current.raw_image->layout_rev == current.image_layout_rev &&
+    check(ways[0].set && ways[1].set && ways[2].set && ways[0].dyn_image_revs[0] < ways[1].dyn_image_revs[0] &&
+          ways[1].dyn_image_revs[0] < ways[2].dyn_image_revs[0] && ways[2].dyn_image_revs[0] == current.image_layout_rev &&
+          current.raw_image && current.raw_image->layout_rev == current.image_layout_rev &&
           current.raw_image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
           "T9 changed source invalidates both caches");
 }
@@ -164,7 +176,7 @@ void dynamic_buffers(bool same_backing) {
     }
     check(f.submit(list, kTarget) && verify(f, 0), "ping-pong pixels");
     const auto& r = PrepareTest::retired(f.instance);
-    const auto& ways = r.stage_sets.at(1).ways;
+    const auto& ways = asagiri_test_stage_sets(f.instance, 0).buckets.at(1).ways;
     const auto& first = ways[0].dyn_info[0];
     const auto& second = ways[1].dyn_info[0];
     check(ways[0].set && ways[1].set && ways[0].set != ways[1].set &&

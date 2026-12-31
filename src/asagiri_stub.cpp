@@ -38,6 +38,7 @@ struct TargetSnapshot {
 constexpr size_t kSnapshotQueueBound = 16;
 constexpr unsigned kSubmissionSlotCount = 24;
 constexpr unsigned kNoSlot = kSubmissionSlotCount;
+static_assert(kSubmissionSlotCount <= 32);
 
 struct Snapshot {
     uint64_t sync_token = 0;
@@ -76,6 +77,7 @@ struct SubmissionPoolSlot {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer primary = VK_NULL_HANDLE;
     asagiri_res::DescriptorPoolArena descriptors;
+    asagiri_res::SlotStageSetCache stage_sets;
     asagiri_res::DeviceScratchRing scratch;
     std::shared_ptr<asagiri_res::Batch> abandoned;
 };
@@ -926,6 +928,7 @@ const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapsho
 asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& submission, Snapshot& snapshot,
                                   asagiri_res::QueueState& candidate, const char** out_reason) {
     ProfileTimer timer_total(instance->profile.get(), &Profile::prep_total);
+    instance->backend.begin_prepare(*snapshot.batch);
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
@@ -1049,12 +1052,17 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
         if (!check(vk.resetCommandPool(device, slot.pool, 0), "asagiri thread: vkResetCommandPool failed")) {
             return false;
         }
-        if (!slot.descriptors.reset(vk, device, instance->backend.resource_destroy_gen())) {
+        bool invalidated;
+        if (!slot.descriptors.reset(vk, device, instance->backend.resource_destroy_gen(), &invalidated)) {
             batch.error = "vkResetDescriptorPool failed";
             return false;
         }
+        // A state-only submission can skip Backend::begin. Keep the invalidation pending.
+        slot.stage_sets.pending_reset |= invalidated;
     }
     snapshot.slot_id = id;
+    slot.stage_sets.slot_bit = 1u << id;
+    batch.slot_stage_sets = &slot.stage_sets;
     batch.arena = &slot.descriptors;
     slot.scratch.reset();
     batch.scratch = &slot.scratch;
@@ -1113,6 +1121,7 @@ void asagiri_thread_main(asagiri* instance) {
                 auto& slot = instance->slots[snapshot.slot_id];
                 instance->loader.resetCommandPool(instance->device, slot.pool, 0);
                 slot.descriptors.reset(instance->loader, instance->device, instance->backend.resource_destroy_gen());
+                slot.stage_sets.reset(0, 0, 0);
                 snapshot.slot_id = kNoSlot;
             }
             if (!recorded && !batch.error.empty()) {
@@ -1238,6 +1247,10 @@ const void* asagiri_test_pooled_batch(asagiri* instance) {
 const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
 
 const asagiri_res::Backend& asagiri_test_backend(asagiri* instance) { return instance->backend; }
+
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri* instance, unsigned id) {
+    return instance->slots.at(id).stage_sets;
+}
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
 
@@ -1423,6 +1436,7 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
     for (auto& slot : instance->slots) {
         if (slot.pool) { instance->loader.destroyCommandPool(instance->device, slot.pool, nullptr); }
         slot.descriptors.destroy(instance->loader, instance->device);
+        slot.stage_sets.reset(0, 0, 0);
         slot.abandoned.reset();
     }
     instance->backend.warn_acquired();

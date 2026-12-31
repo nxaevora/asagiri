@@ -8,6 +8,7 @@
 #include <cstdlib>
 
 const asagiri_res::Backend& asagiri_test_backend(asagiri*);
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri*, unsigned);
 
 namespace asagiri_res {
 struct PrepareTest {
@@ -45,6 +46,21 @@ void second_pass(Words& list, bool change_storage = false) {
     list.insert(list.end(), second.begin(), second.end());
 }
 
+// Persistent IDs are not issued in draw order on each submission. Find the latest
+// matching recorded sets by layout revision, including older ways that stayed valid.
+using SetEntry = asagiri_res::RecordContext::StageSetEntry;
+const SetEntry& latest(Fixture& f, bool image, uint64_t before = UINT64_MAX) {
+    const SetEntry* best = nullptr;
+    for (const auto& bucket : asagiri_test_stage_sets(f.instance, 0).buckets) {
+        for (const auto& way : bucket.ways) {
+            if (!way.set || way.uses_dynamic_image != image || way.layout_rev >= before) { continue; }
+            if (!best || best->layout_rev < way.layout_rev) { best = &way; }
+        }
+    }
+    check(best != nullptr, "expected cached set");
+    return *best;
+}
+
 void static_sets() {
     Fixture f;
     setup_passes(f);
@@ -56,30 +72,35 @@ void static_sets() {
     counts = {};
     check(f.submit(list, kOther) && verify(f, 0), "static pixels");
     const auto& r = PrepareTest::retired(f.instance);
-    const auto& sets = r.stage_sets;
-    check(counts.begin == 2 && counts.update == 0 && sets.size() == 3, "two passes retain warm sets");
-    for (size_t i : {1, 2}) {
-        check(sets[i].ways[0].set && !sets[i].ways[0].uses_dynamic_image && sets[i].ways[0].layout_rev < r.image_layout_rev &&
-              sets[i].ways[0].colors[0]->gva == kTargetBytes, "retained both sets from first pass");
+    check(counts.begin == 2 && counts.update == 0, "two passes retain warm sets");
+    for (bool image : {false, true}) {
+        const auto& way = latest(f, image);
+        check(way.layout_rev < r.image_layout_rev && way.colors[0]->gva == kTargetBytes,
+              "retained both sets from first pass");
     }
 
-    // Force a second fragment set for the same texture. Only its SSBO changes.
-    f.memory[kStorage + 256] = f.memory[kStorage];
+    // Force two new fragment sets for the same texture. Only the SSBO changes.
+    f.memory[kStorage + 256] = f.memory[kStorage + 512] = f.memory[kStorage];
     list = draw(0, kFloat);
+    list.insert(list.end() - 14, {kNvnOpBindBuffer, 32, 32, 0, 1, 1, 0, 0, kStorage + 512, 0, 16, 0});
     second_pass(list, true);
     check(f.submit(list, kOther) && verify(f, 0), "changed SSBO pixels");
     PrepareTest::retired(f.instance);
-    check(sets.size() == 4 && sets[3].ways[0].set && !sets[3].ways[0].uses_dynamic_image &&
-          sets[2].ways[0].layout_rev < sets[3].ways[0].layout_rev, "second fragment set in later pass");
+    const auto& second = latest(f, true);
+    const auto& first = latest(f, true, second.layout_rev);
+    check(first.set != second.set && first.dyn_images[0] == second.dyn_images[0] &&
+          first.colors[0]->gva == kTargetBytes && second.colors[0]->gva == f.textures[kOther].address,
+          "second fragment set in later pass");
     check(r.resolved_samples.size() == 2 && r.resolved_samples[1].valid && r.resolved_samples[1].is_static &&
-          r.resolved_samples[1].layout_rev == sets[2].ways[0].layout_rev, "reuse resolved sample across passes");
+          r.resolved_samples[1].layout_rev == first.layout_rev, "reuse resolved sample across passes");
 
     f.memory[kTexTable].assign(64, 0);
     check(f.submit(list), "unbound texture");
     PrepareTest::retired(f.instance);
     const auto& fallback = r.resolved_samples.at(1);
-    check(fallback.is_fallback && fallback.is_static && fallback.layout_rev == sets.at(2).ways[0].layout_rev &&
-          fallback.layout_rev < sets.at(3).ways[0].layout_rev, "fallback sample stays static");
+    const auto& last = latest(f, true);
+    check(fallback.is_fallback && fallback.is_static && fallback.layout_rev == latest(f, true, last.layout_rev).layout_rev &&
+          fallback.layout_rev < last.layout_rev, "fallback sample stays static");
 }
 
 enum class Use { Color, Depth, CopySource, Storage, StorageLayer };
@@ -168,16 +189,18 @@ void dynamic_sets(Use use) {
         else { list.insert(list.end(), {kNvnOpClearColor, 24, 24, 0, 0, 15, bits(1), 0, 0, bits(1)}); }
     }
     second_pass(list);
-    check(f.submit(list) && f.submit(list), "sample, transition and sample again");
+    check(f.submit(list), "warm attachment definitions");
+    asagiri_test_wait_retired(f.instance);
+    check(f.submit(list), "sample, transition and sample again");
     const auto& r = PrepareTest::retired(f.instance);
-    const auto& sets = r.stage_sets;
-    check(sets.size() == 3 && sets[1].ways[0].set && sets[2].ways[1].set && !sets[1].ways[0].uses_dynamic_image &&
-          sets[2].ways[1].uses_dynamic_image, "only the fragment set uses a dynamic image");
-    check(sets[1].ways[0].colors[0]->gva == kTargetBytes && sets[2].ways[1].colors[0]->gva == f.textures[kOther].address &&
-          sets[2].ways[1].layout_rev > sets[1].ways[0].layout_rev, "refresh dynamic set after layout and attachment changes");
+    const auto& vs = latest(f, false);
+    const auto& fs = latest(f, true);
+    check(!vs.dyn_image_count && fs.dyn_image_count == 1, "only the fragment set samples an image");
+    check(vs.colors[0]->gva == kTargetBytes && fs.colors[0]->gva == f.textures[kOther].address &&
+          fs.layout_rev > vs.layout_rev, "refresh dynamic set after layout and attachment changes");
     const auto& sample = r.resolved_samples.at(1);
     check(sample.valid && !sample.is_static && sample.raw_image && sample.raw_image->gva == f.textures[kSource].address &&
-          sample.layout_rev == sets[2].ways[1].layout_rev && sample.info.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+          sample.layout_rev == fs.layout_rev && sample.info.imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
           sample.raw_image->layout.state(0, layer)->layout == sample.info.imageLayout, "restore readable layout");
 }
 
@@ -208,9 +231,11 @@ void named_targets() {
     setup_passes(f);
     set_source(f, false);
     auto first = draw(0, kFloat);
-    check(f.submit(first) && f.submit(first, kSource), "present sampled image");
+    check(f.submit(first), "warm sampled image");
+    asagiri_test_wait_retired(f.instance);
+    check(f.submit(first, kSource), "present sampled image");
     const auto& r = PrepareTest::retired(f.instance);
-    check(r.stage_sets.at(2).ways[0].uses_dynamic_image && !r.resolved_samples.at(1).is_static, "present target");
+    check(latest(f, true).uses_dynamic_image && !r.resolved_samples.at(1).is_static, "present target");
     // Only the callback changes layout between the draws. The second batch inherits the name.
     for (bool bind : {true, false}) {
         auto list = first;
@@ -219,9 +244,9 @@ void named_targets() {
         list.insert(list.end(), first.end() - 14, first.end());
         check(f.submit(list), "draw after effect");
         PrepareTest::retired(f.instance);
-        const auto& fs = r.stage_sets.at(2).ways[1];
+        const auto& fs = latest(f, true);
         const auto& sample = r.resolved_samples.at(1);
-        check(fs.uses_dynamic_image && !sample.is_static && fs.layout_rev > r.stage_sets[1].ways[0].layout_rev &&
+        check(fs.uses_dynamic_image && !sample.is_static && fs.layout_rev > latest(f, false).layout_rev &&
               sample.raw_image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
               "restore callback layout with unchanged attachments");
     }

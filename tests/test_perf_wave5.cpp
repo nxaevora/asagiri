@@ -171,7 +171,7 @@ struct PrepareTest {
         check(bool(backend.submit_tex_init_.resolve(replacement, error, 2)), "replace sampled target");
         const auto sample_count = b.desc_samples.size();
         auto replaced = prepare();
-        check(sample_id && b.desc_samples.size() > sample_count && b.samples.max_id() > sample_id &&
+        check(sample_id && b.desc_samples.size() > sample_count && b.next_sample_id > sample_id &&
               stage(replaced).memo_id != stage(written).memo_id, "replacement invalidates both caches");
 
         DescriptorPoolArena arena;
@@ -199,7 +199,7 @@ struct PrepareTest {
         render(first);
         render(second);
         auto& r = backend.record_;
-        auto& hit = r.stage_sets[id].ways[0];
+        auto& hit = r.transient_stage_sets[id].ways[0];
         const auto set = hit.set;
         const auto count = updates;
         backend.writes_.clear();
@@ -300,7 +300,7 @@ struct PrepareTest {
         vk.destroyCommandPool(f.ctx.device, pool, nullptr);
         arena.destroy(vk, f.ctx.device);
         b.reset();
-        check(b.desc_samples.empty() && !b.prep_cache.next_memo_id, "reset memo");
+        check(b.desc_samples.empty() && !b.max_persist_memo_id && b.transient_memo_id == kMaxPersistMemoIds + 1, "reset memo");
     }
 };
 } // namespace asagiri_res
