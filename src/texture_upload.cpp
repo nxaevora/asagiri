@@ -260,7 +260,7 @@ void Sample::classify(bool d24s8) {
 
 bool Backend::prepare_texture(Batch& batch, const State& state, Sample& sample, uint32_t handle, uint32_t flags,
                               std::string& error, bool storage, std::vector<Span>* out_spans) {
-    ProfileTimer timer(batch.plan.profile, &Profile::texture_prepare);
+    BatchTimer timer(batch.plan.profile != nullptr, batch.prof_texture_prepare_ticks);
     const auto& texture = state.bindings.texture_pool;
     const auto& sampler = state.bindings.sampler_pool;
     auto& cached = batch.samples.lookup({texture.pool, sampler.pool, texture.generation, sampler.generation,

@@ -272,6 +272,9 @@ struct Batch {
     std::list<Present> present;
     Slice<UploadLevel> display_upload;
     std::vector<uint64_t> rendered;
+    uint64_t prof_decode_ticks = 0, prof_prep_stage_ticks = 0, prof_texture_prepare_ticks = 0;
+    uint64_t prof_stage_ubo_ticks = 0, prof_stage_ssbo_ticks = 0;
+    void flush_profile_ticks() const;
     uint64_t prof_set_hit = 0, prof_set_miss = 0;
     uint64_t prof_memo_hit = 0, prof_memo_miss = 0;
     uint64_t render_rev = 0;

@@ -2,8 +2,13 @@
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
 #include "textured_fixture.h"
+#include "increment_fixture.h"
+#include "record_counts.h"
 
 #include <cstdlib>
+
+const asagiri_res::Profile* asagiri_test_profile(asagiri*);
+const void* asagiri_test_pooled_batch(asagiri*);
 
 namespace {
 using namespace asagiri_res;
@@ -135,7 +140,8 @@ void profile() {
     p.rb_inline = 2;
     p.complete(true, p.start + 4999ms, log, &line);
     check(line.empty(), "no early report");
-    p.complete(true, p.start + 5s, log, &line);
+    p.complete(true, p.start + 4999ms, log, &line);
+    p.report(p.start + 5s, p.start_fast + 1, false, log, &line);
     check(line.contains("rb_wait_us=3.5 rb_copy_us=5.5 rb_calls=1.5 rb_entries=4.5 rb_kb=2.5 rb_inline=1.0") &&
           !p.rb_wait && !p.rb_copy && !p.rb_calls && !p.rb_entries && !p.rb_bytes && !p.rb_inline, "readback averages and reset");
     check(line.contains("prep_stage_us=3.0 prep_total_us=4.5 submit_commit_us=5.5") &&
@@ -146,6 +152,72 @@ void profile() {
           !p.memo_hit && !p.hash_bytes && !p.rec_passes, "batch counters");
     check(line.starts_with("ASAGIRI_PROFILE frames=2 decode_us=2.5") && line.contains("draws=12.0") &&
           !p.draws && !p.decode && !p.frames, "five second averages and reset");
+
+    // Simulate two submissions at 2 GHz, independently of the host clock.
+    Batch batch;
+    for (int i = 0; i < 2; ++i) {
+        batch.plan.profile = &p;
+        batch.prof_decode_ticks = 2000;
+        batch.prof_prep_stage_ticks = 30000;
+        batch.prof_stage_ubo_ticks = 2000;
+        batch.prof_stage_ssbo_ticks = 4000;
+        batch.prof_texture_prepare_ticks = 6000;
+        batch.plan.prof_hash_wait_ticks = 8000;
+        batch.plan.prof_buffer_stage_ticks = 14000;
+        batch.flush_profile_ticks();
+        batch.reset();
+        p.complete(true, p.start + 1s, log, &line);
+    }
+    const auto end = p.start_fast + 10'000'000'000ull;
+    p.report(p.start + 5s, end, true, log, &line);
+    check(line.contains("frames=2 decode_us=1.0 buffer_stage_us=7.0 texture_prepare_us=3.0") &&
+          line.contains("prep_stage_us=15.0") && line.contains("stage_ubo_us=1.0") &&
+          line.ends_with("stage_ssbo_us=2.0 hash_wait_us=4.0 stage_self_us=9.0") &&
+          p.start_fast == end && !p.stage_ubo && !p.stage_ssbo && !p.texture_prepare && !p.hash_wait &&
+          !p.buffer_stage && !p.prep_stage && !p.decode, "calibrate and drain batch ticks");
+    p.stage_ssbo = 2000;
+    p.report(p.start + 5s, end, true, log, &line);
+    check(line.ends_with("stage_ssbo_us=0.0 hash_wait_us=0.0 stage_self_us=0.0"), "zero tick interval");
+    p.stage_ubo = 2000;
+    p.complete(true, p.start + 5s, log, &line);
+    check(line.ends_with("stage_self_us=0.0") && !p.stage_ubo, "clamp nested timers and drain on completion");
+}
+
+void submission_profile(bool enabled) {
+#ifdef _WIN32
+    _putenv_s("SNX_ARCEUS_ASAGIRI_PROFILE", "");
+    _putenv_s("ASAGIRI_PROFILE", enabled ? "1" : "");
+#else
+    unsetenv("SNX_ARCEUS_ASAGIRI_PROFILE");
+    if (enabled) { setenv("ASAGIRI_PROFILE", "1", 1); }
+    else { unsetenv("ASAGIRI_PROFILE"); }
+#endif
+    Fixture f;
+    check(f.init(), "profile fixture");
+    const auto* p = asagiri_test_profile(f.instance);
+    check(bool(p) == enabled, "profile opt in");
+    increment::setup(f);
+    for (int i = 0; i < 2; ++i) {
+        const auto previous = p ? p->stage_ssbo.load() : 0;
+        check(f.submit(increment::commands(i == 0)), "profile dispatch");
+        asagiri_test_wait_retired(f.instance);
+        if (p) {
+            check(p->decode && p->prep_stage && p->buffer_stage && p->stage_ssbo > previous, "flush each submission");
+        }
+        const auto* b = static_cast<const Batch*>(asagiri_test_pooled_batch(f.instance));
+        check(b && !b->plan.profile && !b->prof_decode_ticks && !b->prof_prep_stage_ticks &&
+              !b->prof_stage_ubo_ticks && !b->prof_stage_ssbo_ticks && !b->prof_texture_prepare_ticks &&
+              !b->plan.prof_buffer_stage_ticks && !b->plan.prof_hash_wait_ticks, "retire without stale counters");
+    }
+    if (p) {
+        setup(f);
+        check(f.submit(draw(0, kFloat), kTarget) && verify(f, 0), "profile draw");
+        check(p->stage_ubo && p->texture_prepare, "flush nested draw timers");
+    } else {
+        uint64_t ticks = 0;
+        { BatchTimer timer(p != nullptr, ticks); }
+        check(!ticks, "disabled timer");
+    }
 }
 } // namespace
 
@@ -153,4 +225,6 @@ int main() {
     profile();
     descriptors();
     samples();
+    submission_profile(false);
+    submission_profile(true);
 }

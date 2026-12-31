@@ -109,6 +109,7 @@ struct BufferPlan {
         StagingSlice source;
     };
     Profile* profile = nullptr;
+    uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0;
     std::vector<uint64_t> erased_pages;
     std::vector<uint64_t> reverified_pages;
     uint64_t serial = 0;
@@ -136,6 +137,7 @@ struct BufferPlan {
 
     void reset() noexcept {
         profile = nullptr;
+        prof_buffer_stage_ticks = prof_hash_wait_ticks = 0;
         if (++staged_spans_epoch == 0) {
             staged_spans.fill({});
             staged_spans_epoch = 1;

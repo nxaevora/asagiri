@@ -344,7 +344,7 @@ void BufferCache::warn_unmapped(Span span, const char* role, const asagiri_callb
 
 bool BufferCache::stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                         std::string& error) {
-    ProfileTimer timer(plan.profile, &Profile::buffer_stage);
+    BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
     if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
         error = "invalid device buffer span";
         return false;

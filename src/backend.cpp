@@ -397,6 +397,17 @@ Buffer DeviceScratchRing::allocate(BufferCache& cache, BufferPlan& plan, VkDevic
     return storage_;
 }
 
+void Batch::flush_profile_ticks() const {
+    auto& p = *plan.profile;
+    p.decode.fetch_add(prof_decode_ticks, std::memory_order_relaxed);
+    p.prep_stage.fetch_add(prof_prep_stage_ticks, std::memory_order_relaxed);
+    p.stage_ubo.fetch_add(prof_stage_ubo_ticks, std::memory_order_relaxed);
+    p.stage_ssbo.fetch_add(prof_stage_ssbo_ticks, std::memory_order_relaxed);
+    p.texture_prepare.fetch_add(prof_texture_prepare_ticks, std::memory_order_relaxed);
+    p.buffer_stage.fetch_add(plan.prof_buffer_stage_ticks, std::memory_order_relaxed);
+    p.hash_wait.fetch_add(plan.prof_hash_wait_ticks, std::memory_order_relaxed);
+}
+
 void Batch::reset() noexcept {
     prep_cache = {};
     memo_tex_spans.clear();
@@ -440,6 +451,8 @@ void Batch::reset() noexcept {
     present.clear();
     display_upload = {};
     rendered.clear();
+    prof_decode_ticks = prof_prep_stage_ticks = prof_texture_prepare_ticks = 0;
+    prof_stage_ubo_ticks = prof_stage_ssbo_ticks = 0;
     prof_set_hit = prof_set_miss = 0;
     prof_memo_hit = prof_memo_miss = 0;
     ++render_rev;

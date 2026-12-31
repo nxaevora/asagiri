@@ -254,7 +254,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const auto& active = state.bindings.active_program[stage];
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_PROGRAM, active.program, active.generation};
     if (!id.address) { error = "no bound shader for stage " + std::to_string(stage); return false; }
-    ProfileTimer timer(batch.plan.profile, &Profile::prep_stage);
+    BatchTimer timer(batch.plan.profile != nullptr, batch.prof_prep_stage_ticks);
     auto& memo = batch.prep_cache.programs[stage];
     if (!memo.desc || !memo.shader || memo.binding.program != active.program ||
         memo.binding.generation != active.generation || memo.binding.set_ns != active.set_ns) {
@@ -342,7 +342,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     size_t words = 0;
     StageMemo* cached = nullptr;
     auto stage_ubo = [&](Span span) {
-        ProfileTimer stage_timer(batch.plan.profile, &Profile::stage_ubo);
+        BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ubo_ticks);
         return buffers.stage(batch.plan, span, "UBO", callbacks_, user_, error);
     };
     if (eligible) {
@@ -647,8 +647,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (dst.device.size) {
             if (entry.kind == ASAGIRI_BINDING_CB) {
                 if (!stage_ubo(dst.device)) { return false; }
-            } else if (!buffers.stage(batch.plan, dst.device, "SSBO", callbacks_, user_, error)) {
-                return false;
+            } else {
+                BatchTimer stage_timer(batch.plan.profile != nullptr, batch.prof_stage_ssbo_ticks);
+                if (!buffers.stage(batch.plan, dst.device, "SSBO", callbacks_, user_, error)) { return false; }
             }
         }
     }

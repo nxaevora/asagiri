@@ -903,7 +903,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         const asagiri_command_list& source = submission.command_lists[i];
         std::string error;
         {
-            ProfileTimer timer(instance->profile.get(), &Profile::decode);
+            asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
                                                            stream, error)) {
                 if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
@@ -1465,6 +1465,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             }
         }
         if (instance->profile) {
+            batch->flush_profile_ticks();
             instance->profile->uploads.fetch_add(batch->plan.uploads.size(), std::memory_order_relaxed);
             instance->profile->clean_skip_bytes.fetch_add(batch->plan.clean_skip_bytes, std::memory_order_relaxed);
             instance->profile->clean_fast_bytes.fetch_add(batch->plan.clean_fast_bytes, std::memory_order_relaxed);
