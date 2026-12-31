@@ -111,6 +111,7 @@ struct BufferBinding {
     uint32_t generation = 0;
     uint32_t resolved = 0;
     bool has_native = false;
+    bool operator==(const BufferBinding&) const = default;
 };
 
 struct TextureBinding {
@@ -122,6 +123,7 @@ struct TextureBinding {
     uint32_t generation = 0;
     uint32_t resolved = 0;
     bool has_native = false;
+    bool operator==(const TextureBinding&) const = default;
 };
 
 struct ImageBinding {
@@ -129,6 +131,7 @@ struct ImageBinding {
     uint32_t slot = 0;
     uint32_t plural = 0;
     uint64_t handle = 0;
+    bool operator==(const ImageBinding&) const = default;
 };
 
 using asagiri_op::ProgramBinding;
@@ -136,9 +139,40 @@ using asagiri_op::ProgramBinding;
 struct HotBufferSlot {
     uint64_t addr = 0;
     uint64_t size = 0;
+    bool operator==(const HotBufferSlot&) const = default;
 };
 
-struct BindingTable {
+// Only the legacy recorder retains native texture metadata. Copying a
+// submission snapshot must not copy 192 unused texture entries.
+struct TextureSlots {
+    uint32_t tex_mask[asagiri_op::kMaxProgramStages]{};
+    TextureBinding tex_fast[asagiri_op::kMaxProgramStages][32];
+
+    TextureSlots() = default;
+    TextureSlots(const TextureSlots& other) noexcept { *this = other; }
+    TextureSlots& operator=(const TextureSlots& other) noexcept {
+        for (unsigned s = 0; s < std::size(tex_mask); ++s) {
+            tex_mask[s] = other.tex_mask[s];
+            for (auto bits = tex_mask[s]; bits; bits &= bits - 1) {
+                const auto i = std::countr_zero(bits);
+                tex_fast[s][i] = other.tex_fast[s][i];
+            }
+        }
+        return *this;
+    }
+    bool operator==(const TextureSlots& other) const {
+        for (unsigned s = 0; s < std::size(tex_mask); ++s) {
+            if (tex_mask[s] != other.tex_mask[s]) { return false; }
+            for (auto bits = tex_mask[s]; bits; bits &= bits - 1) {
+                const auto i = std::countr_zero(bits);
+                if (tex_fast[s][i] != other.tex_fast[s][i]) { return false; }
+            }
+        }
+        return true;
+    }
+};
+
+struct BindingTable : TextureSlots {
     asagiri_op::Pool texture_pool;
     asagiri_op::Pool sampler_pool;
     HotBufferSlot ubo[asagiri_op::kMaxProgramStages][16]{};
@@ -176,11 +210,14 @@ struct BindingTable {
     }
     void set_buffer(const BufferBinding& b) { set_buffer(b.kind, b.stage, b.slot, b.addr, b.size); }
     const HotBufferSlot* find_buffer(uint32_t kind, uint32_t stage, uint32_t slot) const;
+    const TextureBinding* find_texture(uint32_t stage, uint32_t slot) const;
     bool image_bound(uint32_t stage, uint32_t slot) const;
+    bool operator==(const BindingTable&) const = default;
+    void clear();
 
     // Only the legacy list recorder retains the original native binding metadata.
     std::vector<BufferBinding> extra_buffers;
-    std::vector<TextureBinding> textures;
+    std::vector<TextureBinding> extra_textures;
     std::vector<ImageBinding> images;
 };
 
@@ -255,11 +292,7 @@ inline bool mark_bind_state_change(VkRecordState& state, uint32_t kind) {
     return kind <= 6 || kind == 9;
 }
 
-inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::BindStateFields& value,
-                              bool& fixed_changed, std::string& error) {
-    if (value.kind >= kBindStateKindCount) {
-        return invalid_bind_state(value.kind, error);
-    }
+inline bool apply_bind_state(VkRecordState& state, const asagiri_op::BindStateFields& value) {
     // Each slot holds a single kind for its lifetime. Only the active fields
     // can change, including the selected blend target and exact float bits.
     auto& pipeline = state.pipeline;
@@ -269,7 +302,7 @@ inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::Bin
     auto& old = value.kind == 2 ? pipeline.blend_targets[target & 7] : last;
     const bool same = pipeline.has_bind_state[value.kind] &&
                       (value.kind != 2 || pipeline.has_blend_target[target & 7]) &&
-                      old.sync == value.sync &&
+                      (value.kind != asagiri_op::kStateRenderEnable || old.sync == value.sync) &&
                       !std::memcmp(reinterpret_cast<const uint8_t*>(&old) + value.offset, value.data, value.size);
     if (!same || (value.kind == 2 && last.target != target)) { value.store(last); }
     if (!same) {
@@ -278,9 +311,15 @@ inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::Bin
             value.store(old);
             pipeline.has_blend_target[target & 7] = true;
         }
+        mark_bind_state_change(state, value.kind);
     }
-    fixed_changed = !same;
-    if (fixed_changed) { mark_bind_state_change(state, value.kind); }
+    return !same;
+}
+
+inline bool apply_compact_bind_state(VkRecordState& state, const asagiri_op::BindStateFields& value,
+                                     bool& changed, std::string& error) {
+    if (value.kind >= kBindStateKindCount) { return invalid_bind_state(value.kind, error); }
+    changed = apply_bind_state(state, value);
     return true;
 }
 

@@ -113,6 +113,7 @@ struct Pool {
     uint64_t pool = 0;
     uint32_t generation = 0;
     uint32_t native_epoch = 0;
+    bool operator==(const Pool&) const = default;
 };
 
 struct Dispatch {
@@ -426,7 +427,7 @@ struct BindStateFields {
     void store(BindStateValues& dst) const noexcept {
         dst.kind = kind;
         std::memcpy(reinterpret_cast<uint8_t*>(&dst) + offset, data, size);
-        dst.sync = sync;
+        if (kind == kStateRenderEnable) { dst.sync = sync; }
     }
 };
 
@@ -482,6 +483,7 @@ struct ProgramStage {
 struct ProgramBinding {
     uint64_t program = 0, set_ns = 0;
     uint32_t stage_mask = 0, program_mask = 0, generation = 0;
+    bool operator==(const ProgramBinding&) const = default;
 };
 
 struct BindProgram {

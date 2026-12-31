@@ -675,7 +675,9 @@ void Batch::reset() noexcept {
     arena = nullptr;
     slot_stage_sets = nullptr;
     invalidations.clear();
-    initial = {};
+    // Keep the entire recording state off the Win64 stack on batch reuse.
+    static const State empty;
+    initial = empty;
     plan.reset();
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});

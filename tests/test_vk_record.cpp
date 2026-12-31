@@ -693,9 +693,11 @@ void test_bind_texture() {
     const op::BindTexture& value = std::get<op::BindTexture>(decoded.value);
     Fixture fixture;
     if (!record_decoded("bind_texture record", fixture, decoded)) { return; }
-    expect_value("bind_texture entries", fixture.state.bindings.textures.size(), size_t{1});
-    if (fixture.state.bindings.textures.empty()) { return; }
-    const vkr::TextureBinding& entry = fixture.state.bindings.textures[0];
+    const auto& table = fixture.state.bindings;
+    const auto* found = table.find_texture(value.stage, value.slot);
+    expect_true("bind_texture entry", found && table.tex_mask[value.stage] == (1u << value.slot));
+    if (!found) { return; }
+    const auto& entry = *found;
     expect_value("bind_texture stage", entry.stage, value.stage);
     expect_value("bind_texture slot", entry.slot, value.slot);
     expect_value("bind_texture handle", entry.handle, value.handle);
@@ -707,9 +709,9 @@ void test_bind_texture() {
 
     const auto rebind = decode_single("legacy texture", op::kNvnOpBindTexture, legacy);
     if (!record_decoded("rebind texture", fixture, rebind)) { return; }
-    expect_value("rebind texture entries", fixture.state.bindings.textures.size(), size_t{1});
-    if (fixture.state.bindings.textures.empty()) { return; }
-    expect_true("rebind texture clears native", !fixture.state.bindings.textures[0].has_native);
+    expect_true("rebind texture entry", table.find_texture(value.stage, value.slot) == found &&
+                                          table.tex_mask[value.stage] == (1u << value.slot));
+    expect_true("rebind texture clears native", !entry.has_native);
 }
 
 void test_bind_program() {
@@ -924,7 +926,8 @@ void test_pool_and_image_state() {
                                              table.texture_pool.native_epoch == 6);
     expect_true("sampler pool retained", table.sampler_pool.pool == 0x2000 && table.sampler_pool.generation == 3 &&
                                              table.sampler_pool.native_epoch == 4);
-    expect_true("images use independent slots", table.images.size() == 3 && table.textures.empty());
+    expect_true("images use independent slots", table.images.size() == 3 && table.extra_textures.empty() &&
+                                                   std::ranges::all_of(table.tex_mask, [](auto mask) { return !mask; }));
     if (table.images.size() != 3) { return; }
     const auto& images = table.images;
     expect_true("plural image retained", images[0].slot == 126 && images[0].handle == 0x123456789ULL &&

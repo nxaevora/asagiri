@@ -335,29 +335,12 @@ void store_texture_binding(BindingTable& table, const BindTexture& op) {
     entry.generation = op.generation;
     entry.resolved = op.resolved;
     entry.has_native = op.has_native;
-    store_slot(table.textures, entry);
-}
-
-// A blend bind updates one target. Also retain the last selected target in bind_state
-// even when the destination already contains these values.
-bool apply_bind_state(VkRecordState& state, uint32_t kind, const BindStateValues& value) {
-    auto& pipeline = state.pipeline;
-    const auto target = value.target & 7;
-    const auto& old = kind == 2 ? pipeline.blend_targets[target] : pipeline.bind_state[kind];
-    // Compare the exact float bits, excluding possible alignment padding before sync.
-    constexpr auto bytes = offsetof(BindStateValues, condition) + sizeof(value.condition);
-    const bool same = pipeline.has_bind_state[kind] && (kind != 2 || pipeline.has_blend_target[target]) &&
-                      old.sync == value.sync && !std::memcmp(&old, &value, bytes);
-    if (!same || (kind == 2 && pipeline.bind_state[kind].target != value.target)) {
-        pipeline.bind_state[kind] = value;
+    if (entry.stage < kMaxProgramStages && entry.slot < 32) {
+        table.tex_fast[entry.stage][entry.slot] = entry;
+        table.tex_mask[entry.stage] |= 1u << entry.slot;
+    } else {
+        store_slot(table.extra_textures, entry);
     }
-    if (same) { return false; }
-    pipeline.has_bind_state[kind] = true;
-    if (kind == 2) {
-        pipeline.blend_targets[target] = value;
-        pipeline.has_blend_target[target] = true;
-    }
-    return mark_bind_state_change(state, kind);
 }
 
 bool apply_attribs(VkRecordState& state, uint32_t count, const void* attribs) {
@@ -531,7 +514,10 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
         }
         case kNvnOpBindState: {
             const auto& b = std::get<BindState>(op.value);
-            apply_bind_state(state, b.kind, b.values);
+            const auto offset = field_offsets[b.kind];
+            const auto* data = reinterpret_cast<const uint8_t*>(&b.values) + offset;
+            apply_bind_state(state, {b.kind, offset, field_size(b.kind), data,
+                                     b.kind == kStateRenderEnable ? b.values.sync : 0});
             break;
         }
         case kNvnOpDraw: {
@@ -571,6 +557,22 @@ const HotBufferSlot* BindingTable::find_buffer(uint32_t kind, uint32_t stage, ui
     if (kind == 2 && (vb_mask & bit)) { return &vb[slot]; }
     if (kind == 3 && !stage && slot < kMaxXfbStreams && (xfb_mask & bit)) { return &xfb[slot]; }
     return nullptr;
+}
+
+const TextureBinding* BindingTable::find_texture(uint32_t stage, uint32_t slot) const {
+    if (stage < kMaxProgramStages && slot < 32) {
+        return tex_mask[stage] & (1u << slot) ? &tex_fast[stage][slot] : nullptr;
+    }
+    for (const auto& entry : extra_textures) {
+        if (entry.stage == stage && entry.slot == slot) { return &entry; }
+    }
+    return nullptr;
+}
+
+void BindingTable::clear() {
+    // Avoid a large temporary on the recorder stack.
+    static const BindingTable empty;
+    *this = empty;
 }
 
 bool BindingTable::image_bound(uint32_t stage, uint32_t slot) const {

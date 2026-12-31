@@ -217,6 +217,108 @@ void pages(Fixture& f) {
 }
 } // namespace wave17_buffers
 
+// T3. Fast and overflow bindings, active fields and render-enable sync.
+void test_bindings() {
+    using namespace asagiri_vk;
+    using namespace asagiri_op;
+    auto state = std::make_unique<VkRecordState>();
+    auto& table = state->bindings;
+    auto op = std::make_unique<DecodedOp>();
+    VkRecordContext ctx{};
+    // Legacy binding operations retain metadata but emit no Vulkan calls.
+    ctx.command_buffer = reinterpret_cast<VkCommandBuffer>(state.get());
+    auto record = [&] {
+        CHECK(record_command_list(ctx, *state, op.get(), 1).code == VkRecordResultCode::Ok);
+    };
+    auto bind = [&](uint32_t stage, uint32_t slot, bool native) {
+        op->code = kNvnOpBindTexture;
+        const auto handle = 0xabc0000000000000ull | uint64_t(stage) << 32 | slot;
+        op->value = BindTexture{stage, slot, handle, slot & 1, native ? handle + 1 : 0,
+                                native ? 17u : 0u, uint32_t(native), native};
+        record();
+        const auto* found = table.find_texture(stage, slot);
+        CHECK(found && found->stage == stage && found->slot == slot && found->handle == handle &&
+              found->plural == (slot & 1) && found->has_native == native && found->resolved == native &&
+              found->texture == (native ? handle + 1 : 0) && found->generation == (native ? 17u : 0u));
+    };
+    for (uint32_t stage = 0; stage < kMaxProgramStages; ++stage) {
+        for (uint32_t slot = 0; slot < 32; ++slot) {
+            CHECK(!table.find_texture(stage, slot));
+            bind(stage, slot, true);
+            CHECK(table.find_texture(stage, slot) == &table.tex_fast[stage][slot]);
+        }
+        CHECK(table.tex_mask[stage] == UINT32_MAX);
+        for (uint32_t slot : {32u, 63u, 127u}) { bind(stage, slot, true); }
+    }
+    CHECK(table.extra_textures.size() == 3 * kMaxProgramStages);
+    auto copy = std::make_unique<BindingTable>(table);
+    CHECK(table == *copy);
+    bind(5, 31, false);
+    CHECK(table != *copy && copy->find_texture(5, 31)->has_native);
+    table = *copy;
+    bind(0, 32, false);
+    CHECK(table != *copy && table.extra_textures.size() == copy->extra_textures.size());
+    for (uint32_t slot = 0; slot < kMaxXfbStreams; ++slot) {
+        op->code = kNvnOpBindBuffer;
+        op->value = BindBuffer{3, 0, slot, 0, 0x1000 + slot * 256, 128};
+        record();
+        const auto* found = table.find_buffer(3, 0, slot);
+        CHECK(found == &table.xfb[slot] && found->addr == 0x1000 + slot * 256 && found->size == 128);
+    }
+    CHECK(table.xfb_mask == 15);
+    table.clear();
+    for (uint32_t stage = 0; stage < kMaxProgramStages; ++stage) {
+        CHECK(!table.tex_mask[stage]);
+        for (uint32_t slot = 0; slot < kMaxBindSlots; ++slot) { CHECK(!table.find_texture(stage, slot)); }
+    }
+    CHECK(!table.xfb_mask && table.extra_textures.empty() && table.extra_buffers.empty());
+    const auto empty = std::make_unique<BindingTable>();
+    CHECK(table == *empty);
+    bind(1, 9, false);
+    *copy = table;
+    CHECK(*copy == table && !copy->find_texture(5, 31) && !copy->find_texture(0, 32));
+
+    // The full decoder independently names every field, including floats,
+    // the native alignment gap and the 64-bit render-enable sync.
+    auto compact = std::make_unique<VkRecordState>();
+    constexpr uint32_t sizes[]{56, 64, 56, 32, 72, 144, 16, 24, 32, 24, 32};
+    for (uint32_t kind = 0; kind < kBindStateKindCount; ++kind) {
+        const auto n = sizes[kind];
+        Words list{kNvnOpBindState, 32 + n, 32, n, kind, 1, 0, 0, 0, 0, 0, 0, 1, n, kind};
+        while (list.size() < 12 + n / 4) { list.push_back(0x3f000000u + uint32_t(list.size())); }
+        if (kind == 2) { list[15] = 7; }
+        if (kind == kStateRenderEnable) { list[18] = list[19] = 0; }
+        for (unsigned pass = 0; pass < 3; ++pass) {
+            if (pass == 2) {
+                if (kind == kStateRenderEnable) { list[19] = 0xfedcba98u; } // Sync alone changes.
+                else { list[15] ^= 1; }
+            }
+            auto* bytes = reinterpret_cast<const uint8_t*>(list.data());
+            const auto full = decode_command_list(bytes, list.size() * 4);
+            DecodedStream stream;
+            std::string error;
+            CHECK(full.code == DecodeResultCode::Ok);
+            CHECK(decode_command_stream_append(bytes, list.size() * 4, stream, error));
+            const auto& expected = std::get<BindState>(full.ops.front().value).values;
+            bool changed = pass == 1;
+            CHECK(apply_compact_bind_state(*compact, stream.ops.front(), stream, changed, error));
+            CHECK(changed == (pass != 1));
+            update_queue_state(*state, full.ops.front());
+            for (auto* s : {state.get(), compact.get()}) {
+                auto& saved = s->pipeline.bind_state[kind];
+                CHECK(s->pipeline.has_bind_state[kind]);
+                CHECK(!std::memcmp(&saved, &expected, offsetof(BindStateValues, condition) + sizeof(expected.condition)));
+                CHECK(saved.sync == (pass && kind != kStateRenderEnable ? UINT64_MAX : expected.sync));
+                if (kind != kStateRenderEnable) { saved.sync = UINT64_MAX; } // Inactive bytes stay untouched.
+                if (kind == 2) {
+                    CHECK(s->pipeline.has_blend_target[expected.target]);
+                    CHECK(s->pipeline.blend_targets[expected.target].target == expected.target);
+                }
+            }
+        }
+    }
+}
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -228,4 +330,5 @@ int main() {
     wave17_buffers::overlap(*f);
     wave17_buffers::pixels(*f);
     wave17_buffers::pages(*f);
+    test_bindings();
 }

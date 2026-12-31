@@ -125,6 +125,8 @@ struct asagiri {
     VkDevice device = VK_NULL_HANDLE;
     VulkanLoader loader;
     asagiri_res::Backend backend;
+    // The single submitter prepares changes away from the published queue.
+    asagiri_res::QueueState queue_candidate;
     std::array<SubmissionPoolSlot, kSubmissionSlotCount> slots;
     uint32_t free_slots = (1u << kSubmissionSlotCount) - 1;
     uint32_t abandoned_slots = 0;
@@ -1485,7 +1487,8 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
-        auto candidate = backend.queue;
+        auto& candidate = instance->queue_candidate;
+        candidate = backend.queue;
         {
             std::lock_guard lock(instance->range_mutex);
             batch->plan.owned.copy_gpu_written(instance->range_table);
