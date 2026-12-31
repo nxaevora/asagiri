@@ -1291,7 +1291,8 @@ extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance,
 extern "C" size_t asagiri_test_range_count(asagiri* instance) {
     if (instance == nullptr) { return 0; }
     std::lock_guard<std::mutex> lock(instance->range_mutex);
-    return instance->range_table.entries().size();
+    try { return instance->range_table.entries().size(); }
+    catch (const std::bad_alloc&) { return 0; }
 }
 
 extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
@@ -1304,8 +1305,11 @@ extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t
         return false;
     }
     std::lock_guard<std::mutex> lock(instance->range_mutex);
-    if (index >= instance->range_table.entries().size()) { return false; }
-    const RangeEntry& entry = instance->range_table.entries()[index];
+    std::span<const RangeEntry> entries;
+    try { entries = instance->range_table.entries(); }
+    catch (const std::bad_alloc&) { return false; }
+    if (index >= entries.size()) { return false; }
+    const auto& entry = entries[index];
     *start = entry.start;
     *end = entry.end;
     *state = static_cast<uint32_t>(entry.state);
@@ -1480,7 +1484,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                 const auto address = event.first;
                 auto it = std::lower_bound(entries.begin(), entries.end(), address,
                                            [](const RangeEntry& e, uint64_t at) { return e.end <= at; });
-                return it == entries.end() || it->start != address || it->inline_len != 4 ||
+                return it == entries.end() || it->start != address || it->inline_len != 4 || it->inline_clean_mask ||
                        it->writer_sync_token != event.second.serial ||
                        std::memcmp(it->inline_data.data(), &event.second.value, 4);
             });

@@ -352,8 +352,11 @@ void OwnedSpans::copy_gpu_written(const RangeTable& table) {
     entries_.reserve(table.raw_entries().size());
     for (const auto& e : table.raw_entries()) {
         if (e.state != RangeState::GPU_WRITTEN) { continue; }
-        if (!empty() && entries_.back().end == e.start) { entries_.back().end = e.end; }
-        else { entries_.push_back({e.start, e.end}); }
+        e.for_each_live(e.start, e.end, [&](uint64_t lo, uint64_t hi) {
+            if (!empty() && entries_.back().end == lo) { entries_.back().end = hi; }
+            else { entries_.push_back({lo, hi}); }
+            return true;
+        });
     }
 }
 

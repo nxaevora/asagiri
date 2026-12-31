@@ -109,23 +109,41 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
             for (unsigned d = 0; d < meta.dyn_cb_count; ++d) {
                 if (stage.dyn_cb[d].valid() && use(stage.dyn_cb[d], false, false)) { return true; }
             }
-            // Always check for hazards. Only deduplicate read-span publication.
-            if (publish && stage.memo_id && !work.buffer_writer) {
-                auto& seen = memo_access[stage.memo_id].pub_barrier;
-                if (seen == barrier_serial) { continue; }
-                seen = barrier_serial;
+            if (!stage.static_dev_mask && !stage.static_dev_overflow) { continue; }
+            // Static read publication survives a new write. The hazard check
+            // must be repeated after every write, including deferred control.
+            auto* stamp = stage.memo_id && !work.buffer_writer ? &memo_access[stage.memo_id] : nullptr;
+            if (stamp) {
+                if (publish) {
+                    if (stamp->pub_barrier == barrier_serial) { continue; }
+                } else if (stamp->check_barrier == barrier_serial && stamp->check_written_rev == written_rev) {
+                    continue;
+                }
             }
-            auto bindings = stage.descriptors.view(batch.descriptors);
-            const auto& entries = stage.shader->bindings.entries;
-            for (size_t i = 0; i < entries.size(); ++i) {
-                const auto& e = entries[i];
-                const auto d = meta.dynamic_cb_slot[i];
-                if (d != UINT8_MAX && stage.dyn_cb[d].valid()) { continue; }
-                const auto span = bindings[i].device;
-                if (!span.valid()) { continue; }
+            const auto bindings = stage.descriptors.view(batch.descriptors);
+            auto visit_static = [&](size_t i) {
+                const auto& e = meta.entries[i];
                 const bool write = (e.kind == ASAGIRI_BINDING_SSBO && (e.aux_flags & 1)) ||
                                    e.descriptor_type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
-                if (use(span, write, false)) { return true; }
+                return use(bindings[i].device, write, false);
+            };
+            if (stage.static_dev_overflow) {
+                for (size_t i = 0; i < meta.entries.size(); ++i) {
+                    const auto d = meta.dynamic_cb_slot[i];
+                    if (d != UINT8_MAX && stage.dyn_cb[d].valid()) { continue; }
+                    if (bindings[i].device.valid() && visit_static(i)) { return true; }
+                }
+            } else {
+                for (auto bits = stage.static_dev_mask; bits; bits &= bits - 1) {
+                    if (visit_static(std::countr_zero(bits))) { return true; }
+                }
+            }
+            if (stamp) {
+                if (publish) { stamp->pub_barrier = barrier_serial; }
+                else {
+                    stamp->check_barrier = barrier_serial;
+                    stamp->check_written_rev = written_rev;
+                }
             }
         }
         if (!draw) { return false; }
@@ -320,7 +338,8 @@ bool Backend::record_targets(Batch& batch, const State& state, bool discard, std
         m.targets = {};
         m.images = {};
         m.views = {};
-        if (!attachments(batch, state, discard, false, m.targets, m.images, m.views, error)) { return false; }
+        if (!attachments(batch, state, discard, false, m.targets, m.images, m.views, error) ||
+            !asagiri_vk::describe_targets(m.targets, m.description, error)) { return false; }
         m.key = state.framebuffer;
         m.discard = discard;
         m.tex_gen = textures_.generation();
@@ -459,22 +478,31 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             const auto* base = stage.shader;
             const auto st = base->key.stage;
             auto key = stage.interface_key;
-            auto classify = [&](uint32_t slot, VkFormat format) {
+            auto classify = [](uint32_t slot, VkFormat format, uint32_t& integer, uint32_t& sign) {
                 const auto type = numeric(format);
-                if (type != Numeric::Float) { key.integer |= 1u << slot; }
-                if (type == Numeric::Sint) { key.sign |= 1u << slot; }
+                if (type != Numeric::Float) { integer |= 1u << slot; }
+                if (type == Numeric::Sint) { sign |= 1u << slot; }
             };
             if (st == 0) {
-                const auto& inputs = state.pipeline.vertex_layout;
-                for (uint32_t i = 0; i < inputs.attrib_count; ++i) {
-                    const auto& attr = inputs.attribs[i];
-                    if (attr.enabled && (base->bindings.header.in_mask & (1u << i))) {
-                        classify(i, vertex_format(attr.format_index));
+                if (memo.vs_base != base || memo.vs_layout_rev != state.vertex_layout_rev) {
+                    memo.vs_base = base;
+                    memo.vs_layout_rev = state.vertex_layout_rev;
+                    memo.vs_integer = memo.vs_sign = 0;
+                    const auto& inputs = state.pipeline.vertex_layout;
+                    for (uint32_t i = 0; i < inputs.attrib_count; ++i) {
+                        const auto& attr = inputs.attribs[i];
+                        if (attr.enabled && (base->bindings.header.in_mask & (1u << i))) {
+                            classify(i, vertex_format(attr.format_index), memo.vs_integer, memo.vs_sign);
+                        }
                     }
                 }
+                key.integer |= memo.vs_integer;
+                key.sign |= memo.vs_sign;
             } else if (st == 1) {
                 key.dual_src = uses_dual_src_blend(state.pipeline, targets);
-                for (uint32_t i = 0; i < targets.color_count; ++i) { classify(i, targets.color[i].format); }
+                for (uint32_t i = 0; i < targets.color_count; ++i) {
+                    classify(i, targets.color[i].format, key.integer, key.sign);
+                }
             }
             auto& variant = memo.variants[st];
             if (variant.base == base && variant.key == key) {
@@ -506,7 +534,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     BatchTimer pipe_timer(batch.plan.profile != nullptr, record_.pipe_draw_ticks);
     VertexBindings bindings;
     if (draw) {
-        if (!pipelines_.bind(cb, targets, state, *draw, shaders, layout, bindings, error, &shadow)) { return false; }
+        if (!pipelines_.bind(cb, targets, state, *draw, shaders, layout, bindings, error, &shadow,
+                             &memo.description)) { return false; }
         state.dirty_mask = 0;
         state.dynamic_dirty_mask = 0;
         for (auto scale : bindings.scale) {

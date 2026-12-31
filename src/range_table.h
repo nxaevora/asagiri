@@ -5,6 +5,7 @@
 #include "asagiri/asagiri.h"
 
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -35,7 +36,29 @@ struct RangeEntry {
     uint64_t writer_serial = 0;
     uint8_t inline_len = 0;
     bool inline_immediate = false;
+    // Only a GPU_WRITTEN inline entry can be masked. Bit i retires byte
+    // start+i without splitting the backing interval under the range lock.
+    uint16_t inline_clean_mask = 0;
     std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
+
+    // [lo, hi) must be contained in this inline entry.
+    uint16_t inline_bits(uint64_t lo, uint64_t hi) const noexcept {
+        return uint16_t(((1u << (hi - lo)) - 1u) << (lo - start));
+    }
+
+    // Called for GPU_WRITTEN entries only. Emit precise live runs and allow
+    // a fixed-size scratch query to stop at the first overflow.
+    bool for_each_live(uint64_t lo, uint64_t hi, auto emit) const {
+        if (!inline_clean_mask) { return emit(lo, hi); }
+        unsigned bits = inline_bits(lo, hi) & ~unsigned(inline_clean_mask);
+        while (bits) {
+            const unsigned first = std::countr_zero(bits);
+            const unsigned last = first + std::countr_one(bits >> first);
+            if (!emit(start + first, start + last)) { return false; }
+            bits &= ~((1u << last) - 1u);
+        }
+        return true;
+    }
 };
 
 struct RangeWrite {
@@ -78,14 +101,16 @@ public:
         compact_if_needed();
         return entries_;
     }
-    // Sorted and disjoint. Adjacent clean or invalidated entries may still be separate.
+    // Sorted and disjoint. Pending inline writers may contain retired bytes.
+    // Adjacent clean or invalidated entries may still be separate.
     const std::vector<RangeEntry>& raw_entries() const noexcept { return entries_; }
 
 private:
-    void compact_if_needed() const noexcept;
+    void compact_if_needed() const;
+    void transition(uint64_t start, uint64_t end, const RangeEntry* writer);
     mutable bool needs_compact_ = false;
     mutable std::vector<RangeEntry> entries_;
     // Empty between calls so a submission snapshot only copies live intervals.
-    std::vector<RangeEntry> merged_;
+    mutable std::vector<RangeEntry> merged_;
     std::vector<size_t> sorted_, active_;
 };

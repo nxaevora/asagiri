@@ -166,6 +166,7 @@ void hazards() {
                                        0, 0x110, 1, 1});
     auto& stage = work.stages.append(batch.stages);
     stage.shader = &writer;
+    stage.static_dev_mask = 1;
     stage.descriptors.append(batch.descriptors).device = {kVertices, 4};
     work.buffer_writer = true;
     issue();

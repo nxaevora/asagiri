@@ -38,6 +38,7 @@ void control_reader() {
     asagiri_vk::CachedShader shader;
     stage.shader = &shader;
     stage.shader->bindings.entries.push_back({0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 16, 0, 0});
+    stage.static_dev_mask = 1;
     stage.descriptors.append(b.descriptors).device = {0x1004, 16};
     asagiri_op::Draw draw{};
     record.access(b, w, state, &draw, vk, {});

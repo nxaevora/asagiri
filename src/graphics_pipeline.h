@@ -24,6 +24,29 @@ struct RenderTargets {
     uint8_t color_general_mask = 0;
 };
 
+struct Formats {
+    uint32_t count = 0;
+    VkFormat color[8]{};
+    VkFormat depth = VK_FORMAT_UNDEFINED;
+    VkFormat stencil = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    auto operator<=>(const Formats&) const = default;
+};
+
+struct Area {
+    VkExtent2D extent{1, 1};
+    uint32_t layers = 1;
+};
+
+// Immutable while attachment views and dimensions are unchanged. Per-draw
+// depth read-only and color layout flags remain in RenderTargets.
+struct TargetDescription {
+    Formats formats;
+    Area area;
+};
+
+bool describe_targets(const RenderTargets&, TargetDescription&, std::string& error);
+
 bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targets);
 
 // Non-owning arguments to a graphics operation. Never retained after validation or recording.
@@ -93,7 +116,7 @@ public:
     // A null or invalidated shadow emits all dynamic state on the next bind.
     bool bind(VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state, const asagiri_op::Draw& draw,
               const GraphicsShaders& shaders, VkPipelineLayout layout, VertexBindings& bindings, std::string& error,
-              RecordedStateShadow* shadow = nullptr);
+              RecordedStateShadow* shadow = nullptr, const TargetDescription* cached = nullptr);
 
 private:
     friend class RenderPassController;

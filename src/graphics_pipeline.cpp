@@ -62,20 +62,6 @@ uint32_t color_channels(VkFormat format) {
     return 15;
 }
 
-struct Formats {
-    uint32_t count = 0;
-    VkFormat color[8]{};
-    VkFormat depth = VK_FORMAT_UNDEFINED;
-    VkFormat stencil = VK_FORMAT_UNDEFINED;
-    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    auto operator<=>(const Formats&) const = default;
-};
-
-struct Area {
-    VkExtent2D extent{1, 1};
-    uint32_t layers = 1;
-};
-
 bool describe(const RenderTargets& targets, Formats& formats, Area& area, std::string& error) {
     if (targets.color_count > 8) { return fail(error, "too many rendering attachments"); }
     bool first = true;
@@ -601,6 +587,11 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
 
 } // namespace
 
+bool describe_targets(const RenderTargets& targets, TargetDescription& out, std::string& error) {
+    out = {};
+    return describe(targets, out.formats, out.area, error);
+}
+
 bool uses_dual_src_blend(const PipelineKey& pipeline, const RenderTargets& targets) {
     const auto& color = pipeline.bind_state[kColor];
     if (targets.color_count != 1 || !color.blend_enable[0] ||
@@ -672,12 +663,12 @@ struct GraphicsPipelineCache::Impl {
         VkPipeline pipeline;
         VertexBindings bindings;
     };
-    HotEntry hot_[128]{};
+    HotEntry hot_[512]{};
 
     HotEntry& probe(const HotKey& k) {
         uint64_t h = k.vs ^ std::rotl(k.fs, 13) ^ std::rotl(k.fixed, 26) ^ std::rotl(k.vertex, 39) ^
                      std::rotl(k.fb, 52) ^ (uint64_t(k.vb_mask) << 9) ^ (k.topology << 1) ^ k.discard;
-        return hot_[(h * 0x9e3779b185ebca87ull) >> 57];
+        return hot_[(h * 0x9e3779b185ebca87ull) >> 55];
     }
 
     Impl(const VulkanLoader& loader, VkDevice device) : vk(loader), device(device) {}
@@ -725,7 +716,8 @@ void GraphicsPipelineCache::reset() { impl_.reset(); }
 
 bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& targets, const VkRecordState& state,
                                  const asagiri_op::Draw& draw, const GraphicsShaders& shaders, VkPipelineLayout layout,
-                                 VertexBindings& bindings, std::string& error, RecordedStateShadow* shadow) {
+                                 VertexBindings& bindings, std::string& error, RecordedStateShadow* shadow,
+                                 const TargetDescription* cached) {
     if (!impl_ || !impl_->device || !layout || !cb || !shaders[0]) {
         return fail(error, "graphics pipeline missing device, layout, command buffer or vertex shader");
     }
@@ -753,7 +745,11 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
     }
     Raster raster;
     Area area;
+    const auto& extent = cached ? cached->area.extent : area.extent;
     auto refresh = [&] {
+        if (cached) {
+            return raster_state(raster, state.pipeline, draw, cached->formats, targets.depth_read_only, error);
+        }
         Formats formats;
         return describe(targets, formats, area, error) &&
                raster_state(raster, state.pipeline, draw, formats, targets.depth_read_only, error);
@@ -762,7 +758,7 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
         if (!unchanged) {
             raster.topology = last.topology;
             if (!refresh()) { return false; }
-            dynamic(raster, area.extent);
+            dynamic(raster, extent);
         }
         bindings = last.bindings;
         return true;
@@ -796,16 +792,17 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
             key.shaders[i] = {shaders[i]->module, shaders[i]->uid};
         }
         VertexBindings used;
-        if (!describe(targets, key.formats, area, error) ||
-            !assemble(key, raster, state.pipeline, draw, targets.depth_read_only, error) ||
+        if (cached) { key.formats = cached->formats; }
+        else if (!describe(targets, key.formats, area, error)) { return false; }
+        if (!assemble(key, raster, state.pipeline, draw, targets.depth_read_only, error) ||
             !vertex_input(key, state, shaders[0]->bindings.header.in_mask, used, error) ||
             !impl_->get(key, pipeline, error)) { return false; }
         if (entry) { *entry = {hot_key, pipeline, used}; }
-        update |= last.extent.width != area.extent.width || last.extent.height != area.extent.height;
+        update |= last.extent.width != extent.width || last.extent.height != extent.height;
         bindings = used;
     }
     if (last.pipeline != pipeline) { vk.cmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); }
-    if (update) { dynamic(raster, area.extent); }
+    if (update) { dynamic(raster, extent); }
     last.pipeline = pipeline;
     last.layout = layout;
     last.mode = draw.mode;

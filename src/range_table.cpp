@@ -94,6 +94,7 @@ auto first_after(auto& entries, uint64_t address) {
 }
 
 RangeEntry clipped(RangeEntry entry, uint64_t start, uint64_t end) {
+    entry.inline_clean_mask = 0; // Only live or already materialized bytes are clipped.
     if (entry.inline_len) {
         const auto original = entry.inline_data;
         slice_inline(original.data(), entry.inline_len, entry.start, start, end, entry.inline_len, entry.inline_data);
@@ -118,9 +119,12 @@ auto compact(auto first, auto last, Update update) {
     return out;
 }
 
+} // namespace
+
 // A CPU write invalidates covered bytes. A readback only retires its own writer.
 // Gaps in the table stay gaps, and only the two boundary entries can split.
-void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, const RangeEntry* writer) {
+void RangeTable::transition(uint64_t start, uint64_t end, const RangeEntry* writer) {
+    auto& entries = entries_;
     if (entries.empty() || end <= entries.front().start || start >= entries.back().end) { return; }
     auto first = first_after(entries, start);
     if (first == entries.end() || first->start >= end) { return; }
@@ -135,6 +139,12 @@ void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, 
 
     const bool left = first->start < start && matches(*first);
     const bool right = last[-1].end > end && matches(last[-1]);
+    if ((left && first->inline_clean_mask) || (right && last[-1].inline_clean_mask)) {
+        // Only splitting a masked boundary needs its individual runs.
+        compact_if_needed();
+        transition(start, end, writer);
+        return;
+    }
     auto replacement = [&](const RangeEntry& e) -> RangeEntry {
         const auto lo = std::max(start, e.start);
         const auto hi = std::min(end, e.end);
@@ -180,12 +190,44 @@ void transition(std::vector<RangeEntry>& entries, uint64_t start, uint64_t end, 
     if (out != last + growth) { entries.erase(out, last + growth); }
 }
 
-} // namespace
-
-void RangeTable::compact_if_needed() const noexcept {
+void RangeTable::compact_if_needed() const {
     if (!needs_compact_) { return; }
-    auto out = compact(entries_.begin(), entries_.end(), [](RangeEntry&) {});
-    entries_.erase(out, entries_.end());
+    // Every bit transition inside an inline interval adds one piece. Reserve
+    // before retaining any owners, so allocation failure leaves no partial copy.
+    auto pieces = entries_.size();
+    for (const auto& e : entries_) {
+        const unsigned mask = e.inline_clean_mask;
+        if (!mask) { continue; }
+        const unsigned changes = (mask ^ (mask << 1)) & e.inline_bits(e.start, e.end) & ~1u;
+        pieces += std::popcount(changes);
+    }
+    if (pieces == entries_.size()) {
+        auto out = compact(entries_.begin(), entries_.end(), [](RangeEntry&) {});
+        entries_.erase(out, entries_.end());
+    } else {
+        if (pieces > merged_.max_size()) { throw std::bad_alloc{}; }
+        merged_.reserve(pieces);
+        for (const auto& e : entries_) {
+            if (!e.inline_clean_mask) {
+                if (merged_.empty() || !merge_adjacent(merged_.back(), e)) { merged_.push_back(e); }
+                continue;
+            }
+            auto cursor = e.start;
+            auto clean_until = [&](uint64_t stop) {
+                push_entry(merged_, cursor, stop, RangeState::CLEAN, 0, 0, e.device_buffer,
+                           clipped_device_offset(e, cursor));
+            };
+            e.for_each_live(e.start, e.end, [&](uint64_t lo, uint64_t hi) {
+                clean_until(lo);
+                push_clipped(merged_, e, lo, hi);
+                cursor = hi;
+                return true;
+            });
+            clean_until(e.end);
+        }
+        entries_.swap(merged_);
+        merged_.clear();
+    }
     needs_compact_ = false;
 }
 
@@ -234,6 +276,9 @@ thread_local bool asagiri_test_fail_publication = false;
 
 void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     if (writes.empty()) { return; }
+#ifdef ASAGIRI_TEST_PUBLICATION
+    if (asagiri_test_fail_publication) { throw std::bad_alloc{}; }
+#endif
     sorted_.clear();
     sorted_.reserve(writes.size());
     bool ordered = true;
@@ -243,11 +288,6 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
         sorted_.push_back(i);
     }
     if (sorted_.empty()) { return; }
-    // Each write can split at most one interval into three. Reserve before modifying any live entry.
-    if (sorted_.size() > (merged_.max_size() - entries_.size()) / 2) { throw std::bad_alloc{}; }
-#ifdef ASAGIRI_TEST_PUBLICATION
-    if (asagiri_test_fail_publication) { throw std::bad_alloc{}; }
-#endif
     active_.reserve(sorted_.size());
     if (!ordered) {
         std::sort(sorted_.begin(), sorted_.end(), [&](size_t a, size_t b) {
@@ -257,14 +297,16 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
     }
 
     // Repeated pending writers often replace complete intervals. Validate
-    // the entire batch before touching a live owner. Pending writes cannot
-    // merge with neighbors, and equal addresses retain submission order.
+    // the entire batch before touching a live owner. Pending and inline writes
+    // cannot merge with neighbors. Equal addresses retain submission order.
     if (!entries_.empty()) {
         auto prior = first_after(entries_, writes[sorted_.front()].address);
         for (auto index : sorted_) {
             const auto& w = writes[index];
             while (prior != entries_.end() && prior->end <= w.address) { ++prior; }
-            if (!w.writer_serial || w.device_buffer || prior == entries_.end() ||
+            const bool pending = w.writer_serial && !w.device_buffer;
+            const bool exact_inline = w.inline_len == w.length && w.inline_len <= kRangeInlineMaxBytes;
+            if ((!pending && !exact_inline) || prior == entries_.end() ||
                 prior->start != w.address || prior->end != w.address + w.length) { break; }
             active_.push_back(size_t(prior - entries_.begin()));
         }
@@ -273,7 +315,7 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
                 const auto& w = writes[sorted_[i]];
                 auto& e = entries_[active_[i]];
                 e = {w.address, w.address + w.length, RangeState::GPU_WRITTEN, w.writer_sync_token,
-                     w.writer_fence, 0, 0, w.owner, w.writer_serial};
+                     w.writer_fence, w.device_buffer, w.device_buffer ? w.device_offset : 0, w.owner, w.writer_serial};
                 if (w.inline_len) {
                     slice_inline(w.inline_data.data(), w.inline_len, w.address, e.start, e.end,
                                  e.inline_len, e.inline_data);
@@ -282,12 +324,16 @@ void RangeTable::mark_gpu_written_batch(std::span<const RangeWrite> writes) {
             }
             active_.clear();
             sorted_.clear();
-            compact_if_needed();
+            // Assignment above reset each overwritten inline mask. Keep
+            // unrelated masks lazy and leave the vector in place.
             return;
         }
         active_.clear();
     }
 
+    compact_if_needed();
+    // Each write can split at most one materialized interval into three.
+    if (sorted_.size() > (merged_.max_size() - entries_.size()) / 2) { throw std::bad_alloc{}; }
     merged_.reserve(entries_.size() + 2 * sorted_.size());
     // Sweep sorted starts with a heap of original ordinals. Expired writers hidden beneath
     // a newer one are discarded lazily. Each ordinal enters and leaves the heap once.
@@ -342,6 +388,9 @@ bool RangeTable::matches_gpu_written(uint64_t address, uint64_t length, uint64_t
     for (auto it = first_after(entries_, address); it != entries_.end() && it->start <= address; ++it) {
         if (it->state != RangeState::GPU_WRITTEN || it->writer_sync_token != token ||
             it->writer_serial != serial) { return false; }
+        if (it->inline_clean_mask && (it->inline_bits(address, std::min(end, it->end)) & it->inline_clean_mask)) {
+            return false;
+        }
         if (it->end >= end) { return true; }
         address = it->end;
     }
@@ -351,7 +400,10 @@ bool RangeTable::matches_gpu_written(uint64_t address, uint64_t length, uint64_t
 bool RangeTable::overlaps_gpu_written(uint64_t address, uint64_t length) const noexcept {
     if (!range_ok(address, length)) { return false; }
     for (auto it = first_after(entries_, address); it != entries_.end() && it->start < address + length; ++it) {
-        if (it->state == RangeState::GPU_WRITTEN) { return true; }
+        if (it->state != RangeState::GPU_WRITTEN) { continue; }
+        if (!it->inline_clean_mask ||
+            (it->inline_bits(std::max(it->start, address), std::min(it->end, address + length)) &
+             ~it->inline_clean_mask)) { return true; }
     }
     return false;
 }
@@ -366,14 +418,18 @@ std::span<const RangeEntry> RangeTable::query_gpu_written(uint64_t address, uint
     size_t count = 0;
     for (auto it = first_after(entries_, address); it != entries_.end() && it->start < end; ++it) {
         if (it->state != RangeState::GPU_WRITTEN) { continue; }
-        auto piece = clipped(*it, std::max(it->start, address), std::min(it->end, end));
-        if (count && merge_adjacent(scratch[count - 1], piece)) { continue; }
-        if (count == scratch.size()) {
+        auto emit = [&](uint64_t lo, uint64_t hi) {
+            auto piece = clipped(*it, lo, hi);
+            if (count && merge_adjacent(scratch[count - 1], piece)) { return true; }
+            if (count == scratch.size()) { return false; }
+            scratch[count++] = std::move(piece);
+            return true;
+        };
+        if (!it->for_each_live(std::max(it->start, address), std::min(it->end, end), emit)) {
             overflow.clear();
             query_gpu_written(address, length, overflow);
             return overflow;
         }
-        scratch[count++] = std::move(piece);
     }
     return scratch.first(count);
 }
@@ -383,7 +439,10 @@ void RangeTable::query_gpu_written(uint64_t address, uint64_t length, std::vecto
     const uint64_t end = address + length;
     for (auto it = first_after(entries_, address); it != entries_.end() && it->start < end; ++it) {
         if (it->state == RangeState::GPU_WRITTEN) {
-            push_clipped(out, *it, std::max(it->start, address), std::min(it->end, end));
+            it->for_each_live(std::max(it->start, address), std::min(it->end, end), [&](uint64_t lo, uint64_t hi) {
+                push_clipped(out, *it, lo, hi);
+                return true;
+            });
         }
     }
 }
@@ -401,13 +460,15 @@ void RangeTable::patch_device_binding(const RangeWrite& w) noexcept {
 
 void RangeTable::clear_writer_fence(uint64_t writer_sync_token, uint64_t serial) noexcept {
     // Clearing can only merge entries. Compact in place so completion never needs to allocate.
+    bool has_masked = false;
     auto out = compact(entries_.begin(), entries_.end(), [&](RangeEntry& entry) {
+        has_masked |= entry.inline_clean_mask != 0;
         if (entry.writer_sync_token == writer_sync_token && (!entry.writer_serial || entry.writer_serial == serial)) {
             entry.writer_fence = 0;
         }
     });
     entries_.erase(out, entries_.end());
-    needs_compact_ = false;
+    needs_compact_ = has_masked;
 }
 
 void RangeTable::mark_read_back(uint64_t address, uint64_t length, uint64_t writer_sync_token, uint64_t serial) {
@@ -427,8 +488,20 @@ void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
         for (const auto& entry : completed) {
             if (entry.start >= entry.end) { continue; }
             auto it = first_after(entries_, entry.start);
+            if (it != entries_.end() && it->state == RangeState::GPU_WRITTEN && it->inline_len &&
+                it->start <= entry.start && entry.end <= it->end) {
+                if (it->writer_sync_token != entry.writer_sync_token || it->writer_serial != entry.writer_serial) {
+                    continue;
+                }
+                it->inline_clean_mask |= it->inline_bits(entry.start, entry.end);
+                if (it->inline_clean_mask == it->inline_bits(it->start, it->end)) {
+                    *it = {it->start, it->end, RangeState::CLEAN, 0, 0, it->device_buffer, it->device_offset, {}};
+                }
+                needs_compact_ = true;
+                continue;
+            }
             if (it == entries_.end() || it->start != entry.start || it->end != entry.end) {
-                transition(entries_, entry.start, entry.end, &entry);
+                transition(entry.start, entry.end, &entry);
                 continue;
             }
             if (it->state != RangeState::GPU_WRITTEN || it->writer_sync_token != entry.writer_sync_token ||
@@ -441,6 +514,7 @@ void RangeTable::mark_read_back(std::span<const RangeEntry> completed) {
         }
         return;
     }
+    compact_if_needed();
     std::vector<RangeEntry> out;
     out.reserve(entries_.size() + 2);
     auto next = completed.begin();
@@ -474,7 +548,7 @@ void RangeTable::invalidate(uint64_t address, uint64_t length) {
                                  [](const RangeEntry& e, uint64_t at) { return e.start < at; });
     if ((first->start < address && first->state != RangeState::INVALIDATED) ||
         (last[-1].end > end && last[-1].state != RangeState::INVALIDATED)) {
-        transition(entries_, address, end, nullptr);
+        transition(address, end, nullptr);
         return;
     }
 

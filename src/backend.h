@@ -468,6 +468,10 @@ struct RecordContext {
         uint64_t tex_gen = 0;
         asagiri_vk::FramebufferKey key{};
         asagiri_vk::RenderTargets targets{};
+        asagiri_vk::TargetDescription description{};
+        const asagiri_vk::CachedShader* vs_base = nullptr;
+        uint64_t vs_layout_rev = 0;
+        uint32_t vs_integer = 0, vs_sign = 0;
         std::array<Image, 9> images{};
         std::array<ImageViewKey, 9> views{};
         struct Variant {

@@ -1140,13 +1140,19 @@ void test_range_differential() {
         const auto& snapshot = trial % 32 ? table.raw_entries() : table.entries();
         for (const auto& e : snapshot) {
             if (e.start < previous || e.end <= e.start || e.end > actual.size() ||
-                (e.inline_len && (e.inline_len != e.end - e.start || e.inline_len > kRangeInlineMaxBytes))) {
+                (e.inline_len && (e.inline_len != e.end - e.start || e.inline_len > kRangeInlineMaxBytes)) ||
+                (e.inline_clean_mask && (e.state != RangeState::GPU_WRITTEN || !e.inline_len ||
+                                         e.inline_clean_mask >= (1u << e.inline_len) - 1u || trial % 32 == 0))) {
                 expect_true("valid differential intervals", false);
                 return;
             }
             for (auto i = e.start; i < e.end; ++i) {
-                actual[i] = {e.state, e.writer_sync_token, e.writer_serial, e.writer_fence, e.device_buffer,
-                             e.device_buffer ? e.device_offset + i - e.start : 0,
+                const auto offset = e.device_buffer ? e.device_offset + i - e.start : 0;
+                if (e.inline_clean_mask && (e.inline_clean_mask & (1u << (i - e.start)))) {
+                    actual[i] = {RangeState::CLEAN, 0, 0, 0, e.device_buffer, offset, -1, true};
+                    continue;
+                }
+                actual[i] = {e.state, e.writer_sync_token, e.writer_serial, e.writer_fence, e.device_buffer, offset,
                              e.inline_len ? e.inline_data[i - e.start] : -1, true, e.inline_immediate};
             }
             previous = e.end;

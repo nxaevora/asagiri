@@ -683,6 +683,242 @@ void run() {
 }
 } // namespace wave13_ops
 
+extern thread_local bool asagiri_test_fail_publication;
+
+namespace wave13_mask {
+constexpr uint64_t base = 0x610000;
+
+void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "wave13 T6: %s\n", why); std::abort(); }
+}
+
+void partial_event() {
+    render_test::Fixture f;
+    static std::atomic<bool> refused;
+    check(f.init([](void*, asagiri_log_level, const char* message) {
+        if (std::strstr(message, "SIGNAL_EVENT ADD depends on an unknown GPU write")) { refused = true; }
+    }), "event fixture");
+    constexpr uint32_t event = 0x620000;
+    auto& e = f.events[event];
+    e.size = sizeof(e);
+    e.version = ASAGIRI_INTERFACE_VERSION;
+    e.pool = 0x630000;
+    e.gpu_address = base;
+    f.memory[base].resize(4);
+    auto signal = [&](uint32_t mode) {
+        return f.submit({asagiri_op::kNvnOpSignalEvent, 24, 24, 0, event, 0, 1, mode, 42, 0});
+    };
+    check(signal(0) && signal(1), "intact event shadow");
+    const asagiri_range range{sizeof(range), ASAGIRI_INTERFACE_VERSION, base, 2};
+    check(asagiri_range_need_read(f.instance, &range) == ASAGIRI_RESULT_OK && f.memory[base][0] == 84,
+          "read low two bytes of SignalEvent");
+    check(!signal(1) && refused, "partial event must reject stale shadow");
+}
+
+void run() {
+    RangeTable table;
+    RangeWrite report{base, 16, 7, 17, 0, 0, {}, 9, 16, true};
+    for (unsigned i = 0; i < 16; ++i) { report.inline_data[i] = uint8_t(12 + i); }
+    auto publish = [&] { table.mark_gpu_written_batch({&report, 1}); };
+    auto retire = [&](uint64_t offset, uint64_t size) { table.mark_read_back(base + offset, size, 7, 9); };
+    auto live = [&](const RangeEntry& e, uint64_t offset, uint64_t size) {
+        return e.start == base + offset && e.end == base + offset + size &&
+               e.state == RangeState::GPU_WRITTEN && !e.inline_clean_mask && e.inline_len == size &&
+               e.inline_immediate && !std::memcmp(e.inline_data.data(), report.inline_data.data() + offset, size);
+    };
+    publish();
+    const auto* storage = table.raw_entries().data();
+    table.mark_read_back(base, 16, 7, 8);
+    check(live(*storage, 0, 16), "stale writer cannot retire bytes");
+    retire(0, 8);
+    check(table.raw_entries().size() == 1 && table.raw_entries().data() == storage &&
+          storage->inline_clean_mask == 0xff, "retire low half in place");
+    check(!table.overlaps_gpu_written(base, 8) && table.overlaps_gpu_written(base + 8, 8) &&
+          !table.matches_gpu_written(base, 16, 7, 9) && table.matches_gpu_written(base + 8, 8, 7, 9),
+          "masked overlap and exact writer coverage");
+    std::array<RangeEntry, 1> scratch;
+    std::vector<RangeEntry> out;
+    const auto tail = table.query_gpu_written(base, 16, scratch, out);
+    check(tail.size() == 1 && tail.data() == scratch.data() && live(tail.front(), 8, 8), "inline tail");
+    asagiri_res::OwnedSpans owned;
+    owned.copy_gpu_written(table);
+    check(owned.entries().size() == 1 && owned.entries().front().start == base + 8 &&
+          owned.entries().front().end == base + 16, "only the GPU half remains owned");
+    table.mark_read_back(tail);
+    check(table.raw_entries().size() == 1 && table.raw_entries().data() == storage &&
+          storage->state == RangeState::CLEAN && !storage->inline_clean_mask && !storage->inline_len,
+          "last bytes retire the owner in place");
+
+    publish();
+    retire(0, 8);
+    asagiri_test_fail_publication = true;
+    bool failed = false;
+    try { publish(); } catch (const std::bad_alloc&) { failed = true; }
+    asagiri_test_fail_publication = false;
+    check(failed && table.raw_entries().size() == 1 && table.raw_entries().data() == storage &&
+          storage->inline_clean_mask == 0xff, "failed publication preserves mask");
+    for (auto& b : report.inline_data) { b ^= 0xff; }
+    publish();
+    check(table.raw_entries().size() == 1 && table.raw_entries().data() == storage &&
+          live(*storage, 0, 16), "batch overwrites masked counter in place");
+    table.query_gpu_written(base, 16, out);
+    check(out.size() == 1 && live(out.front(), 0, 16), "all new bytes visible");
+
+    retire(4, 8);
+    auto bound = report;
+    bound.device_buffer = 12;
+    bound.device_offset = 128;
+    table.patch_device_binding(bound);
+    const auto split = table.query_gpu_written(base, 16, scratch, out);
+    check(split.data() == out.data() && split.size() == 2 && live(split[0], 0, 4) && live(split[1], 12, 4) &&
+          split[1].device_offset == 140, "middle read returns exact slices after scratch overflow");
+    owned.copy_gpu_written(table);
+    check(owned.entries().size() == 2 && !owned.overlaps_gpu_written(base + 4, 8), "middle clean gap");
+    const auto& pieces = table.entries();
+    check(pieces.size() == 3 && live(pieces[0], 0, 4) && pieces[1].state == RangeState::CLEAN &&
+          pieces[1].start == base + 4 && pieces[1].end == base + 12 && pieces[1].device_offset == 132 &&
+          !pieces[1].inline_len && !pieces[1].owner && live(pieces[2], 12, 4), "materialize middle read");
+
+    publish();
+    retire(0, 8);
+    table.clear_writer_fence(7, 9);
+    check(table.raw_entries().size() == 1 && !table.raw_entries().front().writer_fence &&
+          table.raw_entries().front().inline_clean_mask == 0xff, "completion defers expansion");
+    const auto& after = table.entries();
+    check(after.size() == 2 && after[0].state == RangeState::CLEAN && live(after[1], 8, 8) &&
+          !after[1].writer_fence, "materialize after fence retirement");
+    publish();
+    retire(0, 8);
+    table.invalidate(base + 4, 8);
+    const auto& invalidated = table.entries();
+    check(invalidated.size() == 3 && invalidated[0].state == RangeState::CLEAN && invalidated[0].end == base + 4 &&
+          invalidated[1].state == RangeState::INVALIDATED && invalidated[1].end == base + 12 &&
+          live(invalidated[2], 12, 4), "invalidate across mask boundary");
+
+    publish();
+    for (unsigned i = 1; i < 16; i += 2) { retire(i, 1); }
+    check(table.raw_entries().size() == 1 && table.raw_entries().front().inline_clean_mask == 0xaaaa,
+          "alternating byte retirements");
+    RangeWrite overwrite{base + 6, 4, 8, 20, 0, 0, {}, 10};
+    table.mark_gpu_written_batch({&overwrite, 1});
+    check(table.entries().size() == 13 && table.matches_gpu_written(base + 6, 4, 8, 10) &&
+          !table.overlaps_gpu_written(base + 5, 1) && live(table.entries()[7], 10, 1),
+          "slow batch merge materializes all masked pieces");
+    partial_event();
+}
+} // namespace wave13_mask
+
+namespace wave13_access {
+using namespace asagiri_res;
+
+void check(bool pass, const char* reason) {
+    if (!pass) { std::fprintf(stderr, "wave13 access: %s\n", reason); std::abort(); }
+}
+
+void update_between_draws() {
+    Fixture f;
+    check(f.init(), "T7 fixture");
+    setup(f);
+    auto& vk = asagiri_test_loader(f.instance);
+    static PFN_vkCmdPipelineBarrier barrier;
+    static PFN_vkCmdUpdateBuffer update;
+    static PFN_vkCmdDrawIndexed indexed;
+    static bool updated, visible;
+    static unsigned draws;
+    barrier = vk.cmdPipelineBarrier;
+    update = vk.cmdUpdateBuffer;
+    indexed = vk.commands.draw_indexed;
+    updated = visible = false;
+    draws = 0;
+    vk.cmdUpdateBuffer = [](VkCommandBuffer cb, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, const void* data) {
+        update(cb, dst, offset, size, data);
+        if (draws == 1 && size == 8) { updated = true; }
+    };
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier* mem, uint32_t b,
+                               const VkBufferMemoryBarrier* buffers, uint32_t i, const VkImageMemoryBarrier* images) {
+        if (updated && n && (mem->srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) &&
+            (mem->dstAccessMask & VK_ACCESS_SHADER_READ_BIT)) { visible = true; }
+        barrier(cb, src, dst, flags, n, mem, b, buffers, i, images);
+    };
+    vk.commands.draw_indexed = [](VkCommandBuffer cb, uint32_t count, uint32_t instances, uint32_t first,
+                                  int32_t base, uint32_t instance) {
+        if (++draws == 2) { check(visible, "T7 transfer visible before second SSBO read"); }
+        indexed(cb, count, instances, first, base, instance);
+    };
+    auto list = draw(0, kFloat);
+    const Words repeat(list.end() - 14, list.end());
+    list.insert(list.end(), {kNvnOpUpdateUniform, 32, 32, 0, kStorage, 0, 16, 0, 2, 0, 0xdead1234, 0});
+    list.insert(list.end(), repeat.begin(), repeat.end());
+    check(f.submit(list, kTarget) && verify(f, 0) && draws == 2, "T7 same static SSBO across UPDATE_UNIFORM");
+}
+
+void run() {
+    update_between_draws();
+    auto batch = std::make_unique<Batch>();
+    batch->plan.writes.emplace_back();
+    Work work;
+    auto& stage = work.stages.append(batch->stages);
+    asagiri_vk::CachedShader shader;
+    stage.shader = &shader;
+    stage.memo_id = 1;
+    auto& meta = shader.bindings;
+    meta.entries.resize(64);
+    meta.entries[63] = {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 16, 0, 0};
+    stage.descriptors.append(batch->descriptors, 64);
+    const Span uniform{kUniform, 16};
+    batch->descriptors[63].device = uniform;
+    stage.static_dev_mask = uint64_t{1} << 63;
+    static unsigned barriers;
+    barriers = 0;
+    VulkanLoader vk;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags dst, VkDependencyFlags,
+                               uint32_t count, const VkMemoryBarrier* mem, uint32_t, const VkBufferMemoryBarrier*,
+                               uint32_t, const VkImageMemoryBarrier*) {
+        check((src & VK_PIPELINE_STAGE_TRANSFER_BIT) && (dst & VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT) &&
+              count == 1 && (mem->srcAccessMask & VK_ACCESS_TRANSFER_WRITE_BIT) &&
+              (mem->dstAccessMask & VK_ACCESS_UNIFORM_READ_BIT), "T7 uniform dependency");
+        ++barriers;
+    };
+    RecordContext ctx;
+    ctx.memo_access.resize(2);
+    State state;
+    Draw d{};
+    auto issue = [&] { ctx.access(*batch, work, state, &d, vk, {}); };
+    // Seed a successful static check. Inject transfer publication directly:
+    // before_transfer would also advance barrier_serial on the prior read,
+    // masking a missing written_rev check in the subsequent draw.
+    ctx.transfer({kStorage, 4}, {});
+    issue();
+    const auto& stamp = ctx.memo_access[1];
+    check(!barriers && stamp.check_barrier == ctx.barrier_serial && stamp.check_written_rev == ctx.written_rev &&
+          stamp.pub_barrier == ctx.barrier_serial && ctx.overlaps_any(uniform), "T7 static read published");
+    ctx.transfer({kUniform + 4, 4}, {});
+    check(stamp.check_barrier == ctx.barrier_serial && stamp.check_written_rev != ctx.written_rev,
+          "T7 write revision advances independently");
+    issue();
+    check(barriers == 1 && ctx.written.empty() && ctx.overlaps_any(uniform), "T7 recheck after intervening write");
+
+    // A memo hit may change only the dynamic CB without changing written_rev.
+    meta.dyn_cb_count = 1;
+    meta.dynamic_cb_slot[0] = 0;
+    stage.dyn_cb[0] = {kUniform + 256, 16};
+    ctx.transfer({kStorage, 4}, {});
+    issue();
+    stage.dyn_cb[0] = {kStorage, 16};
+    issue();
+    check(barriers == 2, "T7 dynamic CB checked on a static stamp hit");
+
+    stage.memo_id = 0;
+    meta.entries.push_back(meta.entries[63]);
+    stage.descriptors.append(batch->descriptors).device = {kStorage + 256, 16};
+    stage.static_dev_overflow = true;
+    ctx.transfer({kStorage + 256, 4}, {});
+    issue();
+    check(barriers == 3, "T7 overflow checks descriptor 64");
+}
+} // namespace wave13_access
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -696,4 +932,6 @@ int main() {
     wave13_record::run();
     wave13_buf::run();
     wave13_ops::run();
+    wave13_mask::run();
+    wave13_access::run();
 }
