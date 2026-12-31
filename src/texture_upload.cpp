@@ -530,7 +530,8 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
 
 bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                       std::span<const Image> attachments, uint8_t& color_general_mask,
-                      VkDescriptorImageInfo& out, std::string& error, Image* out_image, Sampler* out_sampler) {
+                      VkDescriptorImageInfo& out, std::string& error, Image* out_image, Sampler* out_sampler,
+                      RecordContext::TrackedView* out_view) {
     auto* cached = sample.cache_id && !sample.upload && batch.storage_images.empty() &&
                    sample.cache_id < record_.resolved_samples.size() ? &record_.resolved_samples[sample.cache_id] : nullptr;
     if (cached && cached->valid && cached->image_layout_rev == cached->image->layout_rev &&
@@ -540,6 +541,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         read_only |= cached->is_depth;
         if (out_image) { *out_image = cached->image; }
         if (out_sampler) { *out_sampler = cached->sampler; }
+        if (out_view) { *out_view = cached->view; }
         return true;
     }
     const auto& tic = sample.tic;
@@ -551,9 +553,14 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
         }
         Sampler sampler;
         if (!textures_.null_sampled(cb, sample.shader_type, sample.shadow, out, error, &sampler)) { return false; }
+        // null_sampled transitions the entire fallback image for all command stages.
+        const RecordContext::TrackedView view{0, 1, 0, uint16_t(image->array_layers), uint8_t(image->format.aspect),
+                                              {out.imageLayout, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                               VK_ACCESS_SHADER_READ_BIT}};
+        if (out_view) { *out_view = view; }
         if (cached) {
             *cached = {record_.image_layout_rev, image.get(), out, false, true, true, true, image->layout_rev,
-                       record_.effect_point_rev, image, sampler};
+                       record_.effect_point_rev, image, sampler, view};
         }
         if (out_image) { *out_image = image; }
         if (out_sampler) { *out_sampler = sampler; }
@@ -587,9 +594,18 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     if (!move(batch, cb, image, key, layout, error)) { return false; }
     out = {sampler->sampler, view, layout};
     const bool is_static = !mask && image != depth && !storage && !batch.was_layout_mutated(image->gva);
+    // Keep the actual selected view, including aliases and shader-type clamping,
+    // even if the same sample is first resolved outside a cached stage.
+    RecordContext::TrackedView tracked;
+    if (key.base_mip <= UINT16_MAX && key.mip_count <= UINT16_MAX && key.base_layer <= UINT16_MAX &&
+        key.layer_count <= UINT16_MAX && key.aspect <= UINT8_MAX) {
+        tracked = {uint16_t(key.base_mip), uint16_t(key.mip_count), uint16_t(key.base_layer),
+                   uint16_t(key.layer_count), uint8_t(key.aspect), sampled_state(layout)};
+    }
+    if (out_view) { *out_view = tracked; }
     if (cached && !mask) {
         *cached = {record_.image_layout_rev, image.get(), out, image == depth, false, true, is_static,
-                   image->layout_rev, record_.effect_point_rev, image, sampler};
+                   image->layout_rev, record_.effect_point_rev, image, sampler, tracked};
     }
     if (out_image) { *out_image = image; }
     if (out_sampler) { *out_sampler = sampler; }

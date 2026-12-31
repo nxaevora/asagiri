@@ -293,11 +293,13 @@ bool vertex_input(GraphicsPipelineKey& key, const VkRecordState& state, uint32_t
         if (slot == kConstantBinding) { return fail(error, "vertex binding limit exceeded"); }
         output.source[slot] = attrib.slot;
         output.scale[slot] = scale;
+        output.has_scaled = true;
         output.used[slot] = true;
         attrib.slot = slot;
     }
     for (uint32_t i = 0; i <= kConstantBinding; ++i) {
         if (!output.used[i]) { continue; }
+        output.used_mask |= 1u << i;
         auto& stream = key.streams[key.stream_count++];
         stream.slot = i;
         if (i < kConstantBinding && output.source[i] < layout.stream_count) {
@@ -732,8 +734,8 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
     const bool unchanged = same_draw && !(dirty & (kDirtyDynamicState | kDirtyTargets));
     auto dynamic = [&](const Raster& raster, VkExtent2D extent) {
         const bool narrow = same_draw && last.extent.width == extent.width && last.extent.height == extent.height;
-        set_dynamic(vk, cb, state, raster, extent, targets.depth_read_only, last,
-                    narrow ? state.dynamic_dirty_mask : kDynAll);
+        const auto groups = narrow ? state.dynamic_dirty_mask : kDynAll;
+        if (groups) { set_dynamic(vk, cb, state, raster, extent, targets.depth_read_only, last, groups); }
     };
     bool reuse = last.pipeline && last.layout == layout && same_draw &&
                  !(dirty & (kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState)) &&
@@ -775,7 +777,7 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
         entry = &impl_->probe(hot_key);
     }
     VkPipeline pipeline;
-    bool update = !vk.has_vk13_dynamic_state || !unchanged;
+    bool update = !unchanged;
     if (entry && entry->key == hot_key) {
         pipeline = entry->pipeline;
         bindings = entry->bindings;

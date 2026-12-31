@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -89,6 +90,15 @@ struct FramebufferKey {
     asagiri_op::Target color[asagiri_op::kMaxRenderTargets] = {};
     asagiri_op::Target depth;
 };
+
+inline bool same_framebuffer(const FramebufferKey& a, const auto& b) {
+    auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
+        return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
+               (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));
+    };
+    return a.count == b.count && same(a.depth, b.depth) &&
+           std::equal(a.color, a.color + a.count, b.color, same);
+}
 
 struct BufferBinding {
     uint32_t kind = 0;
@@ -200,6 +210,7 @@ struct VkRecordState {
     uint32_t dirty_mask = kDirtyAll;
     uint32_t vb_dirty_mask = kAllVertexSlots;
     uint8_t dynamic_dirty_mask = kDynAll;
+    bool has_framebuffer = false;
     PipelineKey pipeline;
     FramebufferKey framebuffer;
     BindingTable bindings;

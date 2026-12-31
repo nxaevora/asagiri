@@ -914,36 +914,48 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     return true;
 }
 
-static bool layout_ok(const RecordContext::StageSetEntry& way, const RecordContext& record,
+static bool layout_ok(RecordContext::StageSetEntry& way, const RecordContext& record, uint64_t tex_gen,
                       const TextureImage* depth, std::span<const Image> attachments) {
     if (!way.uses_dynamic_image) { return true; }
     if (way.effect_rev != record.effect_point_rev) { return false; }
     if (way.dyn_image_overflow) {
-        return way.layout_rev == record.image_layout_rev && way.depth == depth &&
+        return way.tex_gen == tex_gen && way.layout_rev == record.image_layout_rev && way.depth == depth &&
                way.color_count == attachments.size() &&
                std::equal(attachments.begin(), attachments.end(), way.colors.begin(),
                           [](const Image& a, const TextureImage* b) { return a.get() == b; });
     }
     for (uint8_t i = 0; i < way.dyn_image_count; ++i) {
         const auto* image = way.dyn_images[i];
-        if (image->layout_rev != way.dyn_image_revs[i] ||
-            (image == depth) != bool(way.dyn_depth_mask & (1u << i)) ||
+        if ((image == depth) != bool(way.dyn_depth_mask & (1u << i)) ||
             color_attachment_mask(attachments, image)) { return false; }
+        if (image->layout_rev != way.dyn_image_revs[i]) {
+            // A replacement can also bump layout_rev on a still-pinned image.
+            // Transient ways do not participate in the persistent slot reset.
+            if (way.tex_gen != tex_gen) { return false; }
+            // An earlier draw may have restored this exact view. Only accept
+            // a revision change when move() would leave the tracker untouched.
+            const auto& v = way.dyn_views[i];
+            if (image->layout.needs_update(v.aspect, v.base_mip, v.mip_count, v.base_layer, v.layer_count,
+                                           v.expected.layout, v.expected.stage, v.expected.access)) { return false; }
+            way.dyn_image_revs[i] = image->layout_rev;
+        }
     }
     return true;
 }
 
-static void track_image(RecordContext::StageSetEntry& way, const TextureImage* image, bool depth) {
+static void track_image(RecordContext::StageSetEntry& way, const TextureImage* image, bool depth,
+                        const RecordContext::TrackedView& view) {
     if (way.dyn_image_overflow) { return; }
     for (uint8_t i = 0; i < way.dyn_image_count; ++i) {
-        if (way.dyn_images[i] == image) { return; }
+        if (way.dyn_images[i] == image && way.dyn_views[i] == view) { return; }
     }
-    if (way.dyn_image_count == way.kMaxDynImages) {
+    if (!view.aspect || way.dyn_image_count == way.kMaxDynImages) {
         way.dyn_image_overflow = true;
         return;
     }
     const auto i = way.dyn_image_count++;
     way.dyn_images[i] = image;
+    way.dyn_views[i] = view;
     way.dyn_image_revs[i] = image->layout_rev;
     if (depth) { way.dyn_depth_mask |= 1u << i; }
 }
@@ -966,6 +978,7 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
         cached = &bucket->ways[bucket->rr];
         cached->set = VK_NULL_HANDLE;
         cached->dyn_image_count = cached->dyn_depth_mask = 0;
+        cached->tex_gen = textures_.generation();
         cached->dyn_image_overflow = stage.indexed_stage != UINT32_MAX;
     }
     auto* local_bufs = record_.local_bufs;
@@ -1014,11 +1027,14 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
                 binding.image = {};
                 Image image;
                 Sampler sampler;
-                if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general,
-                             binding.image, error, cached ? &image : nullptr, cached ? &sampler : nullptr)) { return false; }
+                RecordContext::TrackedView view;
+                if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general, binding.image,
+                             error, cached ? &image : nullptr, cached ? &sampler : nullptr, cached ? &view : nullptr)) {
+                    return false;
+                }
                 if (cached) {
                     // A read-only image this frame may become an attachment next frame.
-                    track_image(*cached, image.get(), image == depth);
+                    track_image(*cached, image.get(), image == depth, view);
                     if (batch.slot_stage_sets && stage.memo_id <= kMaxPersistMemoIds) {
                         batch.slot_stage_sets->pin(image, sampler);
                     }
@@ -1182,15 +1198,15 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             }
         }
         RecordContext::StageSetEntry* cached = nullptr;
-        bool layout_miss = false, backing_miss = false;
+        bool layout_miss = false, backing_miss = false, range_only = false;
         if (bucket) {
             for (auto& way : bucket->ways) {
                 if (!way.set || way.shader_uid != stage.shader->uid || way.dyn_count != meta.dyn_cb_count) { continue; }
-                if (!layout_ok(way, record_, depth.get(), attachments)) {
+                if (!layout_ok(way, record_, textures_.generation(), depth.get(), attachments)) {
                     layout_miss = true;
                     continue;
                 }
-                bool same = true;
+                bool same = true, same_backing = true;
                 for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
                     if (!stage.dyn_cb[d].valid()) { offsets[d] = way.dyn_static_off[d]; continue; }
                     const auto& info = way.dyn_info[d];
@@ -1198,10 +1214,13 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     if (info.buffer != current.buffer || info.offset != current.offset || info.range != current.range) {
                         backing_miss = true;
                         same = false;
-                        break;
+                        same_backing = info.buffer == current.buffer && info.offset == current.offset;
+                        if (!batch.plan.profile || !same_backing) { break; }
                     }
                 }
                 if (same) { cached = &way; break; }
+                // At least one candidate matched every backing buffer and base offset.
+                range_only |= same_backing;
             }
             if (cached) {
                 if (batch.plan.profile) { ++batch.prof_set_hit; }
@@ -1215,7 +1234,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
             if (!stage.memo_id) { ++record_.miss_no_id; }
             else if (bucket && std::none_of(std::begin(bucket->ways), std::end(bucket->ways),
                                            [](const auto& way) { return way.set; })) { ++record_.miss_first_use; }
-            else if (backing_miss) { ++record_.miss_dyn_backing; }
+            else if (backing_miss) {
+                ++record_.miss_dyn_backing;
+                if (range_only) { ++record_.dyn_back_range; }
+            }
             else if (layout_miss) { ++record_.miss_layout; }
             else { ++record_.miss_other; }
         }

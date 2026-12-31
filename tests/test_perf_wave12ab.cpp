@@ -143,13 +143,17 @@ void dynamic_images() {
           !sample.is_static && sample.raw_image == fs.ways[0].dyn_images[0] && sample.raw_image->gva == kTexture &&
           sample.layout_rev == fs.ways[0].layout_rev && sample.layout_rev < buckets.at(3).ways[0].layout_rev,
           "T9 retain both stage and resolved sample across unrelated passes");
+    const auto first_rev = fs.ways[0].dyn_image_revs[0];
     passes.insert(passes.end(), clear.begin(), clear.end());
     passes.insert(passes.end(), a.begin(), a.end());
     check(f.submit(passes), "sample after source transition");
     PrepareTest::retired(f.instance);
     const auto& ways = buckets.at(2).ways;
     const auto& current = r.resolved_samples.at(1);
-    check(ways[0].set && ways[1].set && ways[2].set && ways[0].dyn_image_revs[0] < ways[1].dyn_image_revs[0] &&
+    // The second draw after the first clear refreshes way 0 once way 1
+    // restores shader-read layout. The final clear still needs a fresh way.
+    check(ways[0].set && ways[1].set && ways[2].set && first_rev < ways[0].dyn_image_revs[0] &&
+          ways[0].dyn_image_revs[0] == ways[1].dyn_image_revs[0] &&
           ways[1].dyn_image_revs[0] < ways[2].dyn_image_revs[0] && ways[2].dyn_image_revs[0] == current.image_layout_rev &&
           current.raw_image && current.raw_image->layout_rev == current.image_layout_rev &&
           current.raw_image->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -181,7 +185,8 @@ void dynamic_buffers(bool same_backing) {
     const auto& second = ways[1].dyn_info[0];
     check(ways[0].set && ways[1].set && ways[0].set != ways[1].set &&
           (first.buffer == second.buffer) == same_backing && (first.range != second.range) == same_backing &&
-          r.miss_dyn_backing == 1 && asagiri_test_profile(f.instance)->rec_set_hit >= 6, "T9 both UBO ways hit");
+          r.miss_dyn_backing == 1 && r.dyn_back_range == uint64_t(same_backing) &&
+          asagiri_test_profile(f.instance)->rec_set_hit >= 6, "T9 both UBO ways hit");
 }
 
 void persistent() {

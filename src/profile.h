@@ -38,7 +38,7 @@ struct Profile {
     Counter memo_hit{}, memo_miss{}, rec_set_hit{}, rec_set_miss{}, hash_bytes{}, upload_bytes{}, vk_updates{}, rec_passes{};
 
     Counter rec_upload{}, rec_access{}, rec_sets{}, rec_pipe_draw{};
-    Counter miss_first_use{}, miss_no_id{}, miss_layout{}, miss_dyn_backing{}, miss_other{};
+    Counter miss_first_use{}, miss_no_id{}, miss_layout{}, miss_dyn_backing{}, miss_other{}, dyn_back_range{};
 
     alignas(64) Counter rb_wait{};
     Counter rb_copy{}, rb_calls{}, rb_entries{}, rb_bytes{}, rb_inline{};
@@ -116,7 +116,7 @@ struct Profile {
                       "stage_hit_us=%.1f stage_miss_us=%.1f stage_handle_us=%.1f stage_indexed_us=%.1f "
                       "prep_validate_us=%.1f prep_other_us=%.1f subpage_uploads=%.1f decode_reallocs=%.1f "
                       "rec_upload_us=%.1f rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f "
-                      "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f "
+                      "first_use=%.1f no_id=%.1f layout=%.1f dyn_backing=%.1f other=%.1f dyn_back_range=%.1f "
                       "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                       "m_new=%.1f m_stale=%.1f m_np_host=%.1f m_np_slice=%.1f m_np_tex=%.1f "
                       "m_short_kb=%.1f m_clears=%.1f "
@@ -134,7 +134,7 @@ struct Profile {
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
                       micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
-                      average(miss_other), micros(prep_state), micros(prep_write), micros(prep_draw),
+                      average(miss_other), average(dyn_back_range), micros(prep_state), micros(prep_write), micros(prep_draw),
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears),
                       micros(buf_find), micros(buf_subpage), micros(buf_defer));

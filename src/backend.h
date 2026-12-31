@@ -215,8 +215,6 @@ struct alignas(64) StageMemo {
 };
 static_assert(sizeof(StageMemo) <= 128);
 
-bool same_framebuffer(const asagiri_vk::FramebufferKey&, const asagiri_vk::FramebufferKey&);
-
 struct PrepareCache {
     struct DriverCbCache {
         uint32_t base_v = 0, base_i = 0;
@@ -436,6 +434,14 @@ struct RecordContext {
     uint64_t upload_ticks = 0, access_ticks = 0, sets_ticks = 0, pipe_draw_ticks = 0;
     uint64_t miss_first_use = 0, miss_no_id = 0, miss_layout = 0, miss_dyn_backing = 0, miss_other = 0;
 
+    uint64_t dyn_back_range = 0;
+
+    struct TrackedView {
+        uint16_t base_mip = 0, mip_count = 0, base_layer = 0, layer_count = 0;
+        uint8_t aspect = 0;
+        SubresourceState expected;
+        bool operator==(const TrackedView&) const = default;
+    };
     struct StageSetEntry {
         uint8_t dyn_count = 0;
         VkDescriptorBufferInfo dyn_info[asagiri_vk::kMaxDynamicCb]{};
@@ -444,10 +450,11 @@ struct RecordContext {
         static constexpr uint8_t kMaxDynImages = 16;
         const TextureImage* dyn_images[kMaxDynImages]{};
         uint64_t dyn_image_revs[kMaxDynImages]{};
+        TrackedView dyn_views[kMaxDynImages];
         uint16_t dyn_depth_mask = 0;
         uint8_t dyn_image_count = 0;
         bool dyn_image_overflow = false;
-        uint64_t layout_rev = 0, effect_rev = 0, shader_uid = 0;
+        uint64_t layout_rev = 0, effect_rev = 0, shader_uid = 0, tex_gen = 0;
         const TextureImage* depth = nullptr;
         uint8_t color_count = 0;
         std::array<const TextureImage*, 8> colors{};
@@ -472,6 +479,7 @@ struct RecordContext {
         uint64_t image_layout_rev = 0, effect_rev = 0;
         Image image;
         Sampler sampler;
+        TrackedView view;
     };
     std::vector<ResolvedSampleEntry> resolved_samples;
     struct Memo {
@@ -509,11 +517,14 @@ struct RecordContext {
     void defer_control(Span);
     void flush_xfb_control(const VulkanLoader&, VkCommandBuffer);
     std::vector<Span> written, read;
+    // Deferred XFB control words share the write bounds until the next barrier.
+    uint64_t written_min = UINT64_MAX, written_max = 0;
+    uint64_t read_min = UINT64_MAX, read_max = 0;
     uint64_t state_epoch = 0, written_rev = 1;
     struct ReadSeen {
         uint64_t address, size, barrier, revision;
     };
-    ReadSeen read_seen[512]{};
+    ReadSeen read_seen[2048]{};
     VkPipelineStageFlags sources = 0;
     VkAccessFlags writes = 0;
     bool storage_written = false, counters_written = false;
@@ -721,12 +732,21 @@ private:
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
                  VkDescriptorImageInfo& out, std::string& error, Image* out_image = nullptr,
-                 Sampler* out_sampler = nullptr);
+                 Sampler* out_sampler = nullptr, RecordContext::TrackedView* out_view = nullptr);
     bool render_dispatch(Batch&, Work&, VkCommandBuffer, State&, const asagiri_op::Dispatch&, std::string&);
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
     Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error);
+    static SubresourceState sampled_state(VkImageLayout layout) {
+        SubresourceState next{layout, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT};
+        if (layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL) {
+            next.stage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            next.access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+        }
+        return next;
+    }
     bool move(Batch& batch, VkCommandBuffer cb, const Image& image, const ImageViewKey& view,
               VkImageLayout layout, std::string& error);
 };

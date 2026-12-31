@@ -69,6 +69,8 @@ bool validate_graphics(const RenderTargets& targets, const VkRecordState& state,
 
 // Binding 16 is the constant stream in the constants buffer at kConstVertexOffset.
 struct VertexBindings {
+    uint32_t used_mask = 0;
+    bool has_scaled = false;
     bool used[17] = {};
     uint32_t source[16] = {};
     VertexScale scale[16] = {};
@@ -90,6 +92,7 @@ struct RecordedStateShadow {
     // Track only the slots used by the previous draw. A source can be rebound
     // while unused, then become live again after its dirty bit was cleared.
     uint32_t vb_used_mask{};
+    bool vb_scaled{};
     uint8_t vb_source[16]{};
     VertexScale vb_scale[16]{};
     VkBuffer vertices[17]{}, index{};

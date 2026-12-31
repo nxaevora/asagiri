@@ -26,7 +26,9 @@ bool overlaps(std::vector<Span>& spans, Span span) {
     return it != spans.end() && it->address < span.address + span.size;
 }
 
-void include(std::vector<Span>& spans, Span span) {
+void include(std::vector<Span>& spans, Span span, uint64_t& low, uint64_t& high) {
+    low = std::min(low, span.address);
+    high = std::max(high, span.address + span.size);
     auto first = first_candidate(spans, span);
     auto end = span.address + span.size;
     auto last = first;
@@ -48,13 +50,16 @@ bool RecordContext::overlaps_any(Span span) {
 }
 
 void RecordContext::defer_control(Span span) {
-    include(pending_xfb_spans, span);
+    include(pending_xfb_spans, span, written_min, written_max);
     ++written_rev;
 }
 
 void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
     ++barrier_serial;
     flush_xfb_control(vk, cb);
+    // Also reset after flushing a deferred span whose command failed to queue.
+    written_min = read_min = UINT64_MAX;
+    written_max = read_max = 0;
     pass.end(vk, cb);
     if (!sources) { return; }
     VkMemoryBarrier dependency{};
@@ -90,10 +95,10 @@ void RecordContext::transfer(Span dst, Span src) {
     sources |= VK_PIPELINE_STAGE_TRANSFER_BIT;
     if (dst.valid()) {
         writes |= VK_ACCESS_TRANSFER_WRITE_BIT;
-        include(written, dst);
+        include(written, dst, written_min, written_max);
         ++written_rev;
     }
-    if (src.valid()) { include(read, src); }
+    if (src.valid()) { include(read, src, read_min, read_max); }
 }
 
 void RecordContext::access(Batch& batch, Work& work, const State& state, const asagiri_op::Draw* draw,
@@ -164,20 +169,23 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     };
     auto lookup = [&](Span span) -> ReadSeen& {
         const auto hash = (span.address ^ std::rotl(span.size, 31)) * 0x9e3779b185ebca87ull;
-        return read_seen[hash >> 55];
+        return read_seen[hash >> 53];
     };
     auto published = [&](const ReadSeen& seen, Span span) {
         return seen.barrier == barrier_serial && seen.address == span.address && seen.size == span.size;
     };
     bool hazard = (work.feedback_mask && counters_written) || (work.storage && storage_written);
-    if (!hazard && (!pending_xfb_spans.empty() || !written.empty() ||
-                    ((work.buffer_writer || work.feedback_mask) && !read.empty()))) {
+    if (!hazard && (written_max || ((work.buffer_writer || work.feedback_mask) && read_max))) {
         hazard = visit(false, [&](Span span, bool write, bool) {
-            if (!write) {
-                const auto& seen = lookup(span);
-                if (published(seen, span) && seen.revision == written_rev) { return false; }
+            const auto end = span.address + span.size;
+            if (span.address < written_max && end > written_min) {
+                if (!write) {
+                    const auto& seen = lookup(span);
+                    if (published(seen, span) && seen.revision == written_rev) { return false; }
+                }
+                if (overlaps(pending_xfb_spans, span) || overlaps(written, span)) { return true; }
             }
-            return overlaps(pending_xfb_spans, span) || overlaps(written, span) || (write && overlaps(read, span));
+            return write && span.address < read_max && end > read_min && overlaps(read, span);
         });
     }
     if (hazard) { barrier(vk, cb); }
@@ -197,11 +205,11 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     const auto checked_rev = written_rev;
     visit(true, [&](Span span, bool write, bool capture) {
         if (write) {
-            include(written, span);
+            include(written, span, written_min, written_max);
             ++written_rev;
         } else {
             auto& seen = lookup(span);
-            if (!published(seen, span)) { include(read, span); }
+            if (!published(seen, span)) { include(read, span, read_min, read_max); }
             seen = {span.address, span.size, barrier_serial, checked_rev};
         }
         if (capture) {
@@ -226,9 +234,9 @@ Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& 
 
 bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const ImageViewKey& view,
                    VkImageLayout layout, std::string& error) {
-    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-    VkAccessFlags access = VK_ACCESS_SHADER_READ_BIT;
+    auto next = sampled_state(layout);
+    auto& stage = next.stage;
+    auto& access = next.access;
     switch (layout) {
         case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
             stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -237,10 +245,6 @@ bool Backend::move(Batch& batch, VkCommandBuffer cb, const Image& image, const I
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
             stage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
             access = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-            break;
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
-            stage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-            access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
             break;
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
@@ -319,15 +323,6 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
     if (!discard && !attachment(state.framebuffer.depth, 8, targets.depth)) { return false; }
 
     return true;
-}
-
-bool same_framebuffer(const asagiri_vk::FramebufferKey& a, const asagiri_vk::FramebufferKey& b) {
-    auto same = [](const asagiri_op::Target& a, const asagiri_op::Target& b) {
-        return a.texture == b.texture && a.generation == b.generation && a.has_view == b.has_view &&
-               (!a.has_view || !std::memcmp(&a.view, &b.view, sizeof(a.view)));
-    };
-    return a.count == b.count && same(a.depth, b.depth) &&
-           std::equal(a.color, a.color + a.count, b.color, same);
 }
 
 bool Backend::record_targets(Batch& batch, const State& state, bool discard, std::string& error) {
@@ -538,9 +533,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                              &memo.description)) { return false; }
         state.dirty_mask = 0;
         state.dynamic_dirty_mask = 0;
-        for (auto scale : bindings.scale) {
-            if (scale != VertexScale::None) { pass.end(*vk_, cb); break; }
-        }
+        if (bindings.has_scaled) { pass.end(*vk_, cb); }
     }
     const bool continuing = pass.matches(targets);
     if (!continuing) { pass.end(*vk_, cb); }
@@ -562,11 +555,13 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
 
     bool ok;
     if (draw) {
-        uint32_t changed = 0, used = 0;
-        if (!shadow.vb_used_mask) { state.vb_dirty_mask = kAllVertexSlots; }
-        for (uint32_t slot = 0; slot < 17; ++slot) {
-            if (!bindings.used[slot]) { continue; }
-            used |= 1u << slot;
+        uint32_t changed = 0;
+        // Unscaled inputs always use their own slot as source, so the live mask
+        // identifies all sources unless either draw uses a conversion stream.
+        const bool same_sources = shadow.vb_used_mask && bindings.used_mask == shadow.vb_used_mask &&
+                                  !bindings.has_scaled && !shadow.vb_scaled && !state.vb_dirty_mask;
+        for (auto bits = same_sources ? 0u : bindings.used_mask; bits; bits &= bits - 1) {
+            const auto slot = std::countr_zero(bits);
             VkBuffer vertex = constants_buffer();
             VkDeviceSize offset = kConstVertexOffset;
             if (slot != 16) {
@@ -596,7 +591,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                 shadow.offsets[slot] = offset;
             }
         }
-        shadow.vb_used_mask = used;
+        shadow.vb_used_mask = bindings.used_mask;
+        shadow.vb_scaled = bindings.has_scaled;
         state.vb_dirty_mask = 0;
         while (changed) {
             const uint32_t first = std::countr_zero(changed);

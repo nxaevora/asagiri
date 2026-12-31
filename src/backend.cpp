@@ -706,7 +706,7 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
     record_.pass.starts = 0;
     record_.upload_ticks = record_.access_ticks = record_.sets_ticks = record_.pipe_draw_ticks = 0;
     record_.miss_first_use = record_.miss_no_id = record_.miss_layout = 0;
-    record_.miss_dyn_backing = record_.miss_other = 0;
+    record_.miss_dyn_backing = record_.dyn_back_range = record_.miss_other = 0;
     batch.initial.state_epoch = ++record_.state_epoch;
     {
         std::lock_guard lock(target_mutex_);
@@ -922,6 +922,7 @@ void Backend::finish(Batch& batch, bool submitted) {
         p->miss_layout.fetch_add(record_.miss_layout, std::memory_order_relaxed);
         p->miss_dyn_backing.fetch_add(record_.miss_dyn_backing, std::memory_order_relaxed);
         p->miss_other.fetch_add(record_.miss_other, std::memory_order_relaxed);
+        p->dyn_back_range.fetch_add(record_.dyn_back_range, std::memory_order_relaxed);
     }
     textures_.finish_recording(submitted);
     if (!submitted && batch.recording_started) {

@@ -7,6 +7,7 @@
 #include <cstdlib>
 
 const asagiri_res::Backend& asagiri_test_backend(asagiri*);
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri*, unsigned);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 
 namespace asagiri_res {
@@ -570,6 +571,218 @@ void run() {
 }
 } // namespace wave14_ops
 
+namespace wave14_record {
+static void check(bool ok, const char* why) {
+    if (!ok) { std::fprintf(stderr, "%s\n", why); std::abort(); }
+}
+
+static void layouts() {
+    Fixture f;
+    check(f.init(), "T6 fixture");
+    setup(f);
+    constexpr uint32_t source = kTarget + 1;
+    auto& desc = f.textures[source] = f.textures[kTarget];
+    desc.address = kTexture;
+    desc.target = 4;
+    desc.depth = 2;
+    desc.storage_size *= 2;
+    f.memory[kTexture].resize(desc.storage_size);
+    // Two 2D TICs alias different layers of one array. Visit the untouched
+    // layer first and let the real fragment shader read the second.
+    auto* tic = f.memory[kTexTable].data();
+    std::memcpy(tic, tic + 32, 32);
+    const uint32_t dimensions[] = {kSide * 4 / 32, (1 << 23) | (kSide - 1), kSide - 1};
+    std::memcpy(tic + 12, dimensions, sizeof(dimensions));
+    std::memcpy(tic + 32, tic, 32);
+    const uint32_t next = kTexture + desc.layer_stride;
+    std::memcpy(tic + 36, &next, sizeof(next));
+    Bindings<5> fs{kFs.header, {kFs.entries[0], kFs.entries[1], kFs.entries[1], kFs.entries[2], kFs.entries[3]}};
+    fs.header.entry_count = 5;
+    fs.entries[1].binding = 35;
+    fs.entries[1].source_offset = 10;
+    f.shaders[1].binding_layout = &fs;
+    f.shaders[1].binding_layout_size = sizeof(fs);
+    f.memory[kStorage + 256] = f.memory[kStorage];
+
+    auto list = draw(0, kFloat);
+    list.insert(list.end() - 14, {kNvnOpBindTexture, 24, 24, 0, 1, 1, 1 << 20, 0, 0, 0});
+    auto clear = [&](uint32_t layer) {
+        Words op(list.begin(), list.begin() + 132);
+        op[6] = source;
+        op[9] = 1;
+        op[10] = 2;
+        op[11] = (1 << 16) | layer;
+        op.insert(op.end(), {kNvnOpClearColor, 24, 24, 0, 0, 15, bits(float(layer)), 0, 0, bits(1)});
+        return op;
+    };
+    auto submit = [&](const Words& commands) {
+        check(f.submit(commands), "T6 submit");
+        asagiri_test_wait_retired(f.instance);
+    };
+    auto& vk = asagiri_test_loader(f.instance);
+    static PFN_vkCmdPipelineBarrier barrier;
+    static unsigned transitions;
+    barrier = vk.cmdPipelineBarrier;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer cb, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags flags, uint32_t n, const VkMemoryBarrier* mem, uint32_t b,
+                               const VkBufferMemoryBarrier* buffers, uint32_t i, const VkImageMemoryBarrier* images) {
+        for (uint32_t j = 0; j < i; ++j) {
+            const auto& t = images[j];
+            if (t.oldLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                t.newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                t.subresourceRange.baseArrayLayer == 1 && t.subresourceRange.layerCount == 1 &&
+                (t.srcAccessMask & VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT) &&
+                (t.dstAccessMask & VK_ACCESS_SHADER_READ_BIT)) { ++transitions; }
+        }
+        barrier(cb, src, dst, flags, n, mem, b, buffers, i, images);
+    };
+    submit(clear(0));
+    submit(clear(1));
+    submit(list);
+    submit(list);
+    const auto& slot = asagiri_test_stage_sets(f.instance, 0);
+    const auto& p = *asagiri_test_profile(f.instance);
+    check(slot.pinned_images.size() == 1, "T6 both layers share one image");
+    std::weak_ptr<asagiri_res::TextureImage> weak = slot.pinned_images.front();
+    size_t id = 0;
+    for (size_t i = 1; i < slot.buckets.size(); ++i) {
+        const auto& way = slot.buckets[i].ways[0];
+        if (way.set && way.dyn_image_count) { id = i; }
+    }
+    check(id != 0, "T6 warm sample");
+    auto way = [&]() -> const auto& { return slot.buckets.at(id).ways[0]; };
+    check(way().dyn_image_count == 2 && !way().dyn_image_overflow && way().dyn_images[0] == weak.lock().get() &&
+          way().dyn_images[0] == way().dyn_images[1] && way().dyn_views[0].base_layer == 0 &&
+          way().dyn_views[1].base_layer == 1, "T6 distinct views of same image");
+    const auto old_set = way().set;
+    const auto rev = way().dyn_image_revs[1];
+    // A different FS memo ID reads the layers first. The original way must
+    // accept the restored layout instead of building another descriptor set.
+    auto restore = list;
+    restore.insert(restore.end() - 14, {kNvnOpBindBuffer, 32, 32, 0, 1, 1, 0, 0, kStorage + 256, 0, 16, 0});
+    restore.insert(restore.end(), list.begin(), list.end());
+    submit(clear(1));
+    const auto misses = p.miss_layout.load(), hits = p.rec_set_hit.load();
+    transitions = 0;
+    submit(restore);
+    check(p.miss_layout == misses && p.rec_set_hit >= hits + 3 && transitions == 1 && way().set == old_set &&
+          !slot.buckets.at(id).ways[1].set && way().dyn_image_revs[1] > rev &&
+          way().dyn_image_revs[1] == weak.lock()->layout_rev, "T6 hit after restoring sampled layout");
+
+    submit(clear(1));
+    check(weak.lock()->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+          weak.lock()->layout.state(0, 1)->layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+          "T6 only second layer needs a barrier");
+    transitions = 0;
+    submit(list);
+    check(p.miss_layout == misses + 1 && transitions == 1 && slot.buckets.at(id).ways[1].set &&
+          weak.lock()->layout.state(0, 1)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          "T6 second layer requires layout miss and color-to-sampled barrier");
+    const asagiri_range changed{sizeof(changed), kVersion, next, 64};
+    check(asagiri_range_need_write(f.instance, &changed) == ASAGIRI_RESULT_OK, "T6 invalidate layer");
+    submit(clear(0));
+    check(weak.expired() && slot.pinned_images.empty(), "T6 release evicted attachment");
+    submit(clear(1));
+    submit(list);
+    check(slot.pinned_images.size() == 1 && slot.pinned_images.front()->gva == kTexture &&
+          slot.pinned_images.front()->layout.state(0, 1)->layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+          "T6 bind replacement image");
+}
+
+static void hazards() {
+    using namespace asagiri_res;
+    VulkanLoader vk;
+    static unsigned barriers, updates;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                               uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+                               uint32_t, const VkImageMemoryBarrier*) { ++barriers; };
+    vk.cmdUpdateBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) { ++updates; };
+    RecordContext ctx;
+    static_assert(std::size(ctx.read_seen) == 2048);
+    auto batch = std::make_unique<Batch>();
+    batch->plan.writes.emplace_back();
+    Work work;
+    work.used_streams = 1;
+    State state;
+    Draw d{};
+    auto issue = [&](uint32_t address) {
+        asagiri_vk::apply_buffer(state, {2, 0, 0, 0, address, 16});
+        ctx.access(*batch, work, state, &d, vk, {});
+    };
+    ctx.transfer({kVertices + 16, 16}, {kVertices + 64, 16});
+    issue(kVertices);
+    issue(kVertices + 32);
+    check(!barriers && ctx.written_min == kVertices + 16 && ctx.written_max == kVertices + 32 &&
+          ctx.read_min == kVertices && ctx.read_max == kVertices + 80, "T7 adjacent reads and transfer bounds");
+    ctx.defer_control({kVertices + 128, 4});
+    ctx.pending_xfb_updates.push_back({});
+    issue(kVertices + 80);
+    check(!updates && !barriers, "T7 gap inside bounds stays disjoint");
+    issue(kVertices + 120);
+    check(updates == 1 && barriers == 1 && ctx.written_min == UINT64_MAX && !ctx.written_max &&
+          ctx.pending_xfb_spans.empty() && ctx.read_min == kVertices + 120 && ctx.read_max == kVertices + 136,
+          "T7 deferred control expands bounds and forces a barrier");
+    ctx.transfer({kVertices + 16, 16}, {});
+    issue(kVertices + 31);
+    check(barriers == 2 && ctx.written.empty() && ctx.read_min == kVertices + 31, "T7 one-byte RAW");
+    ctx.barrier(vk, {});
+    check(ctx.written_min == UINT64_MAX && !ctx.written_max && ctx.read_min == UINT64_MAX && !ctx.read_max,
+          "T7 barrier resets both bounds");
+}
+
+static void vertices() {
+    Fixture f;
+    check(f.init(), "T7 fixture");
+    setup(f);
+    observe(f.instance);
+    const auto issue = [&](VertexInput input, bool rebind) {
+        auto list = draw(0, input);
+        const Words repeat(list.end() - 14, list.end());
+        list.insert(list.end(), repeat.begin(), repeat.end());
+        if (rebind) {
+            list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, kVertices + 1024, 0, 40, 0});
+            list.insert(list.end(), repeat.begin(), repeat.end());
+        }
+        counts = {};
+        check(f.submit(list, kTarget) && verify(f, 0), "T7 vertex pixels");
+        asagiri_test_wait_retired(f.instance);
+        return counts.vertex;
+    };
+    f.memory[kVertices + 1024] = f.memory[kVertices];
+    check(issue(kFloat, false) == 1, "T7 unchanged vertex stream binds once");
+    check(issue(kFloat, true) == 2, "T7 rebound stream changes offset");
+    check(issue(kScaled, false) == 2, "T7 scaled stream needs a fresh conversion");
+}
+
+static void framebuffer() {
+    asagiri_vk::VkRecordState state;
+    asagiri_op::RenderTargets targets;
+    auto bind = [&] { asagiri_vk::update_queue_state(state, {kNvnOpSetRenderTargets, targets}); };
+    const auto rev = state.fb_rev;
+    bind();
+    check(state.has_framebuffer && state.fb_rev == rev + 1, "T7 first empty framebuffer");
+    state.dirty_mask = state.dynamic_dirty_mask = 0;
+    bind();
+    check(state.fb_rev == rev + 1 && !state.dirty_mask && !state.dynamic_dirty_mask, "T7 duplicate targets");
+    targets.count = 1;
+    targets.color[0].texture = kTarget;
+    bind();
+    bind();
+    targets.color[0].has_view = 1;
+    bind();
+    targets.color[0].view.base_layer = 1;
+    bind();
+    check(state.fb_rev == rev + 4 && (state.dirty_mask & asagiri_vk::kDirtyTargets), "T7 attachment revisions");
+}
+
+void run() {
+    layouts();
+    hazards();
+    vertices();
+    framebuffer();
+}
+} // namespace wave14_record
+
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
@@ -582,4 +795,5 @@ int main() {
     asagiri_res::Wave14Test::zeros();
     asagiri_res::Wave14Test::flushes();
     wave14_ops::run();
+    wave14_record::run();
 }

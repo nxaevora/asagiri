@@ -481,11 +481,13 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             break;
         }
         case kNvnOpSetRenderTargets: {
+            const RenderTargets& value = std::get<RenderTargets>(op.value);
+            if (state.has_framebuffer && same_framebuffer(state.framebuffer, value)) { break; }
+            state.has_framebuffer = true;
             ++state.fb_rev;
             state.dirty_mask |= kDirtyTargets;
             // An equal-size target swap can add or remove the depth/stencil attachment.
             state.dynamic_dirty_mask |= kDynViewportScissor | kDynStencil | kDynRasterDepth;
-            const RenderTargets& value = std::get<RenderTargets>(op.value);
             state.framebuffer.count = value.count;
             for (uint32_t i = 0; i < kMaxRenderTargets; ++i) { state.framebuffer.color[i] = value.color[i]; }
             state.framebuffer.depth = value.depth;
