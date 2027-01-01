@@ -3,6 +3,7 @@
 #include "asagiri/asagiri.h"
 
 #include "backend.h"
+#include "buffer_study.h"
 #include "object_cache.h"
 #include "range_table.h"
 #include "vk_record.h"
@@ -161,6 +162,8 @@ struct asagiri {
     } w24;
     std::unique_ptr<Profile> profile;
     bool stage_diag = false;
+    // Only rollback and completion fold totals here, under record_mutex.
+    std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
     // Rejected submissions never reach the completion ring. The submitter
     // accumulates their counts under record_mutex only on rollback.
@@ -1336,6 +1339,7 @@ void asagiri_thread_main(asagiri* instance) {
             }
             if (snapshot.command_buffer) { instance->backend.publish(batch); }
         }
+        if (!recorded && batch.plan.shadow) { ++batch.plan.shadow->lost; }
         // An empty handoff still signals the engine fence on a recording failure.
         instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token,
             snapshot.command_buffer ? &snapshot.command_buffer : nullptr, snapshot.command_buffer ? 1 : 0);
@@ -1355,6 +1359,16 @@ void asagiri_thread_main(asagiri* instance) {
 
 void completion_thread_main(asagiri* instance) {
     asagiri_res::StageWindow window;
+    asagiri_res::BufferCalibration calibration;
+    if (instance->buffer_window) { calibration.start = asagiri_res::BufferClock::read(); }
+    auto flush_buffer = [&] {
+        asagiri_res::BufferWindow completed;
+        {
+            std::lock_guard lock(instance->record_mutex);
+            std::swap(completed, *instance->buffer_window);
+        }
+        completed.report(calibration, instance->callbacks.log, instance->user_data);
+    };
     auto flush_decode = [&] {
         if (!instance->decode) { return; }
         auto& window = instance->decode->completed;
@@ -1386,12 +1400,18 @@ void completion_thread_main(asagiri* instance) {
             std::unique_lock<std::mutex> lock(instance->record_mutex);
             auto rejected_full = [instance] {
                 return (instance->rejected_pins && instance->rejected_pins->batches >= 65536) ||
-                       (instance->decode && instance->decode->rejected.batches >= 65536);
+                       (instance->decode && instance->decode->rejected.batches >= 65536) ||
+                       (instance->buffer_window && instance->buffer_window->stage.batches >= 65536);
             };
             instance->record_cv.wait(lock, [&] {
                 return instance->closing.load(std::memory_order_acquire) || !instance->record_ring.empty() ||
                        rejected_full();
             });
+            if (instance->buffer_window && instance->buffer_window->stage.batches >= 65536) {
+                lock.unlock();
+                flush_buffer();
+                continue;
+            }
             if (instance->decode && instance->decode->rejected.batches >= 65536) {
                 lock.unlock();
                 flush_decode();
@@ -1431,17 +1451,17 @@ void completion_thread_main(asagiri* instance) {
             pins.add(*snapshot.batch->pin_diag, snapshot.is_frame_last == 1);
             if (pins.frames >= 600 || pins.batches >= 65536) { flush_pins(); }
         }
-        if (const auto& plan = snapshot.batch->plan; plan.diag) {
-            // Split the existing inclusive timers without sampling the clock again.
-            auto diag = *plan.diag;
-            diag.defer_ticks = plan.prof_buf_defer_ticks - diag.scan_ticks;
-            diag.find_ticks = plan.prof_buf_find_ticks;
-            diag.subpage_ticks = plan.prof_buf_subpage_ticks;
-            diag.drain_work_ticks = plan.prof_fin_drain_work_ticks;
-            diag.drain_wait_ticks = plan.prof_fin_drain_wait_ticks;
-            const auto drain = diag.drain_work_ticks + diag.drain_wait_ticks;
-            diag.finish_other_ticks = plan.prof_hash_wait_ticks - std::min(plan.prof_hash_wait_ticks, drain);
-            window.add(diag, snapshot.is_frame_last == 1);
+        if (const auto& plan = snapshot.batch->plan; plan.shadow) {
+            bool full;
+            {
+                std::lock_guard lock(instance->record_mutex);
+                auto& w = *instance->buffer_window;
+                w.add(plan, snapshot.is_frame_last == 1, snapshot.frame_number, wait_result != VK_SUCCESS);
+                full = w.stage.frames >= 600 || w.stage.batches >= 65536;
+            }
+            if (full) { flush_buffer(); }
+        } else if (plan.diag) {
+            window.add(asagiri_res::stage_totals(plan), snapshot.is_frame_last == 1);
             if (window.frames >= 600 || window.batches >= 65536) {
                 window.flush(instance->callbacks.log, instance->user_data);
             }
@@ -1474,6 +1494,7 @@ void completion_thread_main(asagiri* instance) {
     window.flush(instance->callbacks.log, instance->user_data);
     flush_pins();
     flush_decode();
+    if (instance->buffer_window) { flush_buffer(); }
 }
 
 } // namespace
@@ -1660,6 +1681,30 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         instance->w24.tex_run = Profile::strict_switch("ASAGIRI_W24_TEX_RUN");
         instance->w24.pipe = Profile::strict_switch("ASAGIRI_W24_PIPE");
         instance->w24.diag = Profile::strict_switch("ASAGIRI_W24_DIAG") && instance->profile != nullptr;
+        const auto* shadow = std::getenv("ASAGIRI_W26_BUFFER_SHADOW");
+        const auto* shadow_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW");
+        if ((shadow && std::strcmp(shadow, "0")) || (shadow_alias && std::strcmp(shadow_alias, "0"))) {
+            auto pair_ok = [&](const char* a, const char* b) {
+                return valid(a) && valid(b) && (!a || !b || !std::strcmp(a, b));
+            };
+            auto inactive = [](const char* key) {
+                auto* value = std::getenv(key);
+                return !value || !std::strcmp(value, "0");
+            };
+            if (pair_ok(shadow, shadow_alias) && instance->stage_diag &&
+                pair_ok(std::getenv("ASAGIRI_W26_STAGE_DIAG"), std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG")) &&
+                !instance->profile && inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
+                inactive("ASAGIRI_W26_PIN_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG") &&
+                inactive("ASAGIRI_W26_DECODE_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG") &&
+                inactive("ASAGIRI_W26_PAGE_INDEX") && inactive("SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX") &&
+                inactive("ASAGIRI_W26_WRITE_MASK") && inactive("SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK") &&
+                inactive("ASAGIRI_W26_FINISH_RUN") && inactive("SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN")) {
+                instance->buffer_window = std::make_unique<asagiri_res::BufferWindow>();
+            } else if (instance->callbacks.log) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                    "ASAGIRI_W26_BUFFER_SHADOW disabled. Require literal 1 and standalone W26_STAGE_DIAG=1");
+            }
+        }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
         if (Profile::strict_switch("ASAGIRI_W24_DIAG") && !instance->profile && instance->callbacks.log) {
             instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
@@ -1767,6 +1812,11 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         asagiri* instance;
         ~Rollback() {
             if (!serial) { return; }
+            if (batch.plan.shadow) {
+                std::lock_guard lock(instance->record_mutex);
+                instance->buffer_window->add(batch.plan, false, 0, true);
+                if (instance->buffer_window->stage.batches == 65536) { instance->record_cv.notify_one(); }
+            }
             if (batch.decode_diag) {
                 std::lock_guard lock(instance->record_mutex);
                 auto& rejected = instance->decode->rejected;
@@ -1794,6 +1844,9 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             batch->pin_diag = std::make_unique<asagiri_objects::PinDiag>();
         }
         if (instance->stage_diag) { batch->plan.diag.emplace(); }
+        if (instance->buffer_window && !batch->plan.shadow) {
+            batch->plan.shadow = std::make_unique<asagiri_res::BufferShadow>();
+        }
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;

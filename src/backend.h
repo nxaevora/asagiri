@@ -314,7 +314,8 @@ struct Batch {
     void reset() noexcept;
     bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
-        return (decode_diag ? sizeof(*decode_diag) : 0) + (pin_diag ? sizeof(*pin_diag) : 0) +
+        return (plan.shadow ? sizeof(*plan.shadow) : 0) +
+               (decode_diag ? sizeof(*decode_diag) : 0) + (pin_diag ? sizeof(*pin_diag) : 0) +
                indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +

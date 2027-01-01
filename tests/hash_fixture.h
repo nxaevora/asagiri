@@ -110,7 +110,7 @@ void retry_copy(BufferCache& cache, BufferPlan& plan, Fixture& f, std::string& e
     observed = nullptr;
 }
 
-Result exercise(unsigned threads, bool diag = false, asagiri_log_fn log = nullptr) {
+Result exercise(unsigned threads, bool diag = false, asagiri_log_fn log = nullptr, bool shadow = false) {
     auto fixture = std::make_unique<Fixture>();
     auto& f = *fixture;
     CHECK(f.init(log));
@@ -157,6 +157,7 @@ Result exercise(unsigned threads, bool diag = false, asagiri_log_fn log = nullpt
         plan.reset();
         CHECK(!plan.diag);
         if (diag) { plan.diag.emplace(); }
+        if (shadow && !plan.shadow) { plan.shadow = std::make_unique<BufferShadow>(); }
         plan.profile = profile.get();
         plan.serial = frame;
         plan.defer_subpages = true;
@@ -256,6 +257,14 @@ Result exercise(unsigned threads, bool diag = false, asagiri_log_fn log = nullpt
                 CHECK(d.page_rehash_bytes == count * page && d.subpage_rehash_bytes == count * 16);
                 CHECK(d.padded_rehash_bytes == count * 16);
             }
+        }
+        if (shadow) {
+            const auto& s = *plan.shadow;
+            CHECK(s.terminals() == count + 1 && !s.false_positive);
+            CHECK(s.pages[1] == pages && s.pages[0] == count - pages);
+            CHECK(s.allocated_bytes == plan.upload_bytes + prefixes * 16);
+            CHECK(s.allocations == plan.deferred_uploads.size() + small + prefixes);
+            CHECK(s.publications == (threads == 1 ? 0 : 13));
         }
         CHECK(plan.uploads.size() == small && plan.subpage_digests.size() == small);
         CHECK(plan.padded_uploads.size() == prefixes && plan.padded_commits.size() == prefixes);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "buffer_study.h"
 #include "record_counts.h"
 #include "textured_fixture.h"
 
@@ -537,6 +538,86 @@ void end_to_end_texture_runs() {
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }
 
+void shadow_counters() {
+    using C = ShadowCounts;
+    constexpr uint64_t base = 0x800000, page = 4096, region = 65536;
+    auto batch = std::make_unique<Batch>();
+    auto& p = batch->plan;
+    auto cache = std::make_unique<BufferCache>();
+    auto guest = std::make_unique<Fixture>();
+    guest->memory[base].resize(6 * region);
+    asagiri_callbacks cb{};
+    cb.memory_find = Fixture::find;
+    std::string error;
+    CHECK(!p.shadow);
+    const auto bytes = batch->arena_bytes();
+    p.shadow = std::make_unique<BufferShadow>();
+    CHECK(batch->arena_bytes() == bytes + sizeof(BufferShadow));
+    auto& s = *p.shadow;
+    p.diag.emplace();
+    p.defer_subpages = true;
+    cache->begin_prepare();
+    auto stage = [&](uint64_t addr) { CHECK(cache->stage(p, {addr, 16}, "ubo", cb, guest.get(), error)); };
+    stage(base);
+    stage(base + 32);
+    CHECK(s.cells[C::Empty][C::New][0] == 1 && s.cells[C::Hit][C::Primary][0] == 1);
+    constexpr uint64_t collision = base + 65 * page;
+    CHECK(&p.page_slot(base / page) == &p.page_slot(collision / page));
+    stage(collision);
+    stage(base);
+    CHECK(s.cells[C::Conflict][C::Way0][1] == 1 && s.displaced_ways == 1);
+    stage(base + 64);
+    CHECK(s.cells[C::Conflict][C::Covered][1] == 1 && !s.false_positive);
+    BufferPlan::StagedBinding binding{};
+    for (int i = 0; i < 2; ++i) {
+        CHECK(cache->stage_binding(p, binding, {base, 16}, "vb", cb, guest.get(), error));
+    }
+    CHECK(s.cells[C::Bypass][C::Binding][0] == 1);
+    CHECK(!cache->stage(p, {base, 0}, "vb", cb, guest.get(), error));
+    CHECK(s.cells[C::Bypass][C::Error][0] == 1);
+    stage(base + page);
+    CHECK(p.write({base + 2 * page, 4}, error) && !s.slot(base >> 16).mask);
+    stage(base + 128);
+    CHECK(s.cells[C::Stale][C::Covered][0] == 1 && s.slot(base >> 16).mask == 1);
+    CHECK(p.write({base + 2 * page, 4}, error) && !s.slot(base >> 16).mask);
+    stage(base + 2 * page + 128);
+    stage(base + 2 * page - 8);
+    CHECK(s.cells[C::Empty][C::Mixed][0] && s.cells[C::Multi][C::Mixed][0]);
+    CHECK(p.write({base + 3 * page, 32}, error));
+    stage(base + 3 * page);
+    CHECK(s.cells[C::Empty][C::Owned][0]);
+    CHECK(s.terminals() == p.diag->attempts + p.diag->binding_hit && !s.false_positive);
+    // A forged prediction must be reported but must never suppress the lookup.
+    const auto bad = base + 5 * region;
+    const auto stamp = p.stamp(bad);
+    s.publish(bad, stamp.page, stamp.large);
+    const auto lookups = p.diag->lookups;
+    stage(bad);
+    CHECK(s.false_positive == 1 && p.diag->lookups > lookups);
+    p.stamp_write({base, 65 * page});
+    CHECK(s.disabled);
+    cache->end_prepare();
+    batch->reset();
+    CHECK(!s.disabled && !s.terminals() && !s.false_positive && !s.slot(base >> 16).mask);
+    s.publish(base, 1, 0);
+    s.publish(base + page, 2, 0);
+    CHECK(s.stamp_replacements == 1 && s.slot(base >> 16).mask == 2);
+    s.publish(base + 257 * region, 2, 0);
+    CHECK(s.evictions == 1 && s.slot(base >> 16).mask == 1);
+    p.write_stamp_gen_ = UINT32_MAX;
+    p.stamp_write({base, 4});
+    CHECK(s.disabled);
+
+    BufferCalibration clock;
+    clock.start = {100, 300, 1, 1};
+    CHECK(!clock.finish({1000100, 3000300, 1, 2}, true, true, 1, 600));
+    CHECK(std::abs(clock.finish({2000100, 6000300, 1, 2}, true, true, 601, 1200) * 1800000 - 1) < 1e-9);
+    CHECK(!clock.finish({3000100, 8000300, 1, 2}, true, true, 1201, 1800));
+    CHECK(!clock.finish({4000100, 10000300, 1, 2}, true, true, 1802, 2401));
+    CHECK(!clock.finish({4000100, 0, 1, 2}, true, true, 2402, 3001));
+    CHECK(!clock.finish({5000100, 1000000, 1, 2}, false, false, 3002, 3003));
+}
+
 void stage_counters() {
     constexpr uint64_t base = 0x800000, page = 4096;
     constexpr Span span{base, 16};
@@ -981,11 +1062,13 @@ int main() {
         set_test_env(sw.prefixed, nullptr);
     }
     stage_counters();
+    shadow_counters();
     stamps();
     // The last partial window must be logged before destroy returns, even
     // without the general profiler. Only the literal "1" enables diagnostics.
-    static std::string summary;
+    static std::string summary, shadow_summary;
     auto capture = [](void*, asagiri_log_level, const char* text) {
+        if (std::string_view(text).starts_with("asagiri-w26-shadow ")) { shadow_summary = text; }
         if (std::string_view(text).starts_with("asagiri-w26-stage ")) {
             CHECK(summary.empty());
             summary = text;
@@ -994,6 +1077,8 @@ int main() {
     set_test_env("ASAGIRI_PROFILE", nullptr);
     set_test_env("ASAGIRI_W26_STAGE_DIAG", "true");
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", "0");
+    set_test_env("ASAGIRI_W26_BUFFER_SHADOW", "1");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW", nullptr);
     const auto baseline = hash_fixture::exercise(1, false, capture);
     CHECK(baseline == hash_fixture::exercise(4, false, capture));
     CHECK(summary.empty());
@@ -1003,6 +1088,21 @@ int main() {
           summary.find("mismatches=0 attempts=") != std::string::npos &&
           summary.find("attempts=0 ") == std::string::npos &&
           summary.find("finish_other_ticks=") != std::string::npos);
+    CHECK(shadow_summary.empty());
+    set_test_env("ASAGIRI_W26_STAGE_DIAG", nullptr);
+    set_test_env("ASAGIRI_W26_BUFFER_SHADOW", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW", "1");
+    for (auto threads : {1u, 4u}) {
+        summary.clear();
+        shadow_summary.clear();
+        CHECK(baseline == hash_fixture::exercise(threads, true, capture, true));
+        CHECK(summary.find("mismatches=0") != std::string::npos);
+        CHECK(shadow_summary.find("frames=1 ") != std::string::npos &&
+              shadow_summary.find("valid=0 ") != std::string::npos &&
+              shadow_summary.find("false_positive=0 ") != std::string::npos &&
+              shadow_summary.find("lost=0") != std::string::npos);
+    }
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW", nullptr);
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", nullptr);
     set_test_env("ASAGIRI_W26_STAGE_DIAG", nullptr);
     set_test_env("ASAGIRI_PROFILE", "1");

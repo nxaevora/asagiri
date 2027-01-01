@@ -3,6 +3,7 @@
 #pragma once
 
 #include "guest_memory.h"
+#include "buffer_shadow.h"
 #include "profile.h"
 #include "range_table.h"
 #include "staging_ring.h"
@@ -143,6 +144,12 @@ public:
     bool contains_entire(uint64_t address, uint64_t size) const { return covering(address, size) != nullptr; }
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     bool mark_gpu_written(uint64_t address, uint64_t size);
+    size_t shifted(size_t pos, uint64_t start, uint64_t end) const {
+        const bool left = pos && entries_[pos - 1].end == start;
+        const bool right = pos < entries_.size() && entries_[pos].start == end;
+        if (left != right) { return 0; }
+        return entries_.size() - pos - size_t(right);
+    }
     void mark_gap(size_t pos, uint64_t start, uint64_t end);
     const std::vector<Interval>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
@@ -187,6 +194,9 @@ public:
     uint64_t next_start(size_t pos) const {
         const auto& runs = spans_.entries();
         return pos < runs.size() ? runs[pos].start : UINT64_MAX;
+    }
+    size_t shifted(size_t pos, uint64_t start, uint64_t end) const {
+        return spans_.shifted(pos, start, end);
     }
     void insert_gap(size_t& pos, uint64_t address, uint64_t length) {
         const bool left = pos && spans_.entries()[pos - 1].end == address;
@@ -369,14 +379,14 @@ struct BufferPlan {
     PageSet written_pages, restaged_pages;
     uint64_t written_pages_min = UINT64_MAX, written_pages_max = 0;
     PageRunSet staged_pages;
-    bool defer_subpages = false;
+    std::unique_ptr<BufferShadow> shadow;
     DeferredChecks<DeferredSubpage> deferred_subpages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
     std::vector<std::unique_ptr<HashChunk>> hash_chunks;
     size_t hash_chunk_count = 0, hash_page_total = 0;
     std::vector<Upload> deferred_uploads;
-    bool has_fallback = false, has_large_write = false;
+    bool has_fallback = false, has_large_write = false, defer_subpages = false;
     uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, clean_fast_bytes = 0, span_hits = 0;
     struct Write {
         Span span;
@@ -390,6 +400,7 @@ struct BufferPlan {
     bool migrated = false;
 
     void reset() noexcept {
+        if (shadow) { *shadow = {}; }
         diag.reset();
         profile = nullptr;
         deferred_padded.clear();
@@ -518,6 +529,7 @@ public:
     bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                std::string& error) {
         BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+        if (plan.diag && plan.shadow) { return stage_observed(plan, span, role, callbacks, user, error); }
         return stage_fast_hit(plan, span, false) || stage_slow(plan, span, role, callbacks, user, error);
     }
     bool stage_binding(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span, const char* role,
@@ -526,11 +538,18 @@ public:
         if (!plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
             last.serial == plan.serial &&
             (last.write_rev == plan.writes.size() || plan.unchanged(span, last.stamp))) {
-            if (plan.diag) { ++plan.diag->binding_hit; }
+            if (plan.diag) {
+                ++plan.diag->binding_hit;
+                if (plan.shadow) { ++plan.shadow->cells[ShadowCounts::Bypass][ShadowCounts::Binding][0]; }
+            }
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
-        if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) { return false; }
+        if (plan.diag && plan.shadow) {
+            if (!stage_observed(plan, span, role, callbacks, user, error)) { return false; }
+        } else if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) {
+            return false;
+        }
         last = {span, plan.serial, plan.writes.size(), plan.stamp(span.address)};
         return true;
     }
@@ -602,6 +621,7 @@ private:
     std::vector<HashJob> pending_jobs_;
     size_t next_job_ = 0, active_workers_ = 0;
     bool stopping_ = false;
+    bool stage_observed(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&);
     bool stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
                     std::string& error);
     void hash_worker();
@@ -609,7 +629,7 @@ private:
     void hash_job(HashJob job);
     void compare_page(HashChunk& chunk, size_t i) const;
     void drain_hash_workers(bool discard, uint64_t* wait_ticks = nullptr) noexcept;
-    template<class T> void defer_check(DeferredChecks<T>& checks, std::type_identity_t<T> item);
+    template<class T> void defer_check(BufferPlan&, DeferredChecks<T>& checks, std::type_identity_t<T> item);
     void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
 
     // Single submitter. Only the write-watch path touches this scratch.
