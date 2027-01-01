@@ -409,6 +409,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
     };
+    auto host_override = [&](uint32_t bank) -> const HostBufferOverride* {
+        // NVN UBO banks 3..17 map directly to engine buffer slots 0..14.
+        if (bank < 3 || bank > 17) { return nullptr; }
+        return find_host_override(batch.host_overrides, stage, bank - 3);
+    };
     auto padded = [&](Span span, uint32_t& slot, uint32_t& epoch) {
         // Dynamic and static paths (including memo replay) only reach here
         // for an unaligned address or a span shorter than the shader reads.
@@ -425,20 +430,35 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (batch.plan.profile) { ++counter; }
         return false;
     };
+    auto diag_count = [&](uint64_t& counter) {
+        if (batch.plan.profile && batch.plan.profile->w24_diag) { ++counter; }
+    };
     auto matches = [&](const LastStageHit& last) {
         const auto& table = persist_stage_memo_[stage];
         if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
             last.shader_uid != pass.shader->uid ||
             last.memo_index >= table.size()) {
+            diag_count(last.epoch == 0 ? batch.w24_first_use : batch.w24_uid_collision);
             return miss(batch.prof_lsh_miss_uid);
         }
         const auto& entry = table[last.memo_index];
-        if (entry.id != last.memo_id || entry.validated_serial != batch.plan.serial ||
-            entry.key_words != last.key_words) { return miss(batch.prof_lsh_miss_other); }
+        if (entry.validated_serial != batch.plan.serial) {
+            diag_count(batch.w24_serial_mismatch);
+            return miss(batch.prof_lsh_miss_other);
+        }
+        if (entry.id != last.memo_id || entry.key_words != last.key_words) {
+            diag_count(batch.w24_other_reject);
+            return miss(batch.prof_lsh_miss_other);
+        }
         if (meta.uses_bank0 && (last.bank0_key != bank0_key || last.ssbo_key != ssbo_key)) { return miss(batch.prof_lsh_miss_other); }
         if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return miss(batch.prof_lsh_miss_other); }
         // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
-        if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) { return miss(batch.prof_lsh_miss_cb2); }
+        if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) {
+            diag_count(batch.w24_cb2_reject);
+            diag_count(meta.uses_bank2 ? batch.w24_cb2_ubo : batch.w24_cb2_handle);
+            diag_count(batch.w24_cb2_changed);
+            return miss(batch.prof_lsh_miss_cb2);
+        }
         if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return miss(batch.prof_lsh_miss_other); }
         // A dynamic UBO can also supply a handle. Its offset alone may
         // change freely only if the shader reads no handles from it.
@@ -453,12 +473,18 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             // coverage proves that ownership still holds, even for split handles.
             if (meta.ssbo_mask || entry.has_host_ubo || last.ubo_rev != b.ubo_rev[stage] ||
                 last.ssbo_bind_rev != batch.ssbo_bind_rev || !last.unchanged(batch.plan)) {
+                diag_count(batch.w24_write_reject);
+                if (meta.ssbo_mask || entry.has_host_ubo) { diag_count(batch.w24_write_ssbo_host_tex); }
+                else if (last.ubo_rev != b.ubo_rev[stage]) { diag_count(batch.w24_write_ubo_rev); }
+                else if (!last.unchanged(batch.plan)) { diag_count(batch.w24_write_page_overlap); }
                 return miss(batch.prof_lsh_miss_write);
             }
             const auto& arena = entry.persist_ok ? persist_keys_ : transient_keys_;
             for (uint32_t k = 0; k < entry.tex_span_count; ++k) {
                 const auto span = arena.spans[entry.tex_span_begin + k];
                 if (batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
+                    diag_count(batch.w24_write_reject);
+                    diag_count(batch.w24_write_ssbo_host_tex);
                     return miss(batch.prof_lsh_miss_write);
                 }
             }
@@ -474,7 +500,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
         // Dynamic slots are always drawn from CB3..17 by copy_shader().
         const auto bank = e.source_bank - 3;
-        if (overridden && find_host_override(batch.host_overrides, stage, bank)) { continue; }
+        if (host_override(e.source_bank)) {
+            static_mask |= 1u << bank;
+            continue;
+        }
         const auto& raw = b.ubo[stage][bank];
         Span span = (b.ubo_mask[stage] & (1u << bank)) ? Span{raw.addr, raw.size} : Span{};
         const bool regular = candidate_hit && span.size &&
@@ -846,18 +875,16 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
-            if (overridden && bank >= 3 && bank <= 17) {
-                if (const auto* host = find_host_override(batch.host_overrides, stage, bank - 3)) {
-                    StagingSlice slice;
-                    if (!allocate(bytes, slice)) { return false; }
-                    std::memcpy(slice.mapped, host->bytes.data(), std::min<size_t>(bytes, host->bytes.size()));
-                    dst.host = host_info(slice, bytes);
-                    has_host_ubo = true;
-                    continue;
-                }
-            }
             const auto d = meta.dynamic_cb_slot[i];
             if (d != UINT8_MAX && (pass.dyn_padded_mask & (1u << d))) { continue; }
+            if (const auto* override_entry = host_override(bank)) {
+                StagingSlice slice;
+                if (!allocate_raw(bytes, slice)) { return false; }
+                copy_host_override_bytes(*override_entry, bytes, slice.mapped);
+                dst.host = host_info(slice, bytes);
+                has_host_ubo = true;
+                continue;
+            }
             auto span = bank_span(bank);
             if (span.valid()) {
                 span.size = std::min<uint64_t>(bytes, span.size);

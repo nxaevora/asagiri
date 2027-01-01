@@ -116,6 +116,8 @@ struct Pool {
     bool operator==(const Pool&) const = default;
 };
 
+using SetPool = Pool;
+
 struct Dispatch {
     uint32_t x = 0;
     uint32_t y = 0;
@@ -567,11 +569,18 @@ struct DecodedStream;
 
 // Internal submission opcode. Native object tails have already been validated.
 inline constexpr uint16_t kBindBufferRun = UINT16_MAX;
+inline constexpr uint16_t kBindTextureRun = UINT16_MAX - 1;
 struct CompactBufferBind {
     uint64_t addr, size;
     uint8_t kind, stage, slot, pad;
 };
 static_assert(sizeof(CompactBufferBind) == 24);
+
+struct CompactTextureBind {
+    uint64_t offset;
+    BindTexture bind;
+};
+static_assert(std::is_trivially_copyable_v<CompactTextureBind>);
 
 // Small values are inline. Larger values use word offsets so growing the arena
 // never invalidates a previously decoded list.
@@ -581,12 +590,14 @@ struct alignas(8) CompactOp {
     uint16_t code = 0;
     uint16_t flags = 0;
     struct BindBufferRun { uint32_t first, count; };
+    struct BindTextureRun { uint32_t first, count; };
     struct Ref { uint32_t word, bytes; };
     static constexpr uint16_t kBindingOnly = 2;
     struct ProgramInfo { ProgramBinding binding; uint32_t feedback_stride; };
     union {
         Ref arena;
         BindBufferRun bind_run;
+        BindTextureRun texture_run;
         ProgramInfo program_info;
         std::byte data[48];
     };
@@ -624,20 +635,24 @@ static_assert(std::is_trivially_copyable_v<CompactOp>);
 
 struct DecodedListRange {
     uint32_t op_begin = 0;
+    // op_count covers the compact private stream; logical_count retains wire ops.
     uint32_t op_count = 0;
+    uint32_t logical_count = 0;
 };
 
 struct DecodedStream {
     std::vector<CompactOp> ops;
     std::vector<CompactBufferBind> binds;
+    std::vector<CompactTextureBind> texture_runs;
     std::vector<uint64_t> arena;
     std::vector<DecodedListRange> lists;
     DecodeResultCode status = DecodeResultCode::Ok;
 
-    void reserve_bytes(size_t bytes, uint64_t* reallocs = nullptr);
+    void reserve_bytes(size_t bytes, uint64_t* reallocs = nullptr, bool texture_runs_enabled = false);
     void clear() noexcept {
         ops.clear();
         binds.clear();
+        texture_runs.clear();
         arena.clear();
         lists.clear();
         status = DecodeResultCode::Ok;
@@ -661,7 +676,8 @@ enum class ProgramDecode { Full, Submission };
 
 // Appends one list atomically. On failure prior lists stay valid and status describes the error.
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
-                                  uint64_t* reallocs = nullptr, ProgramDecode programs = ProgramDecode::Full);
+                                  uint64_t* reallocs = nullptr, ProgramDecode programs = ProgramDecode::Full,
+                                  bool texture_runs_enabled = false);
 
 struct DecodeResult {
     DecodeResultCode code = DecodeResultCode::Ok;

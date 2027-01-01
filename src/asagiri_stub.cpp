@@ -6,6 +6,7 @@
 #include "object_cache.h"
 #include "range_table.h"
 #include "vk_record.h"
+#include "host_buffer.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
@@ -86,6 +87,13 @@ using asagiri_res::Profile;
 using asagiri_res::ProfileTimer;
 
 struct asagiri {
+    struct Wave24Config {
+        bool cb2 = false;
+        bool writes = false;
+        bool tex_run = false;
+        bool pipe = false;
+        bool diag = false;
+    } w24;
     std::unique_ptr<Profile> profile;
     std::mutex stream_pool_mutex;
     asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
@@ -948,6 +956,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
     snapshot.completion_fence = submission.completion_fence;
+    copy_host_overrides(submission, snapshot.batch->host_overrides);
 
     auto& stream = snapshot.stream;
     {
@@ -960,7 +969,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         total_bytes += std::min(submission.command_lists[i].length, SIZE_MAX - total_bytes);
     }
     auto* reallocs = instance->profile ? &snapshot.batch->prof_decode_reallocs : nullptr;
-    stream.reserve_bytes(total_bytes, reallocs);
+    stream.reserve_bytes(total_bytes, reallocs, instance->w24.tex_run);
     std::string error;
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
@@ -968,7 +977,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
             asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
                                                            stream, error, reallocs,
-                                                           asagiri_op::ProgramDecode::Submission)) {
+                                                           asagiri_op::ProgramDecode::Submission,
+                                                           instance->w24.tex_run)) {
                 if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
                     return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
                 }
@@ -1008,8 +1018,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         copy.entry_layout = source.entry_layout;
         copy.exit_layout = source.exit_layout;
         if (copy.name.starts_with(kPresentPrefix) ||
-            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.batch->bound_present_id.address &&
-             (snapshot.is_frame_last || !snapshot.signal_semaphores.empty()))) {
+            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.is_frame_last && snapshot.batch->bound_present_id.address)) {
             if (!snapshot.batch->present.empty() ||
                 (copy.name.starts_with(kPresentPrefix) && submission.target_count != 1)) {
                 return reject_submission(instance, "present must be the only target", out_reason,
@@ -1101,8 +1110,12 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     if (!backend.record(batch, cb, batch.initial, snapshot.stream, all, batch.error) ||
         !backend.preserve_feedback(batch, cb, batch.error) ||
         (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
+    backend.refresh_targets(batch);
     for (const auto& target : snapshot.targets) {
-        if (!target.texture.address) { backend.transition_target(batch, cb, target.name, target.exit_layout); }
+        if (!target.texture.address && !backend.record_target_layout(batch, cb, target.name, target.exit_layout)) {
+            batch.error = "failed to record target layout";
+            return false;
+        }
     }
     if (!check(vk.endCommandBuffer(cb), "asagiri thread: vkEndCommandBuffer failed")) { return false; }
     if (!snapshot.writes.empty()) {
@@ -1162,6 +1175,7 @@ void asagiri_thread_main(asagiri* instance) {
         auto& stream = snapshot.stream;
         const auto bytes = stream.ops.capacity() * sizeof(asagiri_op::CompactOp) +
                            stream.binds.capacity() * sizeof(asagiri_op::CompactBufferBind) +
+                           stream.texture_runs.capacity() * sizeof(asagiri_op::CompactTextureBind) +
                            stream.arena.capacity() * sizeof(uint64_t) +
                            stream.lists.capacity() * sizeof(asagiri_op::DecodedListRange);
         stream.clear();
@@ -1209,16 +1223,17 @@ void completion_thread_main(asagiri* instance) {
         }
         const VkFence fence = to_vulkan_handle<VkFence>(snapshot.completion_fence);
         const VkResult wait_result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        const auto completed_serial = snapshot.batch->plan.serial;
         if (wait_result != VK_SUCCESS) {
             log_vulkan_error(instance, "completion thread: vkWaitForFences failed", wait_result);
         }
         {
             // submission_done lets the engine immediately reset or destroy this fence.
             std::unique_lock<std::mutex> lock(instance->range_mutex);
-            instance->range_table.clear_writer_fence(snapshot.sync_token, snapshot.batch->plan.serial);
+            instance->range_table.clear_writer_fence(snapshot.sync_token, completed_serial);
             instance->range_fence_cv.wait(lock, [instance] { return instance->range_fence_waiters == 0; });
         }
-        instance->backend.staging.reclaim(snapshot.batch->plan.serial, wait_result == VK_SUCCESS);
+        instance->backend.staging.reclaim(completed_serial, wait_result == VK_SUCCESS);
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
         const bool pooled = snapshot.slot_id != kNoSlot;
         // An unconfirmed command buffer must keep every resource it references.
@@ -1368,7 +1383,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->host_memory_coherent > 1u) {
+    if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->device_memory_type_index >= VK_MAX_MEMORY_TYPES ||
+        info->host_memory_coherent > 1u) {
         log_refusal(&info->callbacks, info->user_data, true, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
@@ -1399,6 +1415,16 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
 
     try {
         if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
+        instance->w24.cb2 = Profile::strict_switch("ASAGIRI_W24_CB2");
+        instance->w24.writes = Profile::strict_switch("ASAGIRI_W24_WRITES");
+        instance->w24.tex_run = Profile::strict_switch("ASAGIRI_W24_TEX_RUN");
+        instance->w24.pipe = Profile::strict_switch("ASAGIRI_W24_PIPE");
+        instance->w24.diag = Profile::strict_switch("ASAGIRI_W24_DIAG") && instance->profile != nullptr;
+        if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
+        if (Profile::strict_switch("ASAGIRI_W24_DIAG") && !instance->profile && instance->callbacks.log) {
+            instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                                    "ASAGIRI_W24_DIAG requires ASAGIRI_PROFILE=1; diagnostics disabled");
+        }
         instance->backend.init(instance->device, instance->loader, *info, instance->objects);
     } catch (const std::bad_alloc&) {
         delete instance;
@@ -1509,7 +1535,6 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
         Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
-        copy_host_overrides(*submission, batch->host_overrides);
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
@@ -1618,12 +1643,24 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     }
 }
 
+void retire_removed_texture(asagiri* instance, uint64_t address, uint64_t generation) {
+    instance->backend.remove_target_texture({ASAGIRI_OBJECT_TEXTURE, address, uint32_t(generation)});
+}
+
 extern "C" asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
     return accept_object_event(instance, object, false, kObjectChangedCall);
 }
 
 extern "C" asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
-    return accept_object_event(instance, object, true, kObjectRemovedCall);
+    const asagiri_result result = accept_object_event(instance, object, true, kObjectRemovedCall);
+    if (result == ASAGIRI_RESULT_OK && instance != nullptr && object != nullptr &&
+        object->kind == ASAGIRI_OBJECT_TEXTURE) {
+        try {
+            retire_removed_texture(instance, object->address, object->generation);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    return result;
 }
 
 extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
@@ -1738,7 +1775,14 @@ extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const 
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
     try {
-        instance->backend.register_target({name, image, semaphore, layout, width, height, false, {}, {}, false, {}, {}});
+        asagiri_res::NamedTargetEntry target{};
+        target.name = name;
+        target.image = image;
+        target.semaphore = semaphore;
+        target.layout = layout;
+        target.width = width;
+        target.height = height;
+        instance->backend.register_target(std::move(target));
         return ASAGIRI_RESULT_OK;
     } catch (const std::bad_alloc&) { return ASAGIRI_RESULT_OUT_OF_MEMORY; }
 }

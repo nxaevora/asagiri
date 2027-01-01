@@ -272,6 +272,38 @@ struct Wave13Test {
             prev = dst;
         }
         local.staging.discard_submission(1);
+
+        // V5 host overrides must bind copied host bytes directly. The guest
+        // slot intentionally has no readable backing; descriptor preparation
+        // must not fall through to a guest memory lookup or a guest VkBuffer.
+        Batch host_batch;
+        host_batch.plan.serial = 2;
+        host_batch.objects = b.objects;
+        State host_state{};
+        host_state.bindings.active_program[0] = {1, 0, 1, 1, 1};
+        host_state.bindings.set_descriptor_buffer(0, 0, 0, 0x12340000, 256);
+        auto host_shader = std::make_shared<asagiri_vk::CachedShader>();
+        host_batch.shaders[{1, 1, 0, 0}] = host_shader;
+        host_shader->bindings.entries = {
+            {3, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 3, 32, 0, 0}};
+        HostBufferOverride host_override;
+        host_override.stage = 0;
+        host_override.slot = 0;
+        host_override.size = 16;
+        host_override.bytes = {0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28,
+                               0x19, 0x0a, 0xfb, 0xec, 0xdd, 0xce, 0xbf, 0xa0};
+        host_batch.host_overrides.push_back(host_override);
+        Work host_work;
+        check(local.prepare_stage(host_batch, host_work, host_state, 0, &d, error),
+              "V5 host override descriptor preparation");
+        auto host_stages = host_work.stages.view(host_batch.stages);
+        check(!host_stages.empty(), "V5 host override stage was recorded");
+        auto host_descriptors = host_stages.back().descriptors.view(host_batch.descriptors);
+        check(host_descriptors.size() == 1 && host_descriptors[0].host.buffer != VK_NULL_HANDLE &&
+                  host_descriptors[0].host.range == 32,
+              "V5 host override uses a staged UBO descriptor");
+        check(host_batch.plan.uploads.empty(), "V5 host override avoids guest buffer upload");
+        local.staging.discard_submission(2);
     }
 
     static void samples() {

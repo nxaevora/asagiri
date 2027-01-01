@@ -850,7 +850,9 @@ std::vector<uint8_t> makeStorageDrawList(uint64_t address, uint64_t size) {
     appendU32(list, 2u);
     appendU32(list, 0u);
     appendU32(list, 0u);
-    appendU64(list, address);
+    // Bind a different range from the clear below. A skipped draw must not
+    // report a write to this storage binding, even with a host override.
+    appendU64(list, address + size);
     appendU64(list, size);
     appendU32(list, kDrawCode);
     appendU32(list, kDrawPayloadBytes);

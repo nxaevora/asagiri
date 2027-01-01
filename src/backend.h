@@ -4,6 +4,7 @@
 
 #include "buffer_ops.h"
 #include "graphics_pipeline.h"
+#include "host_buffer.h"
 #include "texture_cache.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <exception>
 #include <functional>
 #include <list>
+#include <optional>
 #include <set>
 #include <span>
 #include <unordered_map>
@@ -170,17 +172,14 @@ struct IndexedStageData {
     StagingSlice texmap, funcs;
 };
 
-// A named V5 target may exist before the renderer has materialized a texture.
-// The registry, outstanding leases and submitted batches all hold references.
-struct TargetAllocation {
-    const VulkanLoader* vk;
-    VkDevice device;
-    asagiri_objects::Identity id;
-    VkFormat format;
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint32_t layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ~TargetAllocation();
+struct PendingTargetImage {
+    asagiri_vulkan_handle image = 0, semaphore = 0;
+    uint32_t layout = 0, width = 0, height = 0;
+    asagiri_objects::Identity id{};
+    asagiri_texture_desc descriptor{};
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    bool has_id = false;
+    bool has_descriptor = false;
 };
 
 struct NamedTargetEntry {
@@ -191,7 +190,12 @@ struct NamedTargetEntry {
     Image owned_image;
     asagiri_objects::Identity id{};
     bool released = false;
-    std::shared_ptr<TargetAllocation> allocation, leased;
+    bool external_image = false;
+    bool pending_remove = false;
+    std::optional<PendingTargetImage> pending_external;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    asagiri_texture_desc descriptor{};
+    bool has_descriptor = false;
 };
 
 struct Work {
@@ -298,8 +302,6 @@ struct LastStageHit {
 };
 
 struct Batch {
-    std::vector<HostBufferOverride> host_overrides;
-    std::vector<std::shared_ptr<TargetAllocation>> target_pins;
     void reset() noexcept;
     size_t arena_bytes() const {
         return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
@@ -385,6 +387,8 @@ struct Batch {
     bool recording_started = false;
     VkDeviceSize counter_cursor = 0;
     std::vector<Image> images;
+    std::vector<HostBufferOverride> host_overrides;
+    std::vector<asagiri_objects::Identity> failed_target_resolves;
     std::set<TextureImage*> storage_images;
     std::vector<Sampler> samplers;
     std::vector<std::pair<TextureImage*, ImageLayoutTracker>> layout_rollback;
@@ -410,6 +414,11 @@ struct Batch {
     uint64_t prof_validate_ticks = 0, prof_decode_reallocs = 0;
     uint64_t prof_draws = 0, prof_xfb_draws = 0;
     uint64_t prof_bind_runs = 0, prof_run_binds = 0, prof_bind_state = 0, prof_bind_program = 0, prof_bind_tex = 0, prof_bind_vertex = 0;
+    uint64_t prof_tex_run_count = 0, prof_tex_run_ops = 0, prof_tex_run_max = 0;
+    uint64_t w24_first_use = 0, w24_uid_collision = 0, w24_serial_mismatch = 0;
+    uint64_t w24_cb2_reject = 0, w24_write_reject = 0, w24_other_reject = 0;
+    uint64_t w24_cb2_ubo = 0, w24_cb2_handle = 0, w24_cb2_changed = 0;
+    uint64_t w24_write_ubo_rev = 0, w24_write_page_overlap = 0, w24_write_ssbo_host_tex = 0;
     uint64_t prof_lsh_miss_uid = 0, prof_lsh_miss_write = 0, prof_lsh_miss_cb2 = 0, prof_lsh_miss_dyn = 0, prof_lsh_miss_other = 0;
     uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
@@ -693,6 +702,7 @@ public:
         }
         shaders_.notify(event);
     }
+    void remove_target_texture(asagiri_objects::Identity id);
     QueueState queue;
     StagingRing staging;
     BufferCache buffers;
@@ -716,12 +726,13 @@ public:
     void publish(Batch& batch);
     asagiri_result acquire(asagiri_target& target, const char*& reason);
     asagiri_result release(const asagiri_target& target, const char*& reason);
-    void register_target(NamedTargetEntry target);
+    asagiri_vulkan_handle register_target(NamedTargetEntry target);
+    asagiri_vulkan_handle target_image(std::string_view name);
+    bool record_target_layout(Batch& batch, VkCommandBuffer cb, std::string_view name, uint32_t layout);
     void apply_target_layout(std::string_view name, uint32_t layout);
     void warn_acquired();
     void import_target_layouts();
     void refresh_targets(Batch& batch);
-    void transition_target(Batch&, VkCommandBuffer, std::string_view name, uint32_t exit_layout);
 
 private:
     VkDevice device_{};
@@ -735,6 +746,7 @@ private:
     TextureInitTracker submit_tex_init_{&memory_};
     std::vector<Span> pending_invalid_;
     bool validate_transfer(Batch& batch, const Op& op, std::string& error);
+    bool prepare_bind_texture(Batch&, QueueState&, const asagiri_op::BindTexture&, std::string&);
     bool validate_storage(Descriptor& dst, const Sample& sample, uint32_t flags, std::string& error);
     bool record_targets(Batch&, const State&, bool discard, std::string&);
     bool attachments(Batch& batch, const State& state, bool discard, bool preparing,
@@ -811,8 +823,6 @@ private:
     void fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op);
     std::mutex target_mutex_;
     std::vector<NamedTargetEntry> target_table_;
-    std::vector<std::shared_ptr<TargetAllocation>> target_images_;
-    uint32_t target_memory_type_ = 0;
     // Recorder-only snapshot, independent of registry changes during the callback.
     using EffectName = std::array<char, asagiri_op::kMaxSyntheticNameBytes + 1>;
     std::vector<EffectName> effect_names_;

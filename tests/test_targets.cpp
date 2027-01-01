@@ -319,6 +319,7 @@ std::vector<VkDeviceMemory> g_freed_memories;
 std::vector<std::pair<VkImage, VkDeviceMemory>> g_image_memory;
 std::vector<FakeBarrierRecord> g_barrier_records;
 uint64_t g_next_fake_image = 0x110000;
+uint64_t g_next_fake_buffer = 0x180000;
 uint64_t g_next_fake_memory = 0x210000;
 std::atomic<int> g_fail_allocate_memory{0};
 std::atomic<int> g_fail_bind_image_memory{0};
@@ -332,10 +333,27 @@ void reset_fake_vk() {
     g_image_memory.clear();
     g_barrier_records.clear();
     g_next_fake_image = 0x110000;
+    g_next_fake_buffer = 0x180000;
     g_next_fake_memory = 0x210000;
     g_fail_allocate_memory.store(0);
     g_fail_bind_image_memory.store(0);
     g_hold_completions.store(false);
+}
+
+VkResult VKAPI_CALL fake_create_buffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
+    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(g_next_fake_buffer++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_buffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+
+void VKAPI_CALL fake_get_buffer_memory_requirements(VkDevice, VkBuffer, VkMemoryRequirements* out) {
+    if (!out) { return; }
+    out->size = 0x1000;
+    out->alignment = 0x1000;
+    out->memoryTypeBits = 0xffu;
 }
 
 VkResult VKAPI_CALL fake_create_image(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*,
@@ -414,6 +432,23 @@ std::vector<FakeCreatedImage> fake_created_images_copy() {
     return g_created_images;
 }
 
+bool fake_image_destroyed(VkImage image);
+
+size_t fake_image_count(uint32_t width, uint32_t height) {
+    const auto images = fake_created_images_copy();
+    return static_cast<size_t>(std::count_if(images.begin(), images.end(), [&](const FakeCreatedImage& image) {
+        return image.width == width && image.height == height;
+    }));
+}
+
+VkImage fake_find_image(uint32_t width, uint32_t height) {
+    const auto images = fake_created_images_copy();
+    const auto it = std::find_if(images.begin(), images.end(), [&](const FakeCreatedImage& image) {
+        return image.width == width && image.height == height;
+    });
+    return it == images.end() ? VK_NULL_HANDLE : it->image;
+}
+
 std::vector<FakeAllocation> fake_allocations_copy() {
     std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
     return g_allocations;
@@ -437,11 +472,6 @@ bool fake_image_destroyed(VkImage image) {
     return std::find(g_destroyed_images.begin(), g_destroyed_images.end(), image) != g_destroyed_images.end();
 }
 
-size_t fake_destroyed_count() {
-    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
-    return g_destroyed_images.size();
-}
-
 size_t fake_freed_count() {
     std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
     return g_freed_memories.size();
@@ -452,7 +482,8 @@ bool fake_memory_freed(VkDeviceMemory memory) {
     return std::find(g_freed_memories.begin(), g_freed_memories.end(), memory) != g_freed_memories.end();
 }
 
-asagiri* create_instance(LogState& state) {
+asagiri* create_instance(LogState& state, uint32_t device_memory_type = kTestDeviceMemoryType,
+                         asagiri_result expected = ASAGIRI_RESULT_OK) {
     asagiri_create_info info{};
     info.size = sizeof(info);
     info.version = ASAGIRI_INTERFACE_VERSION;
@@ -461,7 +492,7 @@ asagiri* create_instance(LogState& state) {
     info.queue_family_index = 0;
     info.host_memory_type_index = 0;
     info.host_memory_coherent = 1;
-    info.device_memory_type_index = kTestDeviceMemoryType;
+    info.device_memory_type_index = device_memory_type;
     info.settings.size = sizeof(info.settings);
     info.settings.version = ASAGIRI_INTERFACE_VERSION;
     info.settings.flags = 0;
@@ -480,8 +511,8 @@ asagiri* create_instance(LogState& state) {
     info.callbacks.range_gpu_written = dummy_range_gpu_written;
     info.user_data = &state;
     asagiri* instance = nullptr;
-    expect_result("create(valid)", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
-    expect_true("create(valid) sets instance", instance != nullptr);
+    expect_result("create(valid)", asagiri_create(&info, &instance), expected);
+    expect_true("create result sets expected instance", (instance != nullptr) == (expected == ASAGIRI_RESULT_OK));
     return instance;
 }
 
@@ -602,6 +633,7 @@ void set_texture_desc(LogState& state, uint64_t address, uint32_t generation, ui
     state.texture_desc.address = address;
     state.texture_desc.pool_generation = generation;
     state.texture_desc.format = format;
+    state.texture_desc.target = 1;
     state.texture_desc.width = width;
     state.texture_desc.height = height;
     state.texture_desc.levels = 1;
@@ -660,7 +692,7 @@ void test_bind_target_and_effect_point() {
     expect_true("acquire returns width", bound.width == 1280u);
     expect_true("acquire returns height", bound.height == 720u);
     expect_true("acquire returns undefined layout", bound.layout == VK_IMAGE_LAYOUT_UNDEFINED);
-    bound.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bound.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     expect_result("release bound scene_color", asagiri_target_release(instance, &bound), ASAGIRI_RESULT_OK);
 
     constexpr asagiri_vulkan_handle kMockImage = 0x11110001;
@@ -711,10 +743,10 @@ void test_bind_target_and_effect_point() {
     expect_result("acquire scene_color after rebind", asagiri_target_acquire(instance, &acquired), ASAGIRI_RESULT_OK);
     expect_true("acquire returns cached image", created_image != 0 && acquired.image == created_image);
     expect_true("acquire returns semaphore 0", acquired.semaphore == 0);
-    expect_true("acquire returns undefined layout", acquired.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    expect_true("acquire returns imported layout", acquired.layout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     expect_true("acquire returns width", acquired.width == 1280);
     expect_true("acquire returns height", acquired.height == 720);
-    acquired.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    acquired.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     expect_result("release scene_color after rebind", asagiri_target_release(instance, &acquired), ASAGIRI_RESULT_OK);
 
     const int warnings_before = state.warning_count();
@@ -1092,23 +1124,30 @@ void test_production_image_creation() {
     expect_true("bind present done arrives", state.wait_for_done(71));
 
     const std::vector<FakeCreatedImage> created = fake_created_images_copy();
-    expect_true("one target image created", created.size() == 1);
-    VkImage expected_image = VK_NULL_HANDLE;
-    if (!created.empty()) {
-        expected_image = created[0].image;
-        expect_true("image is 2D", created[0].image_type == VK_IMAGE_TYPE_2D);
-        expect_true("image tiling is optimal", created[0].tiling == VK_IMAGE_TILING_OPTIMAL);
-        expect_true("image format is RGBA8 UNORM", created[0].format == VK_FORMAT_R8G8B8A8_UNORM);
-        expect_true("image extent matches texture", created[0].width == 640u && created[0].height == 360u);
+    expect_true("one target image created", fake_image_count(640, 360) == 1);
+    VkImage expected_image = fake_find_image(640, 360);
+    if (expected_image != VK_NULL_HANDLE) {
+        const auto found = std::find_if(created.begin(), created.end(), [expected_image](const auto& image) {
+            return image.image == expected_image;
+        });
+        expect_true("image is 2D", found != created.end() && found->image_type == VK_IMAGE_TYPE_2D);
+        expect_true("image tiling is optimal", found != created.end() && found->tiling == VK_IMAGE_TILING_OPTIMAL);
+        expect_true("image format is RGBA8 UNORM", found != created.end() && found->format == VK_FORMAT_R8G8B8A8_UNORM);
+        expect_true("image extent matches texture", found != created.end() && found->width == 640u && found->height == 360u);
         const VkImageUsageFlags expected_usage =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
-        expect_true("image color usage bits", created[0].usage == expected_usage);
+        expect_true("image color usage bits", found != created.end() && found->usage == expected_usage);
     }
     const std::vector<FakeAllocation> allocations = fake_allocations_copy();
-    expect_true("one image memory allocation", allocations.size() == 1);
+    expect_true("one target image memory allocation", allocations.size() >= 1);
     if (!allocations.empty()) {
-        expect_true("allocation uses device memory type", allocations[0].memory_type_index == kTestDeviceMemoryType);
+        const auto expected_memory = fake_memory_for_image(expected_image);
+        const auto found = std::find_if(allocations.begin(), allocations.end(), [expected_memory](const auto& a) {
+            return a.memory == expected_memory;
+        });
+        expect_true("allocation uses device memory type",
+                    found != allocations.end() && found->memory_type_index == kTestDeviceMemoryType);
     }
 
     asagiri_target target = make_target(ASAGIRI_TARGET_PRESENT);
@@ -1144,7 +1183,9 @@ void test_image_creation_failure_cleanup() {
                   submit_command_list(instance, list, 72, 0x55550072), ASAGIRI_RESULT_OK);
     expect_true("allocate failure submission done arrives", state.wait_for_done(72));
     expect_true("allocate failure logs one error", state.error_count() == errors_before_allocate + 1);
-    expect_true("allocate failure destroys partial image", fake_destroyed_count() == 1);
+    const VkImage allocation_failed_image = fake_find_image(64, 64);
+    expect_true("allocate failure destroys partial image",
+                allocation_failed_image != VK_NULL_HANDLE && fake_image_destroyed(allocation_failed_image));
     expect_true("allocate failure frees no memory", fake_freed_count() == 0);
     asagiri_target refused_allocate = make_target(ASAGIRI_TARGET_SCENE_COLOR);
     expect_result("acquire after allocate failure", asagiri_target_acquire(instance, &refused_allocate),
@@ -1154,13 +1195,16 @@ void test_image_creation_failure_cleanup() {
                     refused_allocate.width == 0 && refused_allocate.height == 0);
 
     const int errors_before_bind = state.error_count();
+    const size_t freed_before_bind = fake_freed_count();
     g_fail_bind_image_memory.store(1);
     expect_result("submit bind with bind failure", submit_command_list(instance, list, 73, 0x55550073),
                   ASAGIRI_RESULT_OK);
     expect_true("bind failure submission done arrives", state.wait_for_done(73));
     expect_true("bind failure logs one error", state.error_count() == errors_before_bind + 1);
-    expect_true("bind failure destroys partial image", fake_destroyed_count() == 2);
-    expect_true("bind failure frees partial memory", fake_freed_count() == 1);
+    const VkImage bind_failed_image = fake_find_image(64, 64);
+    expect_true("bind failure destroys partial image",
+                bind_failed_image != VK_NULL_HANDLE && fake_image_destroyed(bind_failed_image));
+    expect_true("bind failure keeps pooled allocation for safe reuse", fake_freed_count() == freed_before_bind);
     asagiri_target refused_bind = make_target(ASAGIRI_TARGET_SCENE_COLOR);
     expect_result("acquire after bind failure", asagiri_target_acquire(instance, &refused_bind),
                   ASAGIRI_RESULT_UNSUPPORTED);
@@ -1219,15 +1263,14 @@ void test_retire_time_image_recycling() {
     expect_true("completion probe 1 done", state.wait_for_done(83));
     expect_true("old image kept while target is acquired", !fake_image_destroyed(old_image));
 
-    old_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    old_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     expect_result("release old acquired target", asagiri_target_release(instance, &old_target), ASAGIRI_RESULT_OK);
     expect_true("old image kept until next submission", !fake_image_destroyed(old_image));
 
     expect_result("submit completion probe 2", submit_command_list(instance, empty_list, 84, 0x55550084),
                   ASAGIRI_RESULT_OK);
     expect_true("completion probe 2 done", state.wait_for_done(84));
-    expect_true("old image destroyed on next submission", fake_image_destroyed(old_image));
-    expect_true("old memory freed on next submission", fake_memory_freed(old_memory));
+    expect_true("old cache image remains valid after target rebind", !fake_image_destroyed(old_image));
 
     asagiri_target new_target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
     expect_result("acquire rebound scene_color", asagiri_target_acquire(instance, &new_target), ASAGIRI_RESULT_OK);
@@ -1236,12 +1279,13 @@ void test_retire_time_image_recycling() {
     const VkImage new_image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(new_target.image));
     const VkDeviceMemory new_memory = fake_memory_for_image(new_image);
     expect_true("rebound image is not destroyed yet", !fake_image_destroyed(new_image));
-    new_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    new_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     expect_result("release rebound scene_color", asagiri_target_release(instance, &new_target), ASAGIRI_RESULT_OK);
     expect_result("destroy recycle instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
     expect_true("rebound image destroyed at destroy", fake_image_destroyed(new_image));
-    expect_true("rebound memory freed at destroy",
-                new_memory != VK_NULL_HANDLE && fake_memory_freed(new_memory));
+    expect_true("rebound memory freed at destroy", new_memory != VK_NULL_HANDLE && fake_memory_freed(new_memory));
+    expect_true("old cache image destroyed at destroy", fake_image_destroyed(old_image));
+    expect_true("old cache image memory freed at destroy", old_memory != VK_NULL_HANDLE && fake_memory_freed(old_memory));
 }
 
 void test_retire_waits_for_token_completion() {
@@ -1266,7 +1310,7 @@ void test_retire_waits_for_token_completion() {
     const VkDeviceMemory old_memory = fake_memory_for_image(old_image);
     expect_true("token gate first scene_color image exists",
                 old_image_handle != 0 && old_memory != VK_NULL_HANDLE);
-    old_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    old_target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     expect_result("token gate release old acquired target", asagiri_target_release(instance, &old_target),
                   ASAGIRI_RESULT_OK);
 
@@ -1304,9 +1348,10 @@ void test_retire_waits_for_token_completion() {
     expect_result("token gate submit completion probe", submit_command_list(instance, empty_list, 84, 0x55550084),
                   ASAGIRI_RESULT_OK);
     expect_true("token gate completion probe done arrives", state.wait_for_done(84));
-    expect_true("old image destroyed after its token completed", fake_image_destroyed(old_image));
-    expect_true("old memory freed after its token completed", fake_memory_freed(old_memory));
+    expect_true("old cache image remains valid after token completion", !fake_image_destroyed(old_image));
     expect_result("destroy token gate instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("old image destroyed at backend shutdown", fake_image_destroyed(old_image));
+    expect_true("old memory freed at backend shutdown", fake_memory_freed(old_memory));
 }
 
 void test_layout_barrier_recorded() {
@@ -1352,6 +1397,123 @@ void test_layout_barrier_recorded() {
     expect_result("destroy barrier instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_shared_target_image_and_removal() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0xa0000, 22, 0x25, 320, 180, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload("scene_color", 0xa0000, 22));
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload("shadow_color", 0xa0000, 22));
+    append_synthetic_entry(list, kOpEffectPoint, make_effect_point_payload("post_lit_ao"));
+    expect_result("bind shared target aliases", submit_command_list(instance, list, 104, 0x55550104),
+                  ASAGIRI_RESULT_OK);
+    expect_true("shared target submission done", state.wait_for_done(104));
+    const auto effects = state.effects_copy();
+    expect_true("shared target effect has two aliases", !effects.empty() && effects.back().target_count == 2);
+    asagiri_vulkan_handle shared_image = 0;
+    if (!effects.empty() && effects.back().target_count == 2) {
+        shared_image = effects.back().images[0];
+        expect_true("both target names use the same texture-cache image",
+                    shared_image != 0 && effects.back().images[1] == shared_image);
+    }
+    expect_true("one Vulkan image allocated for aliased target", fake_image_count(320, 180) == 1);
+
+    asagiri_target first = make_target("scene_color");
+    asagiri_target second = make_target("shadow_color");
+    expect_result("acquire first alias", asagiri_target_acquire(instance, &first), ASAGIRI_RESULT_OK);
+    expect_result("acquire second alias", asagiri_target_acquire(instance, &second), ASAGIRI_RESULT_OK);
+    expect_true("both acquired aliases retain one image", first.image == shared_image && second.image == shared_image);
+    const VkImage image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(shared_image));
+    const VkDeviceMemory memory = fake_memory_for_image(image);
+    asagiri_object_event removed{sizeof(removed), ASAGIRI_INTERFACE_VERSION, ASAGIRI_OBJECT_TEXTURE, 0xa0000, 22};
+    expect_result("remove shared acquired texture", asagiri_object_removed(instance, &removed), ASAGIRI_RESULT_OK);
+    expect_true("shared image remains live while aliases are acquired", !fake_image_destroyed(image));
+    first.layout = second.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    expect_result("release first removed alias", asagiri_target_release(instance, &first), ASAGIRI_RESULT_OK);
+    expect_result("release second removed alias", asagiri_target_release(instance, &second), ASAGIRI_RESULT_OK);
+    std::vector<uint8_t> empty;
+    expect_result("submit after shared target removal", submit_command_list(instance, empty, 105, 0x55550105),
+                  ASAGIRI_RESULT_OK);
+    expect_true("shared target removal submission done", state.wait_for_done(105));
+    asagiri_target refused_first = make_target("scene_color");
+    asagiri_target refused_second = make_target("shadow_color");
+    expect_result("removed first alias cannot be reacquired", asagiri_target_acquire(instance, &refused_first),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_result("removed second alias cannot be reacquired", asagiri_target_acquire(instance, &refused_second),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_result("destroy shared target instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("shared image retired after invalidation and release", fake_image_destroyed(image));
+    expect_true("shared image memory retired", memory != VK_NULL_HANDLE && fake_memory_freed(memory));
+}
+
+void test_depth_layout_continuity_and_target_lifetime() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x90000, 21, 0x34, 256, 128, 1);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_DEPTH, 0x90000, 21));
+    expect_result("depth target first transition",
+                  submit_command_list_target(instance, list, 101, 0x55550101, ASAGIRI_TARGET_SCENE_DEPTH,
+                                             VK_IMAGE_LAYOUT_UNDEFINED,
+                                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                  ASAGIRI_RESULT_OK);
+    expect_true("depth first submission done", state.wait_for_done(101));
+    expect_result("depth target second transition",
+                  submit_command_list_target(instance, list, 102, 0x55550102, ASAGIRI_TARGET_SCENE_DEPTH,
+                                             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL),
+                  ASAGIRI_RESULT_OK);
+    expect_true("depth second submission done", state.wait_for_done(102));
+
+    const auto barriers = fake_barrier_records_copy();
+    expect_true("depth transitions recorded twice", barriers.size() == 2);
+    if (barriers.size() == 2) {
+        expect_true("depth aspect used for first transition",
+                    (barriers[0].barrier.subresourceRange.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                        !(barriers[0].barrier.subresourceRange.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT));
+        expect_true("second transition starts at first exit layout",
+                    barriers[1].barrier.oldLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        expect_true("both transitions use one image", barriers[0].barrier.image == barriers[1].barrier.image);
+    }
+
+    asagiri_target acquired = make_target(ASAGIRI_TARGET_SCENE_DEPTH);
+    expect_result("acquire depth image before removal", asagiri_target_acquire(instance, &acquired),
+                  ASAGIRI_RESULT_OK);
+    const VkImage image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(acquired.image));
+    const VkDeviceMemory memory = fake_memory_for_image(image);
+    asagiri_object_event removed{sizeof(removed), ASAGIRI_INTERFACE_VERSION, ASAGIRI_OBJECT_TEXTURE, 0x90000, 21};
+    expect_result("remove acquired target texture", asagiri_object_removed(instance, &removed), ASAGIRI_RESULT_OK);
+    expect_true("removed target remains alive while acquired", !fake_image_destroyed(image));
+    acquired.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    expect_result("release acquired removed target", asagiri_target_release(instance, &acquired), ASAGIRI_RESULT_OK);
+    std::vector<uint8_t> empty;
+    expect_result("drain target removal invalidation", submit_command_list(instance, empty, 103, 0x55550103),
+                  ASAGIRI_RESULT_OK);
+    expect_true("target removal drain done", state.wait_for_done(103));
+    asagiri_target refused = make_target(ASAGIRI_TARGET_SCENE_DEPTH);
+    expect_result("removed target cannot be reacquired", asagiri_target_acquire(instance, &refused),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_result("destroy depth target instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("removed target image retired", fake_image_destroyed(image));
+    expect_true("removed target memory retired", memory != VK_NULL_HANDLE && fake_memory_freed(memory));
+}
+
+void test_invalid_device_memory_type() {
+    reset_fake_vk();
+    LogState state;
+    asagiri* instance = create_instance(state, VK_MAX_MEMORY_TYPES, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    expect_true("invalid device memory index does not create instance", instance == nullptr);
+}
+
 } // namespace
 
 VulkanLoader::~VulkanLoader() {}
@@ -1370,6 +1532,9 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
     beginCommandBuffer = fake_begin_command_buffer;
     endCommandBuffer = fake_end_command_buffer;
     waitForFences = fake_wait_for_fences;
+    createBuffer = fake_create_buffer;
+    destroyBuffer = fake_destroy_buffer;
+    getBufferMemoryRequirements = fake_get_buffer_memory_requirements;
     createImage = fake_create_image;
     destroyImage = fake_destroy_image;
     getImageMemoryRequirements = fake_get_image_memory_requirements;
@@ -1394,5 +1559,8 @@ int main() {
     test_retire_time_image_recycling();
     test_retire_waits_for_token_completion();
     test_layout_barrier_recorded();
+    test_depth_layout_continuity_and_target_lifetime();
+    test_shared_target_image_and_removal();
+    test_invalid_device_memory_type();
     return failures == 0 ? 0 : 1;
 }

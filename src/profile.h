@@ -31,6 +31,10 @@ struct Profile {
     Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
     Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
     Counter bind_runs{}, run_binds{}, bind_state{}, bind_program{}, bind_tex{}, bind_vertex{};
+    Counter tex_run_count{}, tex_run_ops{}, tex_run_max{};
+    Counter w24_first_use{}, w24_uid_collision{}, w24_serial_mismatch{}, w24_cb2_reject{}, w24_write_reject{}, w24_other_reject{};
+    Counter w24_cb2_ubo{}, w24_cb2_handle{}, w24_cb2_changed{};
+    Counter w24_write_ubo_rev{}, w24_write_page_overlap{}, w24_write_ssbo_host_tex{};
     Counter lsh_miss_uid{}, lsh_miss_write{}, lsh_miss_cb2{}, lsh_miss_dyn{}, lsh_miss_other{};
     Counter prep_ops{}, prep_expanded{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
@@ -54,6 +58,7 @@ struct Profile {
     alignas(64) Clock::time_point start = Clock::now();
     uint64_t start_fast = fast_now();
     uint64_t frames = 0;
+    bool w24_diag = false;
     // Only the completion thread formats reports. Keep the growing diagnostic
     // line off its Win64 stack, allocated only when profiling is enabled.
     char line[4096];
@@ -88,6 +93,13 @@ struct Profile {
 
     static bool enabled(const char* value) { return value && std::string_view(value) == "1"; }
 
+    static bool strict_switch(const char* name) {
+        if (enabled(std::getenv(name))) { return true; }
+        std::string prefixed = "SNX_ARCEUS_";
+        prefixed += name;
+        return enabled(std::getenv(prefixed.c_str()));
+    }
+
     static bool enabled_from_env() {
         return enabled(std::getenv("ASAGIRI_PROFILE")) || enabled(std::getenv("SNX_ARCEUS_ASAGIRI_PROFILE"));
     }
@@ -111,6 +123,24 @@ struct Profile {
         const auto self_us = std::max(0.0, prep_us - ubo_us - ssbo_us - texture_us);
         const auto total_us = average(prep_total) / 1000, decode_us = micros(decode), buffer_us = micros(buffer_stage);
         const auto validate_us = micros(prep_validate);
+        const auto bind_runs_v = average(bind_runs), run_binds_v = average(run_binds);
+        const auto bind_state_v = average(bind_state), bind_program_v = average(bind_program);
+        const auto bind_tex_v = average(bind_tex), bind_vertex_v = average(bind_vertex);
+        const auto tex_runs_v = average(tex_run_count), tex_run_ops_v = average(tex_run_ops);
+        const auto tex_run_max_v = static_cast<double>(tex_run_max.exchange(0, std::memory_order_relaxed));
+        const auto lsh_uid_v = average(lsh_miss_uid), lsh_write_v = average(lsh_miss_write);
+        const auto lsh_cb2_v = average(lsh_miss_cb2), lsh_dyn_v = average(lsh_miss_dyn);
+        const auto lsh_other_v = average(lsh_miss_other);
+        const auto first_v = average(w24_first_use), uid_collision_v = average(w24_uid_collision);
+        const auto serial_v = average(w24_serial_mismatch), cb2_v = average(w24_cb2_reject);
+        const auto write_v = average(w24_write_reject), other_reject_v = average(w24_other_reject);
+        const auto cb2_ubo_v = average(w24_cb2_ubo), cb2_handle_v = average(w24_cb2_handle);
+        const auto cb2_changed_v = average(w24_cb2_changed);
+        const auto write_ubo_v = average(w24_write_ubo_rev);
+        const auto write_overlap_v = average(w24_write_page_overlap), write_ssbo_v = average(w24_write_ssbo_host_tex);
+        const auto prep_state_v = micros(prep_state), prep_write_v = micros(prep_write), prep_draw_v = micros(prep_draw);
+        const auto rec_access_v = micros(rec_access), rec_sets_v = micros(rec_sets), rec_pipe_v = micros(rec_pipe_draw);
+        const auto frame_count = frames;
         // Texel buffers bypass the UBO/SSBO wrappers. Subtract the exact
         // buffer time nested in prepare_stage, including these other bindings.
         const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
@@ -151,12 +181,12 @@ struct Profile {
                       ubo_us, average(memo_ineligible), ssbo_us, micros(hash_wait), self_us,
                       micros(stage_hit), micros(stage_miss), micros(stage_handle), micros(stage_indexed),
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
-                      micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
+                      micros(rec_upload), rec_access_v, rec_sets_v, rec_pipe_v,
                       micros(rec_ops), micros(rec_targets), micros(rec_shader),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
                       average(miss_other), average(dyn_back_range), average(dyn_back_pad), average(dyn_back_dev),
                       average(dyn_back_base), average(dyn_back_slab), average(dyn_back_evict),
-                      micros(prep_state), micros(prep_write), micros(prep_draw),
+                      prep_state_v, prep_write_v, prep_draw_v,
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears), average(padded_upload_bytes) / 1024,
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),
@@ -166,13 +196,33 @@ struct Profile {
                       micros(fin_subpage_copy), average(padded_unaligned), average(padded_short),
                       average(digest_absent), average(digest_changed), average(digest_forced), average(prep_ops),
                       average(prep_expanded),
-                      average(bind_runs), average(run_binds), average(bind_state), average(bind_program), average(bind_tex), average(bind_vertex),
-                      average(lsh_miss_uid), average(lsh_miss_write), average(lsh_miss_cb2), average(lsh_miss_dyn),
-                      average(lsh_miss_other));
+                      bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v, bind_vertex_v,
+                      lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v, lsh_other_v);
+        log(user, ASAGIRI_LOG_INFO, line);
+        if (w24_diag) {
+            std::snprintf(line, sizeof(line),
+                          "ASAGIRI_W24_DIAG frames=%llu lsh_uid=%.1f lsh_write=%.1f lsh_cb2=%.1f "
+                          "lsh_dyn=%.1f lsh_other=%.1f bind_runs=%.1f run_binds=%.1f "
+                          "bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
+                          "tex_runs=%.1f tex_run_ops=%.1f tex_run_max=%.1f "
+                          "first=%.1f uid_collision=%.1f serial=%.1f cb2=%.1f write=%.1f other=%.1f "
+                          "cb2_ubo=%.1f cb2_handle=%.1f cb2_changed=%.1f "
+                          "write_ubo_rev=%.1f write_page_overlap=%.1f write_ssbo_host_tex=%.1f "
+                          "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
+                          "rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f",
+                          static_cast<unsigned long long>(frame_count), lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v,
+                          lsh_other_v, bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v,
+                          bind_vertex_v, tex_runs_v, tex_run_ops_v, tex_run_max_v,
+                          first_v, uid_collision_v, serial_v, cb2_v, write_v, other_reject_v,
+                          cb2_ubo_v, cb2_handle_v, cb2_changed_v,
+                          write_ubo_v, write_overlap_v, write_ssbo_v,
+                          prep_state_v, prep_write_v, prep_draw_v,
+                          rec_access_v, rec_sets_v, rec_pipe_v);
+            log(user, ASAGIRI_LOG_INFO, line);
+        }
         frames = 0;
         start = now;
         start_fast = now_fast;
-        log(user, ASAGIRI_LOG_INFO, line);
     }
 };
 

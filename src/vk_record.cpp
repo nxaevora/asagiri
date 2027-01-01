@@ -306,8 +306,9 @@ void store_buffer_binding(const VkRecordContext& context, BindingTable& table, c
     entry.resolved = op.resolved;
     entry.has_native = op.has_native;
     if (context.host_overrides != nullptr) {
-        const HostBufferOverride* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot);
-        if (override_entry != nullptr) {
+        if (const auto* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot)) {
+            entry.host_data = override_entry->bytes.empty() ? nullptr : override_entry->bytes.data();
+            entry.host_size = override_entry->size;
             if (override_entry->size != op.size && context.log != nullptr) {
                 const std::string message = "record_command_list: buffer binding stage " +
                                             std::to_string(op.stage) + " slot " + std::to_string(op.slot) +
@@ -315,8 +316,6 @@ void store_buffer_binding(const VkRecordContext& context, BindingTable& table, c
                                             std::to_string(override_entry->size);
                 context.log(context.log_user_data, message.c_str());
             }
-            entry.host_data = override_entry->bytes.empty() ? nullptr : override_entry->bytes.data();
-            entry.host_size = override_entry->size;
         }
     }
     for (BufferBinding& existing : table.extra_buffers) {

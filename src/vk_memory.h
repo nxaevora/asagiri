@@ -31,7 +31,8 @@ public:
     static constexpr VkDeviceSize kDedicatedThreshold = kSlabBytes / 2;
 
     ~DeviceMemoryAllocator() { shutdown(); }
-    void init(VkDevice device, const VulkanLoader* loader, uint32_t host_type_index, bool host_coherent);
+    void init(VkDevice device, const VulkanLoader* loader, uint32_t host_type_index, bool host_coherent,
+              uint32_t device_type_index = UINT32_MAX);
     void shutdown();
 
     // Call before choosing the first depth image format. Device allocations also probe on first use.
@@ -72,6 +73,7 @@ private:
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
     uint32_t host_type_index_ = 0;
+    uint32_t requested_device_type_index_ = UINT32_MAX;
     bool host_coherent_ = true;
 
     mutable std::mutex mutex_;
