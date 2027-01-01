@@ -85,7 +85,15 @@ struct SubmissionPoolSlot {
 using asagiri_res::Profile;
 using asagiri_res::ProfileTimer;
 
+
 struct asagiri {
+    struct Wave24Config {
+        bool cb2 = false;
+        bool writes = false;
+        bool tex_run = false;
+        bool pipe = false;
+        bool diag = false;
+    } w24;
     std::unique_ptr<Profile> profile;
     std::mutex stream_pool_mutex;
     asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
@@ -1374,6 +1382,11 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
 
     try {
         if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
+        instance->w24.cb2 = Profile::strict_switch("ASAGIRI_W24_CB2");
+        instance->w24.writes = Profile::strict_switch("ASAGIRI_W24_WRITES");
+        instance->w24.tex_run = Profile::strict_switch("ASAGIRI_W24_TEX_RUN");
+        instance->w24.pipe = Profile::strict_switch("ASAGIRI_W24_PIPE");
+        instance->w24.diag = Profile::strict_switch("ASAGIRI_W24_DIAG") && instance->profile != nullptr;
         instance->backend.init(instance->device, instance->loader, *info, instance->objects);
     } catch (const std::bad_alloc&) {
         delete instance;

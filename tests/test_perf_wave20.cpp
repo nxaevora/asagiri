@@ -186,8 +186,20 @@ void stage_writes() {
 int main() {
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
+    _putenv_s("ASAGIRI_W24_DIAG", "true");
+    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
+    _putenv_s("ASAGIRI_W24_DIAG", "0");
+    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
+    _putenv_s("ASAGIRI_W24_DIAG", "1");
+    CHECK(Profile::strict_switch("ASAGIRI_W24_DIAG"));
 #else
     setenv("ASAGIRI_PROFILE", "1", 1);
+    setenv("ASAGIRI_W24_DIAG", "true", 1);
+    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
+    setenv("ASAGIRI_W24_DIAG", "0", 1);
+    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
+    setenv("ASAGIRI_W24_DIAG", "1", 1);
+    CHECK(Profile::strict_switch("ASAGIRI_W24_DIAG"));
 #endif
     stamps();
     hash_fixture::run();

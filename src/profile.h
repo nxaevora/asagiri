@@ -88,6 +88,8 @@ struct Profile {
 
     static bool enabled(const char* value) { return value && std::string_view(value) == "1"; }
 
+    static bool strict_switch(const char* name) { return enabled(std::getenv(name)); }
+
     static bool enabled_from_env() {
         return enabled(std::getenv("ASAGIRI_PROFILE")) || enabled(std::getenv("SNX_ARCEUS_ASAGIRI_PROFILE"));
     }
