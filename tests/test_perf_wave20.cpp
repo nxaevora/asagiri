@@ -130,7 +130,9 @@ void dense_binds(Fixture& f) {
     profile->w24_cb2_handle = 3;
     profile->w24_cb2_changed = 4;
     profile->w24_write_reject = 6;
-    profile->w24_write_ubo_rev = 2;
+    profile->w24_write_ubo_rev = 4;
+    profile->w24_global_ssbo_rev = profile->w24_device_inputs_ineligible = 1;
+    profile->w24_ubo_binding_changed = profile->w24_page_stamp_failed = 1;
     profile->w24_write_page_overlap = 2;
     profile->w24_write_ssbo_host_tex = 1;
     profile->tex_run_count = 7;
@@ -154,7 +156,8 @@ void dense_binds(Fixture& f) {
           line.find("rec_pipe_draw_us=340.0") != std::string::npos &&
           line.find("lsh_cb2=") != std::string::npos && line.find("bind_tex=") != std::string::npos &&
           line.find("first=4.0") != std::string::npos && line.find("cb2_ubo=2.0") != std::string::npos &&
-          line.find("cb2_handle=3.0") != std::string::npos && line.find("write_ubo_rev=2.0") != std::string::npos &&
+          line.find("cb2_handle=3.0") != std::string::npos && line.find("write_ubo_rev=4.0") != std::string::npos &&
+          line.find("global_ssbo_rev=1.0 device_inputs_ineligible=1.0 ubo_binding_changed=1.0 page_stamp_failed=1.0") != std::string::npos &&
           line.find("tex_run_max=6.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=") != std::string::npos);
     auto once = [&](std::string_view key) {
@@ -529,7 +532,7 @@ void stage_writes(bool writes) {
 }
 
 enum class Cb2Change { Unrelated, Primary, Auxiliary, RawUbo, BindImage, TextureGeneration, Eviction,
-                       Rebind, Moved, Padded, Repeat, Lost, StalePage, Large, TextureWrite, StaleMemo, Random };
+                       Rebind, Moved, Padded, GlobalSsbo, Repeat, Lost, StalePage, Large, TextureWrite, StaleMemo, Random };
 
 using StageTrace = std::vector<std::pair<uint64_t, uint64_t>>;
 struct Cb2Outcome {
@@ -601,6 +604,7 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false, bool 
     state.bindings.ubo_mask[1] = 1;
     state.bindings.ubo[1][0] = {kUniform, change == Cb2Change::Padded ? 8u : 16u};
     Profile profile;
+    profile.w24_diag = change != Cb2Change::Random;
     batch.plan.profile = &profile;
     backend.begin_prepare(batch);
     std::string error;
@@ -641,6 +645,9 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false, bool 
         }
         break;
     }
+    case Cb2Change::GlobalSsbo:
+        ++batch.ssbo_bind_rev;
+        [[fallthrough]];
     case Cb2Change::Rebind:
     case Cb2Change::Moved:
     case Cb2Change::Padded:
@@ -656,7 +663,10 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false, bool 
     case Cb2Change::StalePage:
         write(change == Cb2Change::Lost ? kUniform : kUniform + 4096);
         write(kUniform + 4096);
-        if (change == Cb2Change::StalePage) { ++batch.plan.page_write_epoch_[kUniform >> 16]; }
+        if (change == Cb2Change::StalePage) {
+            ++state.bindings.ubo_rev[1];
+            ++batch.plan.page_write_epoch_[kUniform >> 16];
+        }
         break;
     case Cb2Change::Large: write(0xd00000, 65 * 65536); break;
     case Cb2Change::TextureWrite: ++state.bindings.ubo_rev[1]; write(kTexture); break;
@@ -696,6 +706,25 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false, bool 
     }
     const bool ok = issue();
     const auto& latest = batch.last_stage_hit[1].lookup(captured->uid);
+    CHECK(batch.w24_global_ssbo_rev + batch.w24_device_inputs_ineligible + batch.w24_ubo_binding_changed +
+          batch.w24_page_stamp_failed == batch.w24_write_ubo_rev);
+    if (!profile.w24_diag) { CHECK(!batch.w24_write_ubo_rev); }
+    if (enabled && writes) {
+        if (change == Cb2Change::GlobalSsbo) { CHECK(batch.w24_global_ssbo_rev == 1); }
+        if (change == Cb2Change::Moved) { CHECK(batch.w24_ubo_binding_changed == 1); }
+        if (change == Cb2Change::Padded) { CHECK(batch.w24_device_inputs_ineligible == 1); }
+        if (change == Cb2Change::StalePage) { CHECK(batch.w24_page_stamp_failed == 1); }
+        if (change == Cb2Change::Rebind) {
+            CHECK(latest.ubo_rev == state.bindings.ubo_rev[1] && latest.cb2_rev == state.bindings.cb2_rev[1]);
+            CHECK(latest.sequence == batch.plan.write_stamp_gen_ && latest.unchanged(batch.plan));
+        }
+        if (change == Cb2Change::Repeat) { CHECK(latest.unchanged(batch.plan)); }
+        batch.flush_profile_ticks();
+        CHECK(profile.w24_global_ssbo_rev == batch.w24_global_ssbo_rev &&
+              profile.w24_device_inputs_ineligible == batch.w24_device_inputs_ineligible &&
+              profile.w24_ubo_binding_changed == batch.w24_ubo_binding_changed &&
+              profile.w24_page_stamp_failed == batch.w24_page_stamp_failed);
+    }
     Cb2Outcome out{state, batch.prof_last_stage_hits - hits, batch.prof_lsh_miss_cb2 - cb2_misses,
                    batch.prof_lsh_miss_other - other_misses, latest.shader_uid, latest.cb2_valid, ok,
                    std::move(f.mappings), {}};
@@ -736,7 +765,7 @@ void cb2_exact() {
         CHECK(run(Cb2Change::Rebind).fast_hits == (flags == 3));
         CHECK(run(Cb2Change::Repeat).fast_hits == bool(flags & 2));
         if (flags == 3) {
-            for (auto change : {Cb2Change::Moved, Cb2Change::Padded, Cb2Change::Lost, Cb2Change::StalePage,
+            for (auto change : {Cb2Change::GlobalSsbo, Cb2Change::Moved, Cb2Change::Padded, Cb2Change::Lost, Cb2Change::StalePage,
                                 Cb2Change::Large, Cb2Change::TextureWrite, Cb2Change::StaleMemo}) {
                 const auto result = run(change);
                 CHECK(!result.fast_hits);
@@ -756,7 +785,11 @@ void cb2_exact() {
     prior.cb2_count = 1;
     prior.cb2_indices[0] = 8;
     prior.cb2_values[0] = 0x1234;
+    recycled.w24_global_ssbo_rev = recycled.w24_device_inputs_ineligible = 1;
+    recycled.w24_ubo_binding_changed = recycled.w24_page_stamp_failed = 1;
     recycled.reset();
+    CHECK(!recycled.w24_global_ssbo_rev && !recycled.w24_device_inputs_ineligible &&
+          !recycled.w24_ubo_binding_changed && !recycled.w24_page_stamp_failed);
     CHECK(!prior.write_serial && !prior.sequence);
     CHECK(!recycled.w24_writes && !recycled.w24_cb2 && !recycled.last_stage_hit[1].lookup(1).cb2_valid &&
           recycled.last_stage_hit[1].lookup(1).cb2_count == 0);

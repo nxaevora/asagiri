@@ -449,21 +449,29 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return seen == last.cb2_count;
     };
-    // write_inline appends one record per stamp, even for repeated writes.
-    // A stamp mismatch needs the complete suffix, including overwritten pages.
-    auto prove_writes = [&](const LastStageHit& last, const StageMemo& entry, bool pages_changed) {
-        const auto& plan = batch.plan;
-        if (!last.device_inputs ||
-            last.overflow || last.large_gen != plan.large_write_gen_ || plan.has_large_write ||
-            last.sequence != last.write_count || plan.write_stamp_gen_ != plan.writes.size() ||
-            last.write_count >= plan.writes.size() || entry.has_unaligned_ssbo || entry.static_dev_overflow ||
-            (meta.uses_tex && !meta.memo_tex_handles)) { return false; }
+    auto same_inputs = [&](const LastStageHit& last) {
         const auto constants = bank_span(1);
         if (last.constants.address != constants.address || last.constants.size != constants.size) { return false; }
         for (auto mask = meta.ubo_mask; mask; mask &= mask - 1) {
             const auto slot = std::countr_zero(mask);
             if (last.static_ubos[slot] != b.ubo[stage][slot] || !bank_span(slot + 3).valid()) { return false; }
         }
+        return true;
+    };
+    auto device_eligible = [&](const LastStageHit& last, const StageMemo& entry) {
+        return last.device_inputs && !entry.has_unaligned_ssbo && !entry.static_dev_overflow &&
+               (!meta.uses_tex || meta.memo_tex_handles);
+    };
+    // write_inline appends one record per stamp, even for repeated writes.
+    // A stamp mismatch needs the complete suffix, including overwritten pages.
+    bool refresh_epochs = false;
+    auto prove_writes = [&](const LastStageHit& last, const StageMemo& entry, bool pages_changed) {
+        const auto& plan = batch.plan;
+        if (!device_eligible(last, entry) ||
+            last.overflow || last.large_gen != plan.large_write_gen_ || plan.has_large_write ||
+            last.sequence != last.write_count || plan.write_stamp_gen_ != plan.writes.size() ||
+            last.write_count >= plan.writes.size() || !same_inputs(last)) { return false; }
+        const auto constants = last.constants;
         if (!pages_changed) { return true; }
         if (plan.writes.size() - last.write_count > 16) { return false; }
 
@@ -507,6 +515,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         for (unsigned i = 0; i < last.bucket_count; ++i) {
             if (expected[i] != plan.page_write_epoch_[last.buckets[i]]) { return false; }
         }
+        refresh_epochs = true;
         return true;
     };
     auto matches = [&](const LastStageHit& last) {
@@ -514,7 +523,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
             last.shader_uid != pass.shader->uid ||
             last.memo_index >= table.size()) {
-            diag_count(last.epoch == 0 ? batch.w24_first_use : batch.w24_uid_collision);
+            diag_count(last.epoch != batch.stage_memo_epoch ? batch.w24_first_use : batch.w24_uid_collision);
             return miss(batch.prof_lsh_miss_uid);
         }
         const auto& entry = table[last.memo_index];
@@ -557,8 +566,19 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
                  (!batch.w24_writes || !prove_writes(last, entry, !last.unchanged(batch.plan))))) {
                 diag_count(batch.w24_write_reject);
                 if (meta.ssbo_mask || entry.has_host_ubo) { diag_count(batch.w24_write_ssbo_host_tex); }
-                else if (last.ubo_rev != b.ubo_rev[stage]) { diag_count(batch.w24_write_ubo_rev); }
-                else if (!last.unchanged(batch.plan)) { diag_count(batch.w24_write_page_overlap); }
+                else if (last.ubo_rev != b.ubo_rev[stage]) {
+                    if (batch.plan.profile && batch.plan.profile->w24_diag) {
+                        ++batch.w24_write_ubo_rev;
+                        if (last.ssbo_bind_rev != batch.ssbo_bind_rev) { ++batch.w24_global_ssbo_rev; }
+                        else if (!batch.w24_writes || !device_eligible(last, entry)) {
+                            ++batch.w24_device_inputs_ineligible;
+                        } else if (last.overflow || last.large_gen != batch.plan.large_write_gen_ ||
+                                   batch.plan.has_large_write) {
+                            ++batch.w24_page_stamp_failed;
+                        } else if (!same_inputs(last)) { ++batch.w24_ubo_binding_changed; }
+                        else { ++batch.w24_page_stamp_failed; }
+                    }
+                } else if (!last.unchanged(batch.plan)) { diag_count(batch.w24_write_page_overlap); }
                 return miss(batch.prof_lsh_miss_write);
             }
             const auto& arena = entry.persist_ok ? persist_keys_ : transient_keys_;
@@ -680,30 +700,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             last.track(batch.plan, last.handle_ubos[i]);
         }
     };
-    auto remember = [&](const StageMemo& entry) {
-        auto& last = *snapshot;
+    auto remember_inputs = [&](LastStageHit& last, const StageMemo& entry) {
         for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
             const auto& raw = b.ubo[stage][meta.entries[meta.dyn_cb_entries[d]].source_bank - 3];
             last.regular_inputs[d] = pass.dyn_cb[d].valid() ? Span{raw.addr, raw.size} : Span{};
         }
-        last.epoch = batch.stage_memo_epoch;
-        last.memo_gen = persist_memo_gen_;
-        last.memo_index = uint32_t(&entry - persist_stage_memo_[stage].data());
-        last.memo_id = entry.id;
-        last.key_words = entry.key_words;
-        last.shader_uid = pass.shader->uid;
-        last.dynamic_mask = dynamic_mask;
-        last.bank0_key = bank0_key;
-        last.ssbo_key = ssbo_key;
-        last.ssbo_bind_rev = batch.ssbo_bind_rev;
-        last.write_count = batch.plan.writes.size();
-        last.cb2_rev = b.cb2_rev[stage];
-        last.pool_rev = b.pool_rev;
-        last.tex_gen = tex_gen;
-        last.ubo_rev = b.ubo_rev[stage];
         if (batch.w24_writes) {
-            last.write_serial = batch.plan.serial;
-            last.sequence = batch.plan.write_stamp_gen_;
             last.constants = bank_span(1);
             last.device_inputs = !pass.dyn_padded_mask && !entry.has_host_ubo && !meta.ssbo_mask;
             for (const auto& e : meta.entries) {
@@ -726,8 +728,32 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             last.handle_ubos[i] = bank_span(meta.memo_tex_banks[i].bank);
         }
         track_inputs(last);
+    };
+    auto remember = [&](const StageMemo& entry) {
+        auto& last = *snapshot;
+        last.epoch = batch.stage_memo_epoch;
+        last.memo_gen = persist_memo_gen_;
+        last.memo_index = uint32_t(&entry - persist_stage_memo_[stage].data());
+        last.memo_id = entry.id;
+        last.key_words = entry.key_words;
+        last.shader_uid = pass.shader->uid;
+        last.dynamic_mask = dynamic_mask;
+        last.bank0_key = bank0_key;
+        last.ssbo_key = ssbo_key;
+        last.ssbo_bind_rev = batch.ssbo_bind_rev;
+        last.write_count = batch.plan.writes.size();
+        last.cb2_rev = b.cb2_rev[stage];
+        last.pool_rev = b.pool_rev;
+        last.tex_gen = tex_gen;
+        last.ubo_rev = b.ubo_rev[stage];
+        if (batch.w24_writes) {
+            last.write_serial = batch.plan.serial;
+            last.sequence = batch.plan.write_stamp_gen_;
+        }
+        remember_inputs(last, entry);
+        if (!batch.w24_cb2) { return; }
         last.cb2_count = 0;
-        last.cb2_valid = batch.w24_cb2 && meta.memo_tex_handles && !meta.memo_tex_bank_overflow &&
+        last.cb2_valid = meta.memo_tex_handles && !meta.memo_tex_bank_overflow &&
                          !meta.uses_cb2_ubo && !meta.uses_bank2;
         auto save_cb2_word = [&](uint32_t bank, uint32_t index) {
             if (!last.cb2_valid || bank != 2) { return; }
@@ -771,6 +797,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             pass.static_dev_mask = entry.static_dev_mask;
             pass.static_dev_overflow = entry.static_dev_overflow;
             if (entry.persist_ok) { batch.max_persist_memo_id = std::max(batch.max_persist_memo_id, entry.id); }
+            return true;
+        };
+        auto finish_hit = [&] {
             if (batch.plan.profile) {
                 ++batch.prof_memo_hit;
                 batch.prof_stage_hit_ticks += timer.finish();
@@ -778,18 +807,30 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             return true;
         };
         if (candidate_hit && last.dynamic_mask == dynamic_mask && same_static()) {
-            if (batch.w24_cb2 || batch.w24_writes) {
-                if (!reuse(table[last.memo_index])) { return false; }
-                if (last.ubo_rev != b.ubo_rev[stage] || last.cb2_rev != b.cb2_rev[stage] ||
-                    last.write_count != batch.plan.writes.size()) { remember(table[last.memo_index]); }
-            } else {
-                if (last.ubo_rev != b.ubo_rev[stage]) { track_inputs(last); }
+            const auto& entry = table[last.memo_index];
+            if (!reuse(entry)) { return false; }
+            // A CB2 revision mismatch already proved all saved words equal.
+            // Keep the words and update only the revision after staging.
+            if (batch.w24_cb2 && last.cb2_rev != b.cb2_rev[stage]) { last.cb2_rev = b.cb2_rev[stage]; }
+            if (last.ubo_rev != b.ubo_rev[stage]) {
+                if (!batch.w24_writes) { track_inputs(last); }
+                else if (last.write_count == batch.plan.writes.size() && !same_inputs(last)) {
+                    // With appended writes, prove_writes already checked every binding.
+                    remember_inputs(last, entry);
+                }
                 last.ubo_rev = b.ubo_rev[stage];
-                last.write_count = batch.plan.writes.size();
-                if (!reuse(table[last.memo_index])) { return false; }
             }
+            if (batch.w24_writes && last.write_count != batch.plan.writes.size()) {
+                if (refresh_epochs) {
+                    for (unsigned i = 0; i < last.bucket_count; ++i) {
+                        last.epochs[i] = batch.plan.page_write_epoch_[last.buckets[i]];
+                    }
+                }
+                last.sequence = batch.plan.write_stamp_gen_;
+            }
+            last.write_count = batch.plan.writes.size();
             if (batch.plan.profile) { ++batch.prof_last_stage_hits; }
-            return true;
+            return finish_hit();
         }
         if (candidate_hit && batch.plan.profile) { ++batch.prof_lsh_miss_dyn; }
         append_key(pass.shader->uid);
@@ -951,10 +992,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (hit) { cached->writes = batch.plan.batch_writes_rev; }
         }
         if (hit) {
-            if (!batch.w24_cb2 && !batch.w24_writes) { remember(*cached); }
             if (!reuse(*cached)) { return false; }
-            if (batch.w24_cb2 || batch.w24_writes) { remember(*cached); }
-            return true;
+            remember(*cached);
+            return finish_hit();
         }
     }
     if (batch.plan.profile) { ++batch.prof_memo_miss; }

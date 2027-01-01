@@ -427,6 +427,8 @@ struct Batch {
     uint64_t w24_first_use = 0, w24_uid_collision = 0, w24_serial_mismatch = 0;
     uint64_t w24_cb2_reject = 0, w24_write_reject = 0, w24_other_reject = 0;
     uint64_t w24_cb2_ubo = 0, w24_cb2_handle = 0, w24_cb2_changed = 0;
+    uint64_t w24_global_ssbo_rev = 0, w24_device_inputs_ineligible = 0;
+    uint64_t w24_ubo_binding_changed = 0, w24_page_stamp_failed = 0;
     uint64_t w24_write_ubo_rev = 0, w24_write_page_overlap = 0, w24_write_ssbo_host_tex = 0;
     uint64_t prof_lsh_miss_uid = 0, prof_lsh_miss_write = 0, prof_lsh_miss_cb2 = 0, prof_lsh_miss_dyn = 0, prof_lsh_miss_other = 0;
     uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;

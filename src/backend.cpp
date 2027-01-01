@@ -725,6 +725,10 @@ void Batch::flush_profile_ticks() const {
         p.w24_cb2_ubo.fetch_add(w24_cb2_ubo, std::memory_order_relaxed);
         p.w24_cb2_handle.fetch_add(w24_cb2_handle, std::memory_order_relaxed);
         p.w24_cb2_changed.fetch_add(w24_cb2_changed, std::memory_order_relaxed);
+        p.w24_global_ssbo_rev.fetch_add(w24_global_ssbo_rev, std::memory_order_relaxed);
+        p.w24_device_inputs_ineligible.fetch_add(w24_device_inputs_ineligible, std::memory_order_relaxed);
+        p.w24_ubo_binding_changed.fetch_add(w24_ubo_binding_changed, std::memory_order_relaxed);
+        p.w24_page_stamp_failed.fetch_add(w24_page_stamp_failed, std::memory_order_relaxed);
         p.w24_write_ubo_rev.fetch_add(w24_write_ubo_rev, std::memory_order_relaxed);
         p.w24_write_page_overlap.fetch_add(w24_write_page_overlap, std::memory_order_relaxed);
         p.w24_write_ssbo_host_tex.fetch_add(w24_write_ssbo_host_tex, std::memory_order_relaxed);
@@ -795,6 +799,15 @@ void Backend::rollback_textures(Profile* profile) noexcept {
 }
 
 void Batch::reset() noexcept {
+    // The epoch invalidates ordinary hits. Only enabled batches own W24 snapshots.
+    if (w24_cb2 || w24_writes) {
+        for (auto& hits : last_stage_hit) {
+            for (auto& last : hits.entries) {
+                last.cb2_valid = last.device_inputs = false;
+                last.cb2_count = last.sequence = last.write_serial = 0;
+            }
+        }
+    }
     w24_cb2 = w24_writes = false;
     prep_cache = {};
     max_persist_memo_id = next_sample_id = 0;
@@ -807,9 +820,6 @@ void Batch::reset() noexcept {
         program_cache.fill({});
         ubo_page_cache.fill({});
         stage_memo_epoch = 1;
-    }
-    for (auto& hits : last_stage_hit) {
-        for (auto& last : hits.entries) { last = {}; }
     }
     pipe_rev = 1;
     ssbo_bind_rev = 0;
@@ -864,6 +874,7 @@ void Batch::reset() noexcept {
     w24_first_use = w24_uid_collision = w24_serial_mismatch = 0;
     w24_cb2_reject = w24_write_reject = w24_other_reject = 0;
     w24_cb2_ubo = w24_cb2_handle = w24_cb2_changed = 0;
+    w24_global_ssbo_rev = w24_device_inputs_ineligible = w24_ubo_binding_changed = w24_page_stamp_failed = 0;
     w24_write_ubo_rev = w24_write_page_overlap = w24_write_ssbo_host_tex = 0;
     prof_lsh_miss_uid = prof_lsh_miss_write = prof_lsh_miss_cb2 = prof_lsh_miss_dyn = prof_lsh_miss_other = 0;
     prof_prep_ops = prof_prep_expanded = 0;
