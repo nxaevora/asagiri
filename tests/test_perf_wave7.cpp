@@ -380,7 +380,7 @@ struct PrepareTest {
             asagiri_program_desc program{};
             program.stage_mask = 1;
             const Identity key{ASAGIRI_OBJECT_PROGRAM, 1, 1};
-            b.objects[key] = std::make_shared<Payload>(program);
+            b.objects.sparse[key] = std::make_shared<Payload>(program);
             check(pin(key) && !backend->capture_program(b, {1, 42, 1, 1, 1}, error) &&
                   error == "recorded program revision or stage mask mismatch", "program revision after hit");
             auto before = b.objects.at(key);
@@ -397,7 +397,7 @@ struct PrepareTest {
                     check(!set.ways[0].epoch && !set.ways[1].epoch, "both ways cleared on epoch wrap");
                 }
             }
-            b.objects[key] = std::make_shared<Payload>(program);
+            b.objects.sparse[key] = std::make_shared<Payload>(program);
             check(pin(key) != before.get(), "fresh payload after wrap");
             return engine.calls;
         };
@@ -422,7 +422,7 @@ struct PrepareTest {
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.uses_bank0 = shader->bindings.memo_eligible = true;
@@ -453,7 +453,7 @@ struct PrepareTest {
         // Kind is in the low bits of the hash. Same address and generation
         // across kinds exercise replacement without probing for a collision.
         const asagiri_objects::Identity sync{ASAGIRI_OBJECT_SYNC, key.address, key.generation};
-        b.objects[sync] = std::make_shared<asagiri_objects::Payload>(asagiri_sync_desc{});
+        b.objects.sparse[sync] = std::make_shared<asagiri_objects::Payload>(asagiri_sync_desc{});
         check(backend.pin_payload(b, sync, error) == b.objects.at(sync).get() &&
               backend.pin_payload(b, key, error) == original.get(), "alternating collision");
         const auto& pins = b.pin_diag->kinds[key.kind];
@@ -489,7 +489,7 @@ struct PrepareTest {
         b.reset();
         check(b.stage_memo_epoch == 1 && backend.persist_stage_memo_[0].empty(), "memo epoch wrap");
         auto replacement = std::make_shared<asagiri_objects::Payload>(program);
-        b.objects[key] = replacement;
+        b.objects.sparse[key] = replacement;
         check(backend.pin_payload(b, key, error) == replacement.get(), "pin refreshed after reset");
         check(b.pin_diag->sequence == 1 && b.pin_diag->kinds[key.kind].stale == 1 &&
               b.pin_diag->kinds[key.kind].attempts() == 1, "reset clears counts but records stale hint");

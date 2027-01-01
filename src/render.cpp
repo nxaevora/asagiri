@@ -290,9 +290,9 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
 }
 
 Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error) {
-    const auto found = batch.objects.find(id);
-    if (found == batch.objects.end()) { error = "missing texture descriptor"; return {}; }
-    auto image = textures_.resolve(std::get<asagiri_texture_desc>(*found->second), error, id.generation);
+    const auto* found = batch.objects.pinned(id);
+    if (!found) { error = "missing texture descriptor"; return {}; }
+    auto image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, id.generation);
     if (image) { batch.pin(image); }
     return image;
 }

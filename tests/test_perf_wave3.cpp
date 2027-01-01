@@ -175,7 +175,7 @@ struct PrepareTest {
         QueueState candidate{};
         auto& state = candidate.state;
         auto desc = surface(0x10000);
-        b.objects[{ASAGIRI_OBJECT_TEXTURE, 1, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
+        b.objects.sparse[{ASAGIRI_OBJECT_TEXTURE, 1, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
         state.framebuffer.count = 1;
         state.framebuffer.color[0].texture = state.framebuffer.color[0].generation = 1;
         asagiri_op::Draw draw{};
@@ -232,7 +232,7 @@ struct PrepareTest {
         auto& color = state.framebuffer.color[0];
         color.texture = color.generation = 1;
         for (unsigned i : {1, 2}) {
-            b.objects[{ASAGIRI_OBJECT_TEXTURE, i, 1}] =
+            b.objects.sparse[{ASAGIRI_OBJECT_TEXTURE, i, 1}] =
                 std::make_shared<asagiri_objects::Payload>(surface(i * 65536));
         }
         std::string error;
@@ -242,10 +242,10 @@ struct PrepareTest {
         const auto first = m.images[0];
         check(first && !m.targets.color[0].defined, "new attachment");
         check(first->layout.set_external_layout(0, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), "define");
-        auto node = b.objects.extract({ASAGIRI_OBJECT_TEXTURE, 1, 1});
+        auto node = b.objects.sparse.extract({ASAGIRI_OBJECT_TEXTURE, 1, 1});
         resolve();
         check(m.images[0] == first && m.targets.color[0].defined, "refresh defined on memo hit");
-        b.objects.insert(std::move(node));
+        b.objects.sparse.insert(std::move(node));
         backend.textures_.invalidate(65536, 1);
         resolve();
         check(m.images[0] != first, "record generation changed");
@@ -281,7 +281,7 @@ struct PrepareTest {
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0},

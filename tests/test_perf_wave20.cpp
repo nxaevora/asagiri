@@ -600,6 +600,47 @@ void end_to_end_texture_runs(bool check_split) {
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }
 
+void view_submission() {
+    constexpr auto plain = "ASAGIRI_W26_PIN_VIEW";
+    constexpr auto alias = "SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW";
+    static std::string log;
+    set_test_env("ASAGIRI_PROFILE", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
+    const auto* prior = std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST");
+    const std::string saved = prior ? prior : "";
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", nullptr);
+    auto exercise = [&](const char* a, const char* b, bool enabled) {
+        log.clear();
+        set_test_env(plain, a);
+        set_test_env(alias, b);
+        {
+            Fixture f;
+            CHECK(f.init([](void*, asagiri_log_level, const char* msg) {
+                if (std::string_view(msg).starts_with("asagiri-w26-pin-view ")) { log += msg; }
+            }));
+            setup(f);
+            for (unsigned i = 0; i < (enabled ? 5u : 1u); ++i) {
+                CHECK(f.submit(draw(0, kFloat), kTarget) && verify(f, 0));
+                asagiri_test_wait_retired(f.instance);
+            }
+        }
+        if (!enabled) { CHECK(log.empty()); return; }
+        CHECK(log.find("batches=5 frames=5 available=3 full=3") != std::string::npos);
+        CHECK(log.find("warm_locks=0 ") != std::string::npos && log.find("builds=1 ") != std::string::npos);
+        CHECK(log.find("mismatches=0") != std::string::npos);
+    };
+    exercise(nullptr, nullptr, false);
+    exercise("true", nullptr, false);
+    exercise("1", "0", false);
+    exercise(nullptr, "01", false);
+    exercise("1", nullptr, true);
+    exercise(nullptr, "1", true);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", "1");
+    exercise("1", nullptr, false);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", saved.empty() ? nullptr : saved.c_str());
+    set_test_env(plain, nullptr);
+}
+
 void epoch_submission() {
     constexpr auto plain = "ASAGIRI_W26_PIN_EPOCH_DIAG";
     constexpr auto alias = "SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG";
@@ -1164,6 +1205,7 @@ int main() {
         CHECK(Profile::strict_switch(sw.plain));
         set_test_env(sw.prefixed, nullptr);
     }
+    view_submission();
     epoch_submission();
     stage_counters();
     shadow_counters();

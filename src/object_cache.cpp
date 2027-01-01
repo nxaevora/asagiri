@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
@@ -48,6 +49,196 @@ extern "C" const char* asagiri_validate_object_desc(const asagiri_object_desc* d
 }
 
 namespace asagiri_objects {
+
+// The view can outlive its cache on abandoned command buffers. Its accounting
+// must have the same lifetime, without a reference back to the cache.
+struct ViewMemory {
+    std::atomic<uint64_t> retained{}, drops{};
+};
+
+struct PinView {
+    static_assert(decltype(ViewLease::members){}.size() == PinEpochStudy::capacity);
+    static bool eligible(asagiri_object_kind kind) {
+        return kind == ASAGIRI_OBJECT_TEXTURE || kind == ASAGIRI_OBJECT_PROGRAM || kind == ASAGIRI_OBJECT_POOL;
+    }
+    struct Item { Identity id; Owner payload; };
+    std::array<Item, PinEpochStudy::capacity> items{};
+    std::array<uint16_t, PinEpochStudy::buckets> buckets{};
+    size_t size{};
+    std::shared_ptr<ViewMemory> memory;
+
+    size_t bytes() const { return sizeof(*this) + size * sizeof(Payload); }
+    ~PinView() {
+        if (memory) {
+            memory->retained.fetch_sub(bytes(), std::memory_order_relaxed);
+            memory->drops.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    bool insert(Identity id, const Owner& payload) {
+        if (!payload || !id.address || !id.generation || size == items.size()) { return false; }
+        auto pos = PinEpochStudy::hash(id);
+        for (size_t i = 0; i < PinEpochStudy::limit; ++i) {
+            if (!buckets[pos]) {
+                items[size] = {id, payload};
+                buckets[pos] = static_cast<uint16_t>(++size);
+                return true;
+            }
+            pos = (pos + 1) & (buckets.size() - 1);
+        }
+        return false;
+    }
+    size_t find(Identity id) const {
+        auto pos = PinEpochStudy::hash(id);
+        for (size_t i = 0; i < PinEpochStudy::limit && buckets[pos]; ++i) {
+            const size_t slot = buckets[pos] - 1;
+            if (items[slot].id == id) { return slot; }
+            pos = (pos + 1) & (buckets.size() - 1);
+        }
+        return size;
+    }
+};
+
+struct ViewState {
+    std::atomic<uint64_t> epoch{1};
+    std::shared_ptr<const PinView> published;
+    std::shared_ptr<ViewMemory> memory = std::make_shared<ViewMemory>();
+    unsigned cooldown{};
+
+    // Under Cache::mutex_. SYNC has its own key space and no descriptor
+    // dependencies. It still participates in revision_ and the all-kind study.
+    std::shared_ptr<const PinView> invalidate(asagiri_object_kind kind) {
+        if (kind == ASAGIRI_OBJECT_SYNC) { return {}; }
+        const auto old = epoch.load(std::memory_order_relaxed);
+        if (old) { epoch.store(old == UINT64_MAX ? 0 : old + 1, std::memory_order_release); }
+        return std::move(published);
+    }
+};
+
+const Owner* Snapshot::pinned(Identity id) const {
+    if (view && view->owner && PinView::eligible(id.kind)) {
+        const auto& v = *view->owner;
+        const auto slot = v.find(id);
+        if (slot < v.size && view->members[slot]) { return &v.items[slot].payload; }
+    }
+    const auto it = sparse.find(id);
+    return it == sparse.end() ? nullptr : &it->second;
+}
+
+const Owner& Snapshot::at(Identity id) const {
+    if (!view) { return sparse.at(id); }
+    if (auto* pin = pinned(id)) { return *pin; }
+    throw std::out_of_range("object not pinned");
+}
+
+bool Cache::enable_views(uint64_t initial_epoch) noexcept {
+    try {
+        views_ = std::make_unique<ViewState>();
+        views_->epoch.store(initial_epoch, std::memory_order_relaxed);
+        return true;
+    } catch (const std::bad_alloc&) { return false; }
+}
+
+void Cache::begin_view(Snapshot& snapshot) {
+    auto& lease = snapshot.view.emplace();
+    std::lock_guard lock(mutex_);
+    lease.epoch = views_->epoch.load(std::memory_order_relaxed);
+    lease.owner = views_->published;
+    lease.counts.available = bool(lease.owner);
+}
+
+static const Payload* admit(ViewLease& lease, const ViewState& state, Identity id) {
+    auto& c = lease.counts;
+    ++c.attempts;
+    if (!PinView::eligible(id.kind)) { ++c.ordinary; return nullptr; }
+    if (!lease.owner) { ++c.cold; return nullptr; }
+    const auto& view = *lease.owner;
+    const auto slot = view.find(id);
+    // A prior pin always wins, including after a notify or a sparse fallback.
+    if (slot < view.size && lease.members[slot]) {
+        ++c.repeat;
+        return view.items[slot].payload.get();
+    }
+    if (lease.poisoned) { ++c.stopped; return nullptr; }
+    if (slot == view.size) { ++c.missing; }
+    else if (state.epoch.load(std::memory_order_acquire) != lease.epoch) { ++c.stale; }
+    else {
+        lease.members[slot] = true;
+        ++c.covered;
+        return view.items[slot].payload.get();
+    }
+    lease.poisoned = true;
+    return nullptr;
+}
+
+// Only successful submissions reach seal. Never train from a partial view,
+// callback fills (including rejected publications), or a failed target pin.
+void Cache::seal_view(Snapshot& snapshot) noexcept {
+    auto& lease = *snapshot.view;
+    auto& c = lease.counts;
+    auto& state = *views_;
+    if (lease.owner) {
+        if (lease.poisoned) {
+            std::lock_guard lock(mutex_);
+            // The lease retains the old owner until the batch retires.
+            if (state.published == lease.owner) { state.published.reset(); }
+        }
+        return;
+    }
+    if (!lease.epoch || c.failures || c.lookups || c.locks != snapshot.sparse.size() ||
+        c.cold == 0 || state.epoch.load(std::memory_order_acquire) != lease.epoch) { return; }
+    {
+        std::lock_guard lock(mutex_);
+        if (state.cooldown) { --state.cooldown; return; }
+    }
+    std::shared_ptr<PinView> next;
+    try {
+        next = std::make_shared<PinView>();
+        for (const auto& [id, payload] : snapshot.sparse) {
+            if (PinView::eligible(id.kind) && !next->insert(id, payload)) { ++c.overflow; break; }
+        }
+    } catch (const std::bad_alloc&) { ++c.overflow; }
+    std::lock_guard lock(mutex_);
+    if (c.overflow) { state.cooldown = 16; return; }
+    if (!next->size || state.published || state.epoch.load(std::memory_order_relaxed) != lease.epoch) { return; }
+    next->memory = state.memory;
+    state.memory->retained.fetch_add(next->bytes(), std::memory_order_relaxed);
+    state.published = std::move(next);
+    ++c.builds;
+}
+
+void ViewWindow::add(const ViewCounts& c, bool last) {
+    ++batches;
+    frames += last;
+    full += c.available && c.covered && c.attempts == c.covered + c.repeat;
+    if (c.available) { warm_locks += c.locks; }
+    const auto slow = c.cold + c.missing + c.stale + c.stopped + c.ordinary;
+    // A successful lookup takes a second lock to validate publication.
+    mismatches += c.attempts != c.covered + c.repeat + slow ||
+                  (!c.failures && slow + c.lookups != c.sparse_hits + c.locks);
+    for (auto field : {&ViewCounts::attempts, &ViewCounts::covered, &ViewCounts::repeat, &ViewCounts::cold,
+                       &ViewCounts::missing, &ViewCounts::stale, &ViewCounts::stopped, &ViewCounts::ordinary,
+                       &ViewCounts::locks, &ViewCounts::sparse_hits, &ViewCounts::lookups, &ViewCounts::failures,
+                       &ViewCounts::builds, &ViewCounts::overflow, &ViewCounts::available}) {
+        total.*field += c.*field;
+    }
+}
+
+void Cache::flush_views(ViewWindow& w, asagiri_log_fn log, void* user) {
+    if (!w.batches || !log) { w = {}; return; }
+    const auto& c = w.total;
+    char line[1024];
+    std::snprintf(line, sizeof(line),
+        "asagiri-w26-pin-view batches=%" PRIu64 " frames=%" PRIu64 " available=%" PRIu64 " full=%" PRIu64
+        " attempts=%" PRIu64 " covered=%" PRIu64 " repeat=%" PRIu64 " cold=%" PRIu64 " missing=%" PRIu64
+        " stale=%" PRIu64 " stopped=%" PRIu64 " ordinary=%" PRIu64 " pin_locks=%" PRIu64 " warm_locks=%" PRIu64
+        " sparse_hits=%" PRIu64 " lookups=%" PRIu64 " failures=%" PRIu64 " builds=%" PRIu64 " overflow=%" PRIu64
+        " drops=%" PRIu64 " retained_bytes_est=%" PRIu64 " mismatches=%" PRIu64,
+        w.batches, w.frames, c.available, w.full, c.attempts, c.covered, c.repeat, c.cold, c.missing,
+        c.stale, c.stopped, c.ordinary, c.locks, w.warm_locks, c.sparse_hits, c.lookups, c.failures, c.builds,
+        c.overflow, views_->memory->drops.exchange(0), views_->memory->retained.load(), w.mismatches);
+    log(user, ASAGIRI_LOG_INFO, line);
+    w = {};
+}
 
 Cache::Cache() = default;
 Cache::~Cache() = default;
@@ -270,6 +461,7 @@ void PinWindow::flush(asagiri_log_fn log, void* user, bool rejected) {
 }
 
 void Cache::notify(const asagiri_object_event& event, bool removed) {
+    std::shared_ptr<const PinView> retired;
     const auto key = std::pair{event.kind, event.address};
     std::lock_guard<std::mutex> lock(mutex_);
     if (epochs_) {
@@ -278,6 +470,7 @@ void Cache::notify(const asagiri_object_event& event, bool removed) {
         else { ++epochs_->mutations.lost; }
         epochs_->mutations.removed += removed;
     }
+    if (views_) { retired = views_->invalidate(event.kind); }
     ++revision_;
     // v3 merges all pool kinds in notifications. Recheck dependent descriptors lazily.
     if (event.kind == ASAGIRI_OBJECT_POOL) { ++pool_revision_; }
@@ -296,7 +489,15 @@ size_t Cache::size() const {
 
 const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
                        const Payload** result, PinCounts* counts) {
+    auto* lease = out.view ? &*out.view : nullptr;
+    if (lease) {
+        if (const auto* pinned = admit(*lease, *views_, id)) {
+            if (result) { *result = pinned; }
+            return nullptr;
+        }
+    }
     auto fail = [&](const char* reason) {
+        if (lease) { ++lease->counts.failures; }
         if (counts) { ++counts->failure; }
         return reason;
     };
@@ -307,7 +508,8 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
         }
         return fail("missing object address or generation");
     }
-    if (auto it = out.find(id); it != out.end()) {
+    if (auto it = out.sparse.find(id); it != out.sparse.end()) {
+        if (lease) { ++lease->counts.sparse_hits; }
         if (counts) {
             ++counts->snapshot;
             if (counts->study) { counts->study->observe(id, PinEpochStudy::Source::SnapshotHit); }
@@ -318,6 +520,7 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
     const auto key = std::pair{id.kind, id.address};
     uint64_t revision;
     std::shared_ptr<const Payload> cached;
+    if (lease) { ++lease->counts.locks; }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = live_.find(key);
@@ -335,6 +538,7 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
     }
     if (counts) { ++(cached ? counts->live : counts->lookup); }
     if (!cached) {
+        if (lease) { ++lease->counts.lookups; }
         asagiri_object_desc desc{};
         desc.size = sizeof(desc);
         desc.version = ASAGIRI_INTERFACE_VERSION;
@@ -343,11 +547,14 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
         auto payload = std::make_shared<Payload>();
         if (const char* error = copy_descriptor(desc, *payload)) { return fail(error); }
         cached = std::move(payload);
+        std::shared_ptr<const PinView> retired;
+        if (lease) { ++lease->counts.locks; }
         // A racing change/removal must not be undone by publishing an older engine snapshot.
         std::lock_guard<std::mutex> lock(mutex_);
         if (revision == revision_) {
             const uint64_t dependency = has_backing_pool(*cached) ? pool_revision_ : 0;
             if (epochs_) { epochs_->advance(); }
+            if (views_) { retired = views_->invalidate(id.kind); }
             const auto result = live_.insert_or_assign(key, Entry{id.generation, cached, dependency});
             if (epochs_) {
                 ++epochs_->mutations.published;
@@ -358,7 +565,7 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
             if (counts) { ++counts->publish_reject; }
         }
     }
-    const auto it = out.emplace(id, std::move(cached)).first;
+    const auto it = out.sparse.emplace(id, std::move(cached)).first;
     if (result) { *result = it->second.get(); }
     return nullptr;
 }

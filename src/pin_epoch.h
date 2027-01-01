@@ -51,7 +51,7 @@ struct PinEpochStudy {
     bool build(const Snapshot& snapshot) noexcept {
         index.fill(0);
         size_t n = 0;
-        for (const auto& [id, payload] : snapshot) {
+        for (const auto& [id, payload] : snapshot.sparse) {
             if (!payload || !id.address || !id.generation || n == capacity) { return false; }
             auto pos = hash(id);
             for (size_t i = 0; index[pos]; ++i) {

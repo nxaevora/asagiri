@@ -47,8 +47,8 @@ void report(CounterState& state, uint32_t type, BufferOp& data) {
 template <class T>
 const T* descriptor(const asagiri_objects::Snapshot& objects, asagiri_object_kind kind, uint64_t address,
                     uint32_t generation) {
-    const auto it = objects.find({kind, address, generation});
-    return it != objects.end() && it->second ? std::get_if<T>(it->second.get()) : nullptr;
+    const auto* pin = objects.pinned({kind, address, generation});
+    return pin ? std::get_if<T>(pin->get()) : nullptr;
 }
 
 bool event_value(uint64_t address, const CounterState& state, const BufferPlan& plan, const asagiri_callbacks& callbacks,

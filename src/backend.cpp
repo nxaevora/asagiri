@@ -997,8 +997,8 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
             if (target.owned_image) { batch.mark_layout_mutated(target.owned_image->gva); }
             // refresh_targets can acquire a previously unresolved image at an effect point.
             if (target.id.address) {
-                if (auto it = batch.objects.find(target.id); it != batch.objects.end()) {
-                    batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*it->second).address);
+                if (const auto* pin = batch.objects.pinned(target.id)) {
+                    batch.mark_layout_mutated(std::get<asagiri_texture_desc>(**pin).address);
                 }
             }
         }

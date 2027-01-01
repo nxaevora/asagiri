@@ -6,6 +6,7 @@
 #include "op_decode.h"
 
 #include <array>
+#include <bitset>
 #include <compare>
 #include <map>
 #include <memory>
@@ -28,7 +29,42 @@ using Payload = std::variant<asagiri_texture_desc, asagiri_pool_desc, asagiri_pr
                              asagiri_sync_desc>;
 
 // One immutable copy per referenced identity, shared by snapshots through submission_done.
-using Snapshot = std::map<Identity, std::shared_ptr<const Payload>>;
+using Owner = std::shared_ptr<const Payload>;
+using Sparse = std::map<Identity, Owner>;
+struct PinView;
+struct ViewState;
+struct ViewCounts {
+    uint64_t attempts{}, covered{}, repeat{}, cold{}, missing{}, stale{}, stopped{}, ordinary{};
+    uint64_t locks{}, sparse_hits{}, lookups{}, failures{}, builds{}, overflow{}, available{};
+};
+struct ViewLease {
+    std::shared_ptr<const PinView> owner;
+    std::bitset<1024> members;
+    uint64_t epoch{};
+    ViewCounts counts;
+    bool poisoned{};
+};
+
+// A view owns descriptors, but only the bits establish batch membership.
+// The submitter seals the snapshot before handing it to the recorder.
+struct Snapshot {
+    Sparse sparse;
+    std::optional<ViewLease> view;
+    const Owner* pinned(Identity id) const;
+    const Owner& at(Identity id) const;
+    bool contains(Identity id) const { return pinned(id) != nullptr; }
+    size_t size() const { return sparse.size() + (view ? view->members.count() : 0); }
+    bool empty() const { return size() == 0; }
+    void clear() {
+        if (view) { view->members.reset(); view.reset(); }
+        sparse.clear();
+    }
+};
+struct ViewWindow {
+    ViewCounts total{};
+    uint64_t batches{}, frames{}, full{}, warm_locks{}, mismatches{};
+    void add(const ViewCounts& counts, bool last);
+};
 
 // Only the submitter updates a batch. Rejections are reasons, not extra pin attempts.
 struct PinEpochStudy;
@@ -88,6 +124,10 @@ class Cache {
 public:
     Cache();
     ~Cache();
+    bool enable_views(uint64_t initial_epoch = 1) noexcept;
+    void begin_view(Snapshot& snapshot);
+    void seal_view(Snapshot& snapshot) noexcept;
+    void flush_views(ViewWindow& window, asagiri_log_fn log, void* user);
     bool enable_epochs() noexcept;
     void lost_epochs() noexcept;
     void begin_epochs(PinDiag& diag) noexcept;
@@ -113,6 +153,7 @@ private:
     std::map<std::pair<asagiri_object_kind, uint64_t>, Entry> live_;
     // Set once before starting the workers. Only diagnostics allocate this state.
     std::unique_ptr<PinEpochStudy> epochs_;
+    std::unique_ptr<ViewState> views_;
     uint64_t revision_ = 0;
     uint64_t pool_revision_ = 1;
 };

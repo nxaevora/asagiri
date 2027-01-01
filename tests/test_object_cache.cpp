@@ -70,6 +70,337 @@ struct Fixture {
     }
 };
 
+void test_pin_view() {
+    using namespace asagiri_objects;
+    Fixture f;
+    check(f.cache.enable_views(), "view storage");
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    constexpr Identity a{ASAGIRI_OBJECT_TEXTURE, 0x100, 1}, b{a.kind, 0x200, 1}, other{a.kind, 0x201, 1};
+    constexpr Identity sync{ASAGIRI_OBJECT_SYNC, a.address, 2}, event{ASAGIRI_OBJECT_EVENT, 0x250, 1};
+    constexpr Identity pool{ASAGIRI_OBJECT_POOL, 0x300, 1}, program{ASAGIRI_OBJECT_PROGRAM, 0x400, 1};
+    asagiri_texture_desc ta{}, tb{};
+    asagiri_sync_desc sync_data{};
+    asagiri_event_desc ev{};
+    asagiri_program_desc prog{};
+    asagiri_pool_desc pd{};
+    ta.width = 11;
+    tb.width = 22;
+    tb.pool = pool.address;
+    pd.pool_kind = ASAGIRI_POOL_TEXTURE;
+    prog.set_ns = 11;
+    prog.stage_mask = 3;
+    f.add(a, ta);
+    f.add(b, tb);
+    f.add(other, tb);
+    f.add(sync, sync_data);
+    f.add(pool, pd);
+    f.add(program, prog);
+    f.add(event, ev);
+    auto pin = [&](Snapshot& s, Identity id) {
+        const Payload* p{};
+        check(!f.cache.pin(id, cb, &f, s, &p) && p == s.at(id).get(), "pin and reader disagree");
+        return p;
+    };
+    auto train = [&] {
+        for (int pass = 0; pass < 2; ++pass) {
+            Snapshot s;
+            f.cache.begin_view(s);
+            for (auto id : {a, b, pool, program, sync, event}) { pin(s, id); }
+            f.cache.seal_view(s);
+            if (s.view->counts.lookups) { check(!s.view->counts.builds, "trained callback results"); }
+            if (s.view->counts.builds) { return; }
+        }
+        check(false, "failed to train from stable ordinary pins");
+    };
+    train();
+    Snapshot old;
+    f.cache.begin_view(old);
+    check(old.view->owner && old.empty() && !old.pinned(a), "unpinned target leaked from view");
+    pin(old, a);
+    std::weak_ptr<const Payload> life = old.at(a);
+    check(old.size() == 1 && !old.contains(b), "membership not exact");
+    for (bool removed : {false, true, false}) { f.notify(sync, removed); }
+    check(f.capture(old, {op::kNvnOpWaitSync, op::WaitSync{sync.address, sync.generation}}) &&
+          f.capture(old, {op::kNvnOpFenceSync, op::FenceSync{sync.address, sync.generation}}), "ordinary sync");
+    pin(old, event);
+    check(old.sparse.contains(sync) && old.sparse.contains(event), "sync or event admitted");
+    const op::Pool pp{pool.address, pool.generation, 1};
+    check(f.capture(old, {op::kNvnOpSetTexturePool, pp}) && !f.capture(old, {op::kNvnOpSetSamplerPool, pp}),
+          "pool subtype verification");
+    op::BindProgram bind{};
+    bind.program = program.address;
+    bind.generation = 1;
+    bind.program_mask = prog.stage_mask;
+    bind.set_ns = prog.set_ns;
+    check(f.capture(old, {op::kNvnOpBindProgram, bind}), "program from view");
+    ++bind.set_ns;
+    check(!f.capture(old, {op::kNvnOpBindProgram, bind}), "stale program accepted");
+    check(old.view->counts.covered == 3 && old.view->counts.repeat == 2, "sync mutation invalidated view");
+    prog.set_ns = bind.set_ns;
+    f.notify(program);
+    Snapshot fresh;
+    f.cache.begin_view(fresh);
+    check(!fresh.view->owner && f.capture(fresh, {op::kNvnOpBindProgram, bind}), "same generation program");
+    check(payload<asagiri_program_desc>(old, program).set_ns == 11, "program owner replaced");
+    f.notify(a, true);
+    tb.width = 33;
+    f.notify(pool);
+    check(std::get<asagiri_texture_desc>(*pin(old, a)).width == 11 &&
+          std::get<asagiri_texture_desc>(*pin(old, b)).width == 33 && old.view->counts.stale == 1,
+          "old A and new pool-dependent B");
+    check(!life.expired(), "owner released during invalidation");
+    old.clear();
+    check(life.expired() && old.empty(), "old payload leaked after recycle");
+
+    train();
+    Snapshot miss;
+    f.cache.begin_view(miss);
+    pin(miss, a);
+    pin(miss, other);
+    pin(miss, b);
+    pin(miss, a);
+    check(miss.view->counts.missing == 1 && miss.view->counts.stopped == 1 &&
+          miss.view->counts.repeat == 1 && miss.sparse.contains(b), "first-miss poison");
+    f.cache.seal_view(miss);
+    train();
+    Snapshot race;
+    f.cache.begin_view(race);
+    pin(race, a);
+    std::thread notify([&] { for (int i = 0; i < 200; ++i) { f.notify(event); } });
+    for (int i = 0; i < 200; ++i) { pin(race, a); }
+    notify.join();
+    pin(race, b);
+    check(race.view->counts.repeat == 200 && race.view->counts.stale == 1, "event invalidation");
+
+    // A sync notification during a non-sync lookup rejects publication even
+    // though it does not advance the descriptor view epoch.
+    train();
+    Snapshot bypass;
+    f.cache.begin_view(bypass);
+    constexpr Identity extra{a.kind, 0x555, 1};
+    f.add(extra, ta);
+    cb.object_find = [](void* user, uint64_t addr, uint64_t gen, asagiri_object_desc* out) {
+        static_cast<Fixture*>(user)->notify({ASAGIRI_OBJECT_SYNC, addr, gen});
+        return Fixture::find(user, addr, gen, out);
+    };
+    pin(bypass, extra);
+    cb.object_find = Fixture::find;
+    Snapshot verify;
+    f.cache.begin_view(verify);
+    check(bool(verify.view->owner), "sync callback changed view epoch");
+    const auto before = f.lookups;
+    pin(verify, extra);
+    check(f.lookups == before + 1, "sync callback did not reject publication");
+    Snapshot changed;
+    f.cache.begin_view(changed);
+    check(!changed.view->owner, "successful publication left stale view");
+}
+
+// Replay the observed mix through ordinary and view snapshots. The addresses
+// and descriptor values are synthetic. No outer hint is needed for bypass pins.
+void test_view_differential() {
+    using namespace asagiri_objects;
+    Fixture ordinary, trial;
+    check(trial.cache.enable_views(), "enable view");
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    asagiri_texture_desc texture{};
+    asagiri_pool_desc pool{};
+    asagiri_program_desc program{};
+    std::array<Identity, 803> ids;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        auto& id = ids[i];
+        id = {i < 684 ? ASAGIRI_OBJECT_TEXTURE : i < 801 ? ASAGIRI_OBJECT_PROGRAM : ASAGIRI_OBJECT_POOL,
+              4096 * (i + 1), 1};
+        for (auto* f : {&ordinary, &trial}) {
+            if (i < 684) { f->add(id, texture); }
+            else if (i < 801) { f->add(id, program); }
+            else { f->add(id, pool); }
+        }
+    }
+    ViewWindow window;
+    for (int batch = 0; batch < 4; ++batch) {
+        Snapshot ref, out;
+        trial.cache.begin_view(out);
+        for (size_t i = 0; i < 1782; ++i) {
+            const auto id = ids[i % ids.size()];
+            if (i == 10 || i == 500) {
+                for (auto* f : {&ordinary, &trial}) { f->notify({ASAGIRI_OBJECT_SYNC, id.address, id.generation}); }
+            }
+            const Payload *a{}, *b{};
+            check(!ordinary.cache.pin(id, cb, &ordinary, ref, &a) && !trial.cache.pin(id, cb, &trial, out, &b),
+                  "working set pin");
+            check(a->index() == b->index() && out.at(id).get() == b && ref.size() == out.size() &&
+                  ordinary.lookups == trial.lookups, "working set diverged");
+        }
+        trial.cache.seal_view(out);
+        const auto& c = out.view->counts;
+        if (batch >= 2) {
+            check(c.covered == 803 && c.repeat == 979 && !c.locks && out.sparse.empty(), "warm per-key locks");
+        }
+        window.add(c, true);
+    }
+    check(window.full == 2 && !window.mismatches && !window.warm_locks && window.total.builds == 1, "window");
+    Snapshot ref, out;
+    trial.cache.begin_view(out);
+    auto next = ids[0];
+    do { ++next.generation; } while (PinEpochStudy::hash(next) != PinEpochStudy::hash(ids[0]));
+    const auto* e1 = ordinary.cache.pin(next, cb, &ordinary, ref);
+    const auto* e2 = trial.cache.pin(next, cb, &trial, out);
+    check(e1 && e2 && std::string(e1) == e2 && out.empty() && out.view->counts.failures == 1, "wrong generation");
+}
+
+// A late replacement can change live_ even if no notify raced the first fill.
+void test_view_publication() {
+    using namespace asagiri_objects;
+    Fixture f;
+    check(f.cache.enable_views(), "publication view");
+    constexpr Identity id{ASAGIRI_OBJECT_TEXTURE, 0x100, 1};
+    asagiri_texture_desc first{};
+    first.width = 1;
+    f.add(id, first);
+    struct Delayed {
+        std::atomic<bool> ready{}, release{};
+        asagiri_texture_desc data{};
+    } late;
+    late.data = first;
+    late.data.width = 2;
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    Snapshot pending, seed, cold, warm, next;
+    std::thread other([&] {
+        asagiri_callbacks delayed{};
+        delayed.object_find = [](void* user, uint64_t, uint64_t, asagiri_object_desc* out) {
+            auto& d = *static_cast<Delayed*>(user);
+            d.ready = true;
+            while (!d.release) { std::this_thread::yield(); }
+            *out = {sizeof(*out), ASAGIRI_INTERFACE_VERSION, ASAGIRI_OBJECT_TEXTURE, &d.data, sizeof(d.data)};
+            return true;
+        };
+        check(!f.cache.pin(id, delayed, &late, pending), "late lookup");
+    });
+    while (!late.ready) { std::this_thread::yield(); }
+    check(!f.cache.pin(id, cb, &f, seed), "first lookup");
+    f.cache.begin_view(cold);
+    check(!f.cache.pin(id, cb, &f, cold), "training pin");
+    f.cache.seal_view(cold);
+    f.cache.begin_view(warm);
+    check(bool(warm.view->owner), "no trained owner");
+    late.release = true;
+    other.join();
+    check(!f.cache.pin(id, cb, &f, warm) && warm.view->counts.stale &&
+          payload<asagiri_texture_desc>(warm, id).width == 2, "stale publication");
+    f.cache.begin_view(next);
+    check(!next.view->owner, "replacement retained view");
+}
+
+void test_view_retirement() {
+    using namespace asagiri_objects;
+    Snapshot abandoned;
+    std::weak_ptr<const Payload> retained;
+    constexpr Identity id{ASAGIRI_OBJECT_TEXTURE, 0x2000, 1};
+    {
+        Fixture f;
+        check(f.cache.enable_views(), "retirement view");
+        asagiri_callbacks cb{};
+        cb.object_find = Fixture::find;
+        asagiri_texture_desc data{};
+        data.width = 39;
+        f.add(id, data);
+        Snapshot seed, cold;
+        check(!f.cache.pin(id, cb, &f, seed), "seed owner");
+        f.cache.begin_view(cold);
+        check(!f.cache.pin(id, cb, &f, cold), "train owner");
+        f.cache.seal_view(cold);
+        f.cache.begin_view(abandoned);
+        check(!f.cache.pin(id, cb, &f, abandoned) && abandoned.sparse.empty(), "borrowed owner");
+        retained = abandoned.at(id);
+        ViewWindow window;
+        for (int i = 0; i < 600; ++i) { window.add(abandoned.view->counts, true); }
+        std::string line;
+        f.cache.flush_views(window, [](void* user, asagiri_log_level, const char* msg) {
+            *static_cast<std::string*>(user) = msg;
+        }, &line);
+        check(line.find("available=600 full=600 attempts=600 covered=600") != std::string::npos &&
+              line.find("warm_locks=0") != std::string::npos && !window.batches, "window reset");
+        f.notify(id, true);
+    }
+    check(!retained.expired() && payload<asagiri_texture_desc>(abandoned, id).width == 39,
+          "abandoned batch lost ownership");
+    abandoned.clear();
+    check(retained.expired() && !abandoned.contains(id), "retired view remained pinned");
+}
+
+void test_view_bounds() {
+    using namespace asagiri_objects;
+    Fixture f;
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    asagiri_texture_desc desc{};
+    constexpr Identity id{ASAGIRI_OBJECT_TEXTURE, 0x1000, 1};
+    check(f.cache.enable_views(UINT64_MAX - 1), "near-wrap initialization");
+    f.add(id, desc);
+    Snapshot first;
+    check(!f.cache.pin(id, cb, &f, first), "near-wrap lookup");
+    Snapshot cold;
+    f.cache.begin_view(cold);
+    check(!f.cache.pin(id, cb, &f, cold), "near-wrap live pin");
+    f.cache.seal_view(cold);
+    check(cold.view->counts.builds, "last usable epoch");
+    f.notify(id);
+    f.notify(id);
+    Snapshot disabled;
+    f.cache.begin_view(disabled);
+    check(!disabled.view->epoch && !disabled.view->owner, "epoch wrapped to reusable state");
+
+    // A sync and event must not consume slots in a full descriptor view.
+    {
+        Fixture full;
+        check(full.cache.enable_views(), "full view");
+        Snapshot seed, trial;
+        std::bitset<2048> used;
+        for (uint64_t i = 1; used.count() != 1024; ++i) {
+            const Identity key{id.kind, i, 1};
+            const auto bucket = PinEpochStudy::hash(key);
+            if (used[bucket]) { continue; }
+            used.set(bucket);
+            full.add(key, desc);
+            check(!full.cache.pin(key, cb, &full, seed), "full seed");
+        }
+        asagiri_sync_desc sync{};
+        asagiri_event_desc event{};
+        const Identity s{ASAGIRI_OBJECT_SYNC, 1, 2}, e{ASAGIRI_OBJECT_EVENT, 2, 2};
+        full.add(s, sync);
+        full.add(e, event);
+        check(!full.cache.pin(s, cb, &full, seed) && !full.cache.pin(e, cb, &full, seed), "ordinary seed");
+        full.cache.begin_view(trial);
+        for (const auto& [key, owner] : seed.sparse) {
+            check(!full.cache.pin(key, cb, &full, trial) && trial.at(key) == owner, "capacity live pin");
+        }
+        full.cache.seal_view(trial);
+        check(trial.view->counts.builds == 1, "sync/event consumed view slots");
+    }
+
+    for (bool collide : {false, true}) {
+        Fixture big;
+        check(big.cache.enable_views(), "bounded storage");
+        Snapshot seed, trial;
+        for (uint64_t i = 1; seed.size() < (collide ? 17u : 1025u); ++i) {
+            Identity key{id.kind, i, 1};
+            if (collide && PinEpochStudy::hash(key) != PinEpochStudy::hash(id)) { continue; }
+            big.add(key, desc);
+            check(!big.cache.pin(key, cb, &big, seed), "seed");
+        }
+        big.cache.begin_view(trial);
+        for (const auto& [key, owner] : seed.sparse) {
+            check(!big.cache.pin(key, cb, &big, trial) && trial.at(key) == owner, "live fallback");
+        }
+        big.cache.seal_view(trial);
+        check(trial.view->counts.overflow && !trial.view->counts.builds, "overflow published partial index");
+    }
+}
+
 void test_epoch_replay() {
     using namespace asagiri_objects;
     Fixture f;
@@ -160,12 +491,12 @@ void test_epoch_replay() {
     check(!shadow.live_epoch.load(), "epoch must never wrap to a live value");
     Snapshot many;
     auto value = std::make_shared<Payload>();
-    for (uint64_t i = 1; i <= 1025; ++i) { many.emplace(Identity{a.kind, i, 1}, value); }
+    for (uint64_t i = 1; i <= 1025; ++i) { many.sparse.emplace(Identity{a.kind, i, 1}, value); }
     check(!shadow.build(many), "identity cap");
     many.clear();
     for (uint64_t i = 1; many.size() < 17; ++i) {
         const Identity id{a.kind, i, 1};
-        if (shadow.hash(id) == shadow.hash(a)) { many.emplace(id, value); }
+        if (shadow.hash(id) == shadow.hash(a)) { many.sparse.emplace(id, value); }
     }
     check(!shadow.build(many), "bounded collision chain");
 }
@@ -282,7 +613,7 @@ void test_snapshot_lifetime() {
     f.add(old, data);
     Snapshot first, shared, changed, replacement;
     check(f.capture(first, wait) && f.capture(shared, wait), "initial sync capture");
-    check(first.contains(old) && first == shared && f.lookups == 1, "snapshots did not share the cached copy");
+    check(first.contains(old) && first.at(old) == shared.at(old) && f.lookups == 1, "snapshots did not share the cached copy");
     std::weak_ptr<const asagiri_objects::Payload> original = first.at(old);
 
     data.serial = 2;
@@ -465,6 +796,11 @@ void test_bad_lookup() {
 } // namespace
 
 int main() {
+    test_pin_view();
+    test_view_bounds();
+    test_view_retirement();
+    test_view_differential();
+    test_view_publication();
     test_epoch_replay();
     test_epoch_publication();
     test_pin_counts();

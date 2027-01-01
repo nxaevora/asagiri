@@ -162,6 +162,7 @@ struct asagiri {
     } w24;
     std::unique_ptr<Profile> profile;
     bool stage_diag = false, wide_pins = false, decode_small = false, stage_fast = false, pin_epochs = false;
+    bool pin_view = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1385,6 +1386,7 @@ void completion_thread_main(asagiri* instance) {
         }
         window.flush(instance->callbacks.log, instance->user_data);
     };
+    asagiri_objects::ViewWindow view_window;
     asagiri_objects::PinWindow pins;
     auto flush_pins = [&] {
         if (!instance->rejected_pins) { return; }
@@ -1453,6 +1455,12 @@ void completion_thread_main(asagiri* instance) {
             window.add(*snapshot.batch->decode_diag, snapshot.is_frame_last == 1, false);
             if (window.frames >= 600 || window.batches >= 65536) { flush_decode(); }
         }
+        if (const auto& view = snapshot.batch->objects.view) {
+            view_window.add(view->counts, snapshot.is_frame_last == 1);
+            if (view_window.frames >= 600 || view_window.batches >= 65536) {
+                instance->objects.flush_views(view_window, instance->callbacks.log, instance->user_data);
+            }
+        }
         if (snapshot.batch->pin_diag) {
             if (instance->pin_epochs) {
                 instance->objects.retire_epochs(*snapshot.batch->pin_diag, wait_result == VK_SUCCESS);
@@ -1501,6 +1509,7 @@ void completion_thread_main(asagiri* instance) {
         instance->submit_cv.notify_all();
     }
     window.flush(instance->callbacks.log, instance->user_data);
+    if (instance->pin_view) { instance->objects.flush_views(view_window, instance->callbacks.log, instance->user_data); }
     flush_pins();
     flush_decode();
     if (instance->buffer_window) { flush_buffer(); }
@@ -1778,6 +1787,35 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
                     "ASAGIRI_W26_PIN_EPOCH_DIAG disabled. Require standalone literal 1 and diagnostic storage");
             }
         }
+        const auto* view = std::getenv("ASAGIRI_W26_PIN_VIEW");
+        const auto* view_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW");
+        if (view || view_alias) {
+            bool isolated = valid(view) && valid(view_alias) && (!view || !view_alias || !std::strcmp(view, view_alias));
+            for (const auto* key : {"ASAGIRI_PROFILE", "ASAGIRI_W24_DIAG", "ASAGIRI_W24_CB2", "ASAGIRI_W24_WRITES",
+                                    "ASAGIRI_W24_TEX_RUN", "ASAGIRI_W24_PIPE", "ASAGIRI_W26_STAGE_DIAG",
+                                    "ASAGIRI_W26_PIN_DIAG", "ASAGIRI_W26_PIN_EPOCH_DIAG", "ASAGIRI_W26_DECODE_DIAG",
+                                    "ASAGIRI_W26_BUFFER_SHADOW", "ASAGIRI_W26_PIN_CACHE", "ASAGIRI_W26_DECODE_SMALL",
+                                    "ASAGIRI_W26_STAGE_FAST", "ASAGIRI_W26_INTERVALS", "ASAGIRI_W26_PAGE_INDEX",
+                                    "ASAGIRI_W26_WRITE_MASK", "ASAGIRI_W26_FINISH_RUN", "ASAGIRI_W26_PUBLISH_PROBE",
+                                    "ASAGIRI_W26_WATCH_SORT", "ASAGIRI_W26_SERIAL_LEAF", "ASAGIRI_W26_BRIDGE_DIAG",
+                                    "ASAGIRI_W26_SCRATCH_KEEP", "ASAGIRI_W26_PENDING_RADIX"}) {
+                char alias_key[96];
+                std::snprintf(alias_key, sizeof(alias_key), "SNX_ARCEUS_%s", key);
+                isolated = isolated && inactive(key) && inactive(alias_key);
+            }
+            for (const auto* key : {"SNX_ARCEUS_W24_CV", "SNX_ARCEUS_W25_CV", "SNX_ARCEUS_W25_JOIN",
+                                    "SNX_ARCEUS_W25_COUNT", "SNX_ARCEUS_W25_SPARSE", "SNX_ARCEUS_W26_JOIN"}) {
+                isolated = isolated && inactive(key);
+            }
+            if (isolated && (Profile::enabled(view) || Profile::enabled(view_alias))) {
+                instance->pin_view = instance->objects.enable_views();
+            }
+            if (!instance->pin_view && instance->callbacks.log &&
+                (!inactive("ASAGIRI_W26_PIN_VIEW") || !inactive("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW"))) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                                        "ASAGIRI_W26_PIN_VIEW disabled. Require standalone literal 1 and view storage");
+            }
+        }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
         if (Profile::strict_switch("ASAGIRI_W24_DIAG") && !instance->profile && instance->callbacks.log) {
             instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
@@ -1911,6 +1949,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
         Rollback rollback{backend, serial, instance->profile.get(), *batch, instance};
+        if (instance->pin_view) { instance->objects.begin_view(batch->objects); }
         if (instance->decode && !batch->decode_diag) {
             batch->decode_diag = std::make_unique<asagiri_op::DecodeDiag>();
         }
@@ -2047,6 +2086,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                !instance->newest_submitted_serial.compare_exchange_weak(newest, batch->plan.serial,
                                                                         std::memory_order_release,
                                                                         std::memory_order_relaxed)) {}
+        if (instance->pin_view) { instance->objects.seal_view(batch->objects); }
         if (instance->pin_epochs && batch->pin_diag) {
             instance->objects.seal_epochs(*batch->pin_diag, batch->objects, true);
         }
