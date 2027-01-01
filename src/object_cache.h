@@ -5,6 +5,7 @@
 #include "asagiri/asagiri.h"
 #include "op_decode.h"
 
+#include <array>
 #include <compare>
 #include <map>
 #include <memory>
@@ -28,6 +29,45 @@ using Payload = std::variant<asagiri_texture_desc, asagiri_pool_desc, asagiri_pr
 // One immutable copy per referenced identity, shared by snapshots through submission_done.
 using Snapshot = std::map<Identity, std::shared_ptr<const Payload>>;
 
+// Only the submitter updates a batch. Rejections are reasons, not extra pin attempts.
+struct PinCounts {
+    uint64_t hit{}, empty{}, replacement{}, stale{}, bypass{};
+    uint64_t snapshot{}, live{}, lookup{}, invalid{}, failure{};
+    uint64_t generation_reject{}, pool_reject{}, publish_reject{}, program_reject{};
+    uint64_t replaced_snapshot{}, recent{}, medium_gap{}, long_gap{};
+    uint64_t attempts() const { return hit + empty + replacement + stale + bypass; }
+    bool reconciled() const { return attempts() == hit + snapshot + live + lookup + invalid; }
+    void add(const PinCounts& other);
+};
+
+using PinKinds = std::array<PinCounts, ASAGIRI_OBJECT_SYNC + 1>;
+
+struct PinDiag {
+    static constexpr size_t kSlots = 256;
+    PinKinds kinds{};
+    uint64_t sequence{};
+    // Measure reuse of the last evicted identity without retaining a payload
+    // or probing the snapshot twice. Older victims are not inferred.
+    struct History {
+        Identity victim{};
+        uint64_t last{}, victim_last{};
+    };
+    std::array<History, kSlots> history{};
+    PinCounts* bypass(asagiri_object_kind kind) {
+        ++sequence;
+        auto& counts = kinds[kind];
+        ++counts.bypass;
+        return &counts;
+    }
+};
+
+struct PinWindow {
+    PinKinds kinds{};
+    uint64_t batches{}, frames{}, mismatches{};
+    void add(const PinDiag& diag, bool last);
+    void flush(asagiri_log_fn log, void* user, bool rejected = false);
+};
+
 class Cache {
 public:
     void notify(const asagiri_object_event& event, bool removed);
@@ -35,7 +75,7 @@ public:
     // The engine may call back into notify during object_find. Never hold the cache mutex across that call.
     const char* capture(const asagiri_op::DecodedOp& op, const asagiri_callbacks& callbacks, void* user, Snapshot& out);
     const char* pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
-                    const Payload** payload = nullptr);
+                    const Payload** payload = nullptr, PinCounts* counts = nullptr);
 
 private:
     struct Entry {

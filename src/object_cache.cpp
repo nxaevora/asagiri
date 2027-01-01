@@ -2,6 +2,8 @@
 // Copyright 2026 the NXAevora contributors
 #include "object_cache.h"
 
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 
 namespace {
@@ -46,6 +48,67 @@ extern "C" const char* asagiri_validate_object_desc(const asagiri_object_desc* d
 
 namespace asagiri_objects {
 
+void PinCounts::add(const PinCounts& o) {
+    hit += o.hit;
+    empty += o.empty;
+    replacement += o.replacement;
+    stale += o.stale;
+    bypass += o.bypass;
+    snapshot += o.snapshot;
+    live += o.live;
+    lookup += o.lookup;
+    invalid += o.invalid;
+    failure += o.failure;
+    generation_reject += o.generation_reject;
+    pool_reject += o.pool_reject;
+    publish_reject += o.publish_reject;
+    program_reject += o.program_reject;
+    replaced_snapshot += o.replaced_snapshot;
+    recent += o.recent;
+    medium_gap += o.medium_gap;
+    long_gap += o.long_gap;
+}
+
+void PinWindow::add(const PinDiag& diag, bool last) {
+    ++batches;
+    frames += last;
+    for (size_t i = 0; i < kinds.size(); ++i) {
+        kinds[i].add(diag.kinds[i]);
+        mismatches += !diag.kinds[i].reconciled();
+    }
+}
+
+void PinWindow::flush(asagiri_log_fn log, void* user, bool rejected) {
+    if (!batches) { return; }
+    if (log) {
+        static constexpr const char* names[]{"texture", "pool", "program", "event", "sync"};
+        static_assert(std::size(names) == std::tuple_size_v<PinKinds>);
+        auto emit = [&](const char* kind, const PinCounts& c) {
+            char line[1024];
+            std::snprintf(line, sizeof(line),
+                "asagiri-w26-pin kind=%s rejected=%d batches=%" PRIu64 " frames=%" PRIu64 " mismatches=%" PRIu64
+                " attempts=%" PRIu64 " outer_hit=%" PRIu64 " empty=%" PRIu64 " replacement=%" PRIu64
+                " stale_epoch=%" PRIu64 " bypass=%" PRIu64 " snapshot_hit=%" PRIu64 " live_hit=%" PRIu64
+                " lookup=%" PRIu64 " invalid=%" PRIu64 " failure=%" PRIu64 " revision_reject=%" PRIu64
+                " generation_reject=%" PRIu64 " pool_reject=%" PRIu64 " publish_reject=%" PRIu64
+                " program_reject=%" PRIu64 " replaced_snapshot=%" PRIu64 " victim_le8=%" PRIu64
+                " victim_9_64=%" PRIu64 " victim_gt64=%" PRIu64,
+                kind, int(rejected), batches, frames, mismatches, c.attempts(), c.hit, c.empty, c.replacement,
+                c.stale, c.bypass, c.snapshot, c.live, c.lookup, c.invalid, c.failure,
+                c.pool_reject + c.publish_reject + c.program_reject, c.generation_reject, c.pool_reject,
+                c.publish_reject, c.program_reject, c.replaced_snapshot, c.recent, c.medium_gap, c.long_gap);
+            log(user, ASAGIRI_LOG_INFO, line);
+        };
+        PinCounts all;
+        for (const auto& c : kinds) { all.add(c); }
+        emit("all", all);
+        for (size_t i = 0; i < kinds.size(); ++i) {
+            if (kinds[i].attempts()) { emit(names[i], kinds[i]); }
+        }
+    }
+    *this = {};
+}
+
 void Cache::notify(const asagiri_object_event& event, bool removed) {
     const auto key = std::pair{event.kind, event.address};
     std::lock_guard<std::mutex> lock(mutex_);
@@ -66,9 +129,17 @@ size_t Cache::size() const {
 }
 
 const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
-                       const Payload** result) {
-    if (!id.address || !id.generation) { return "missing object address or generation"; }
+                       const Payload** result, PinCounts* counts) {
+    auto fail = [&](const char* reason) {
+        if (counts) { ++counts->failure; }
+        return reason;
+    };
+    if (!id.address || !id.generation) {
+        if (counts) { ++counts->invalid; }
+        return fail("missing object address or generation");
+    }
     if (auto it = out.find(id); it != out.end()) {
+        if (counts) { ++counts->snapshot; }
         if (result) { *result = it->second.get(); }
         return nullptr;
     }
@@ -81,24 +152,27 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
         if (it != live_.end() && it->second.generation == id.generation &&
             (!it->second.pool_revision || it->second.pool_revision == pool_revision_)) {
             cached = it->second.payload;
+        } else if (counts && it != live_.end()) {
+            ++(it->second.generation != id.generation ? counts->generation_reject : counts->pool_reject);
         }
         revision = revision_;
     }
+    if (counts) { ++(cached ? counts->live : counts->lookup); }
     if (!cached) {
         asagiri_object_desc desc{};
         desc.size = sizeof(desc);
         desc.version = ASAGIRI_INTERFACE_VERSION;
-        if (!callbacks.object_find(user, id.address, id.generation, &desc)) { return "object_find failed"; }
-        if (desc.kind != id.kind) { return "object_find returned a different kind"; }
+        if (!callbacks.object_find(user, id.address, id.generation, &desc)) { return fail("object_find failed"); }
+        if (desc.kind != id.kind) { return fail("object_find returned a different kind"); }
         auto payload = std::make_shared<Payload>();
-        if (const char* error = copy_descriptor(desc, *payload)) { return error; }
+        if (const char* error = copy_descriptor(desc, *payload)) { return fail(error); }
         cached = std::move(payload);
         // A racing change/removal must not be undone by publishing an older engine snapshot.
         std::lock_guard<std::mutex> lock(mutex_);
         if (revision == revision_) {
             const uint64_t dependency = has_backing_pool(*cached) ? pool_revision_ : 0;
             live_.insert_or_assign(key, Entry{id.generation, cached, dependency});
-        }
+        } else if (counts) { ++counts->publish_reject; }
     }
     const auto it = out.emplace(id, std::move(cached)).first;
     if (result) { *result = it->second.get(); }

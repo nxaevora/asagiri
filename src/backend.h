@@ -313,7 +313,8 @@ struct Batch {
     void reset() noexcept;
     bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
-        return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
+        return (pin_diag ? sizeof(*pin_diag) : 0) +
+               indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
                plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
@@ -377,10 +378,14 @@ struct Batch {
         const asagiri_objects::Payload* payload = nullptr;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kPinCacheSlots = 256;
+    static constexpr size_t kPinCacheSlots = asagiri_objects::PinDiag::kSlots;
     std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
     uint32_t pin_cache_epoch = 1;
+    std::unique_ptr<asagiri_objects::PinDiag> pin_diag;
     asagiri_objects::Snapshot objects;
+    asagiri_objects::PinCounts* bypass_pin(asagiri_object_kind kind) {
+        return pin_diag ? pin_diag->bypass(kind) : nullptr;
+    }
     asagiri_vk::ShaderSnapshot shaders;
     std::vector<Work> work;
     std::vector<Stage> stages;

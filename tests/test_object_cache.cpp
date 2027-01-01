@@ -66,6 +66,35 @@ struct Fixture {
     }
 };
 
+void test_pin_counts() {
+    Fixture f;
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    asagiri_objects::PinDiag diag;
+    Snapshot snapshot;
+    constexpr Identity texture{ASAGIRI_OBJECT_TEXTURE, 0x8000, 1};
+    asagiri_texture_desc desc{};
+    desc.pool = 0x7000;
+    f.add(texture, desc);
+    auto pin = [&](Identity id) {
+        return f.cache.pin(id, cb, &f, snapshot, nullptr, diag.bypass(id.kind)) == nullptr;
+    };
+    check(pin(texture) && pin(texture), "lookup then snapshot");
+    snapshot.clear();
+    check(pin(texture), "live hit");
+    snapshot.clear();
+    f.notify({ASAGIRI_OBJECT_POOL, desc.pool, 1}, true);
+    f.during_find = Fixture::DuringFind::Remove;
+    check(pin(texture) && !f.cache.size(), "pool invalidation and rejected publication");
+    snapshot.clear();
+    check(pin(texture), "fresh lookup after removal");
+    check(!pin({texture.kind, texture.address, 2}) && !pin({texture.kind, 0, 1}), "pin rejection");
+    const auto& c = diag.kinds[texture.kind];
+    check(c.bypass == 7 && c.snapshot == 1 && c.live == 1 && c.lookup == 4 && c.invalid == 1 &&
+          c.failure == 2 && c.publish_reject == 1 && c.pool_reject == 1 && c.generation_reject == 1 &&
+          f.lookups == 4 && c.reconciled(), "separate rejection reasons and bypass outcomes");
+}
+
 void test_texture_references() {
     Fixture f;
     constexpr Identity a{ASAGIRI_OBJECT_TEXTURE, 0x100000001, 11};
@@ -295,6 +324,7 @@ void test_bad_lookup() {
 } // namespace
 
 int main() {
+    test_pin_counts();
     test_texture_references();
     test_snapshot_lifetime();
     test_program_revision();

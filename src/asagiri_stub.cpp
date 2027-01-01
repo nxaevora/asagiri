@@ -125,6 +125,9 @@ struct asagiri {
     } w24;
     std::unique_ptr<Profile> profile;
     bool stage_diag = false;
+    // Rejected submissions never reach the completion ring. The submitter
+    // accumulates their counts under record_mutex only on rollback.
+    std::unique_ptr<asagiri_objects::PinWindow> rejected_pins;
 #ifdef ASAGIRI_TEST_PUBLICATION
     size_t test_last_texture_run_count = 0;
 #endif
@@ -1019,7 +1022,8 @@ const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapsho
     // A target-only present may reference an image written by an earlier flush.
     const asagiri_objects::Payload* payload = nullptr;
     if (const char* reason = instance->objects.pin(target.texture, instance->callbacks, instance->user_data,
-                                                    snapshot.batch->objects, &payload)) { return reason; }
+                                                    snapshot.batch->objects, &payload,
+                                                    snapshot.batch->bypass_pin(target.texture.kind))) { return reason; }
     snapshot.batch->mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
     return nullptr;
 }
@@ -1299,13 +1303,35 @@ void asagiri_thread_main(asagiri* instance) {
 
 void completion_thread_main(asagiri* instance) {
     asagiri_res::StageWindow window;
+    asagiri_objects::PinWindow pins;
+    auto flush_pins = [&] {
+        if (!instance->rejected_pins) { return; }
+        asagiri_objects::PinWindow rejected;
+        {
+            std::lock_guard lock(instance->record_mutex);
+            std::swap(rejected, *instance->rejected_pins);
+        }
+        pins.flush(instance->callbacks.log, instance->user_data);
+        rejected.flush(instance->callbacks.log, instance->user_data, true);
+    };
     for (;;) {
         Snapshot snapshot;
         {
             std::unique_lock<std::mutex> lock(instance->record_mutex);
-            instance->record_cv.wait(lock, [instance] {
-                return instance->closing.load(std::memory_order_acquire) || !instance->record_ring.empty();
+            auto rejected_full = [instance] {
+                return instance->rejected_pins && instance->rejected_pins->batches >= 65536;
+            };
+            instance->record_cv.wait(lock, [&] {
+                return instance->closing.load(std::memory_order_acquire) || !instance->record_ring.empty() ||
+                       rejected_full();
             });
+            if (rejected_full()) {
+                asagiri_objects::PinWindow rejected;
+                std::swap(rejected, *instance->rejected_pins);
+                lock.unlock();
+                rejected.flush(instance->callbacks.log, instance->user_data, true);
+                continue;
+            }
             if (instance->record_ring.empty()) { break; }
             snapshot = std::move(instance->record_ring.front());
             instance->record_ring.pop_front();
@@ -1324,6 +1350,10 @@ void completion_thread_main(asagiri* instance) {
         }
         instance->backend.staging.reclaim(completed_serial, wait_result == VK_SUCCESS);
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
+        if (snapshot.batch->pin_diag) {
+            pins.add(*snapshot.batch->pin_diag, snapshot.is_frame_last == 1);
+            if (pins.frames >= 600 || pins.batches >= 65536) { flush_pins(); }
+        }
         if (const auto& plan = snapshot.batch->plan; plan.diag) {
             // Split the existing inclusive timers without sampling the clock again.
             auto diag = *plan.diag;
@@ -1365,6 +1395,7 @@ void completion_thread_main(asagiri* instance) {
         instance->submit_cv.notify_all();
     }
     window.flush(instance->callbacks.log, instance->user_data);
+    flush_pins();
 }
 
 } // namespace
@@ -1526,6 +1557,10 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     }
 
     try {
+        if (Profile::enabled(std::getenv("ASAGIRI_W26_PIN_DIAG")) ||
+            Profile::enabled(std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG"))) {
+            instance->rejected_pins = std::make_unique<asagiri_objects::PinWindow>();
+        }
         instance->stage_diag = Profile::enabled(std::getenv("ASAGIRI_W26_STAGE_DIAG")) ||
                                Profile::enabled(std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG"));
         if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
@@ -1637,10 +1672,16 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         asagiri_res::Backend& backend;
         uint64_t serial;
         Profile* profile;
-        asagiri_res::BufferPlan& plan;
+        asagiri_res::Batch& batch;
+        asagiri* instance;
         ~Rollback() {
             if (!serial) { return; }
-            backend.buffers.rollback_padded_ubos(plan);
+            if (batch.pin_diag) {
+                std::lock_guard lock(instance->record_mutex);
+                instance->rejected_pins->add(*batch.pin_diag, false);
+                if (instance->rejected_pins->batches == 65536) { instance->record_cv.notify_one(); }
+            }
+            backend.buffers.rollback_padded_ubos(batch.plan);
             backend.rollback_textures(profile);
             backend.staging.discard_submission(serial);
         }
@@ -1648,7 +1689,10 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     try {
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
-        Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
+        Rollback rollback{backend, serial, instance->profile.get(), *batch, instance};
+        if (instance->rejected_pins && !batch->pin_diag) {
+            batch->pin_diag = std::make_unique<asagiri_objects::PinDiag>();
+        }
         if (instance->stage_diag) { batch->plan.diag.emplace(); }
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;

@@ -316,12 +316,27 @@ struct PrepareTest {
         };
         const asagiri_objects::Identity key{ASAGIRI_OBJECT_PROGRAM, 1, 1};
         const auto original = b.objects.at(key);
+        check(!b.pin_diag, "pin diagnostics default off");
+        b.pin_diag = std::make_unique<asagiri_objects::PinDiag>();
         std::string error;
         check(backend.pin_payload(b, key, error) == original.get() &&
               backend.pin_payload(b, key, error) == original.get(), "repeated pin");
         check(std::any_of(b.pin_cache.begin(), b.pin_cache.end(), [&](const auto& slot) {
             return slot.epoch == b.pin_cache_epoch && slot.payload == original.get();
         }), "pin cached");
+        // Kind is in the low bits of the hash. Same address and generation
+        // across kinds exercise replacement without probing for a collision.
+        const asagiri_objects::Identity sync{ASAGIRI_OBJECT_SYNC, key.address, key.generation};
+        b.objects[sync] = std::make_shared<asagiri_objects::Payload>(asagiri_sync_desc{});
+        check(backend.pin_payload(b, sync, error) == b.objects.at(sync).get() &&
+              backend.pin_payload(b, key, error) == original.get(), "alternating collision");
+        const auto& pins = b.pin_diag->kinds[key.kind];
+        check(pins.empty == 1 && pins.hit == 1 && pins.replacement == 1 && pins.snapshot == 2 &&
+              pins.recent == 1 && pins.replaced_snapshot == 1 && pins.reconciled(), "program hint counts");
+        check(b.pin_diag->kinds[sync.kind].replacement == 1 && b.pin_diag->sequence == 4, "sync hint counts");
+        check(!backend.capture_program(b, {1, 42, 1, 1, 1}, error) && pins.program_reject == 1,
+              "revision mismatch after hint hit");
+        error.clear();
         auto id = issue(4);
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         // Find two draw bases in one set without assuming a particular hash value.
@@ -350,6 +365,8 @@ struct PrepareTest {
         auto replacement = std::make_shared<asagiri_objects::Payload>(program);
         b.objects[key] = replacement;
         check(backend.pin_payload(b, key, error) == replacement.get(), "pin refreshed after reset");
+        check(b.pin_diag->sequence == 1 && b.pin_diag->kinds[key.kind].stale == 1 &&
+              b.pin_diag->kinds[key.kind].attempts() == 1, "reset clears counts but records stale hint");
         b.pin_cache_epoch = UINT32_MAX;
         b.reset();
         check(b.pin_cache_epoch == 1 && std::none_of(b.pin_cache.begin(), b.pin_cache.end(),

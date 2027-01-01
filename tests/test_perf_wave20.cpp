@@ -325,13 +325,21 @@ struct TextureRunSubmission {
     bool submitted = false;
 };
 
+static std::string pin_log;
+
 TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) {
     set_test_env("ASAGIRI_PROFILE", "1");
     set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
     set_test_env("ASAGIRI_W24_TEX_RUN", enabled ? "1" : "0");
     set_test_env("SNX_ARCEUS_ASAGIRI_W24_TEX_RUN", nullptr);
+    pin_log.clear();
     Fixture f;
-    CHECK(f.init());
+    CHECK(f.init([](void*, asagiri_log_level, const char* msg) {
+        if (std::string_view(msg).starts_with("asagiri-w26-pin ")) {
+            pin_log += msg;
+            pin_log += '\n';
+        }
+    }));
     setup(f);
     constexpr uint64_t kTextureObjectA = kTarget + 0x100;
     constexpr uint64_t kTextureObjectB = kTarget + 0x200;
@@ -396,8 +404,16 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) 
 }
 
 void end_to_end_texture_runs() {
+    set_test_env("ASAGIRI_W26_PIN_DIAG", "true");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "0");
     const auto baseline = submit_texture_run(false);
+    CHECK(pin_log.empty());
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "1");
     const auto compact = submit_texture_run(true);
+    CHECK(pin_log.find("kind=all rejected=0 batches=1 frames=1 mismatches=0") != std::string::npos &&
+          pin_log.find("lookup=7 invalid=0 failure=0") != std::string::npos &&
+          pin_log.find("kind=texture ") != std::string::npos && pin_log.find("bypass=1 ") != std::string::npos);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", nullptr);
     CHECK(baseline.submitted && compact.submitted && baseline.pixels == compact.pixels);
     CHECK(baseline.state.bindings == compact.state.bindings &&
           baseline.state.dirty_mask == compact.state.dirty_mask &&
@@ -426,7 +442,13 @@ void end_to_end_texture_runs() {
           compact.run_entries == 3);
 
     const auto failed_baseline = submit_texture_run(false, true);
+    CHECK(pin_log.empty());
+    set_test_env("ASAGIRI_W26_PIN_DIAG", "1");
     const auto failed_compact = submit_texture_run(true, true);
+    CHECK(pin_log.find("kind=all rejected=1 batches=1 frames=0 mismatches=0") != std::string::npos &&
+          pin_log.find("lookup=6 invalid=0 failure=1") != std::string::npos &&
+          pin_log.find("rejected=0 ") == std::string::npos);
+    set_test_env("ASAGIRI_W26_PIN_DIAG", nullptr);
     CHECK(!failed_baseline.submitted && !failed_compact.submitted);
     CHECK(failed_baseline.run_entries == 0 && failed_compact.run_entries == 3);
     CHECK(failed_baseline.state.bindings == failed_compact.state.bindings &&

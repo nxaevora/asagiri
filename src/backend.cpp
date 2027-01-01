@@ -105,12 +105,41 @@ const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objec
                          uint64_t(id.kind)) >> 56) & (Batch::kPinCacheSlots - 1);
     auto& slot = batch.pin_cache[idx];
     if (slot.epoch == batch.pin_cache_epoch && slot.payload && slot.id == id) {
+        if (auto& d = batch.pin_diag) {
+            ++d->kinds[id.kind].hit;
+            d->history[idx].last = ++d->sequence;
+        }
         return slot.payload;
     }
     const asagiri_objects::Payload* payload = nullptr;
-    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload)) {
+    asagiri_objects::PinCounts* counts = nullptr;
+    if (auto& d = batch.pin_diag) {
+        ++d->sequence;
+        counts = &d->kinds[id.kind];
+        if (!slot.epoch) { ++counts->empty; }
+        else if (slot.epoch != batch.pin_cache_epoch) { ++counts->stale; }
+        else { ++counts->replacement; }
+    }
+    const auto snapshots = counts ? counts->snapshot : 0;
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload, counts)) {
         error = reason;
         return nullptr;
+    }
+    if (counts && payload) {
+        auto& d = *batch.pin_diag;
+        auto& h = d.history[idx];
+        if (slot.epoch == batch.pin_cache_epoch) {
+            if (counts->snapshot != snapshots) {
+                ++counts->replaced_snapshot;
+                if (h.victim_last && h.victim == id) {
+                    const auto gap = d.sequence - h.victim_last;
+                    ++(gap <= 8 ? counts->recent : gap <= 64 ? counts->medium_gap : counts->long_gap);
+                }
+            }
+            h.victim = slot.id;
+            h.victim_last = h.last;
+        }
+        h.last = d.sequence;
     }
     if (payload) { slot = {id, payload, batch.pin_cache_epoch}; }
     return payload;
@@ -188,8 +217,9 @@ bool Backend::capture_program(Batch& batch, const ProgramBinding& bind, std::str
     const auto* payload = pin_payload(batch, {ASAGIRI_OBJECT_PROGRAM, bind.program, bind.generation}, error);
     if (!payload) { return false; }
     const auto& desc = std::get<asagiri_program_desc>(*payload);
-    return (desc.set_ns == bind.set_ns && desc.stage_mask == bind.program_mask) ||
-           fail(error, "recorded program revision or stage mask mismatch");
+    if (desc.set_ns == bind.set_ns && desc.stage_mask == bind.program_mask) { return true; }
+    if (batch.pin_diag) { ++batch.pin_diag->kinds[ASAGIRI_OBJECT_PROGRAM].program_reject; }
+    return fail(error, "recorded program revision or stage mask mismatch");
 }
 
 static BindBuffer compact_binding(const CompactOp& op) {
@@ -412,7 +442,8 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
         if (bind.texture) {
             const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, bind.texture, bind.generation};
             const asagiri_objects::Payload* payload = nullptr;
-            work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload) &&
+            work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload,
+                                                   batch.bypass_pin(id.kind)) &&
                                    payload && std::holds_alternative<asagiri_texture_desc>(*payload);
             if (work.target_resolved) {
                 batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
@@ -834,6 +865,7 @@ void Batch::reset() noexcept {
     plan.reset();
     for (auto& stage : staged_ubo) { for (auto& binding : stage) { binding = {}; } }
     for (auto& binding : staged_vb) { binding = {}; }
+    if (pin_diag) { *pin_diag = {}; }
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});
         pin_cache_epoch = 1;
