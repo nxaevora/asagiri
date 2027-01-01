@@ -124,6 +124,9 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
+#ifdef ASAGIRI_TEST_PUBLICATION
+    size_t test_last_texture_run_count = 0;
+#endif
     std::mutex stream_pool_mutex;
     asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
     size_t pooled = 0;
@@ -1058,6 +1061,9 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                 return reject_list(instance, i, error, out_reason);
             }
         }
+#ifdef ASAGIRI_TEST_PUBLICATION
+        instance->test_last_texture_run_count = stream.texture_runs.size();
+#endif
         if (const auto* op = instance->backend.prepare_stream(*snapshot.batch, candidate, stream,
                                                               stream.lists.back(), error)) {
             if (op->code == asagiri_op::kNvnOpSetTexturePool || op->code == asagiri_op::kNvnOpSetSamplerPool) {
@@ -1371,6 +1377,12 @@ const void* asagiri_test_pooled_batch(asagiri* instance) {
 }
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
+
+const asagiri_res::QueueState& asagiri_test_queue_state(asagiri* instance) { return instance->backend.queue; }
+
+size_t asagiri_test_last_texture_run_count(asagiri* instance) {
+    return instance->test_last_texture_run_count;
+}
 
 const asagiri_res::Backend& asagiri_test_backend(asagiri* instance) { return instance->backend; }
 

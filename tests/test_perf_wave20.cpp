@@ -9,6 +9,8 @@
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
+const asagiri_res::QueueState& asagiri_test_queue_state(asagiri*);
+size_t asagiri_test_last_texture_run_count(asagiri*);
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { \
     std::fprintf(stderr, "wave20 line %d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
@@ -27,6 +29,14 @@ static void set_test_env(const char* name, const char* value) {
 
 namespace {
 using namespace asagiri_res;
+
+std::vector<std::pair<uint64_t, uint64_t>>* g_texture_run_reads = nullptr;
+
+void* trace_texture_run_read(void* data, uint64_t address, uint64_t length, uint64_t* out_length) {
+    if (g_texture_run_reads) { g_texture_run_reads->emplace_back(address, length); }
+    if (out_length) { *out_length = 0; }
+    return Fixture::find(data, address, length);
+}
 
 void dense_binds(Fixture& f) {
     auto backend = std::make_unique<Backend>();
@@ -295,6 +305,132 @@ void texture_runs(Fixture& f) {
           compact.ops[0].texture_run.first == 0);
 }
 
+struct TextureRunSubmission {
+    std::vector<uint8_t> pixels;
+    std::vector<std::pair<uint64_t, uint64_t>> reads;
+    std::vector<std::pair<uint64_t, uint64_t>> object_calls;
+    State state;
+    uint64_t bind_tex = 0, run_entries = 0;
+    bool submitted = false;
+};
+
+TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) {
+    set_test_env("ASAGIRI_PROFILE", "1");
+    set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
+    set_test_env("ASAGIRI_W24_TEX_RUN", enabled ? "1" : "0");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W24_TEX_RUN", nullptr);
+    Fixture f;
+    CHECK(f.init());
+    setup(f);
+    constexpr uint64_t kTextureObjectA = kTarget + 0x100;
+    constexpr uint64_t kTextureObjectB = kTarget + 0x200;
+    constexpr uint64_t kTextureObjectC = kTarget + 0x300;
+    f.textures[kTextureObjectA] = f.textures[kTarget];
+    f.textures[kTextureObjectB] = f.textures[kTarget];
+    f.textures[kTextureObjectC] = f.textures[kTarget];
+    f.find_run = trace_texture_run_read;
+
+    auto list = draw(0, kFloat);
+    auto where = std::find(list.begin(), list.end(), kNvnOpBindTexture);
+    CHECK(where != list.end());
+    const size_t begin = static_cast<size_t>(where - list.begin());
+    CHECK(begin + 10 <= list.size());
+    list.erase(list.begin() + begin, list.begin() + begin + 10);
+    auto append_native_bind = [](std::vector<uint32_t>& ops, uint64_t handle, uint64_t object) {
+        ops.insert(ops.end(), {kNvnOpBindTexture, 48, 24, 24, 1, 0,
+                               uint32_t(handle), uint32_t(handle >> 32), 0, 0,
+                               kNativeVersion, 24, uint32_t(object), uint32_t(object >> 32), 1, 1});
+    };
+    if (fail_middle) {
+        // The native object pin fails on the second logical bind. Both the
+        // ordinary and compact submission paths must publish no prefix state.
+        std::vector<uint32_t> replacement;
+        append_native_bind(replacement, 0x00100001, kTextureObjectA);
+        append_native_bind(replacement, 0x00100001, 0x7fffffff);
+        replacement.insert(replacement.end(), {kNvnOpBindTexture, 24, 24, 0, 1, 0,
+                                               0x00100001, 0, 0, 0});
+        list.insert(list.begin() + begin, replacement.begin(), replacement.end());
+    } else {
+        std::vector<uint32_t> replacement;
+        append_native_bind(replacement, 0x00100001, kTextureObjectA);
+        append_native_bind(replacement, 0x00100001, kTextureObjectB);
+        append_native_bind(replacement, 0x00100001, kTextureObjectC);
+        list.insert(list.begin() + begin, replacement.begin(), replacement.end());
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> reads;
+    g_texture_run_reads = &reads;
+    const auto before = asagiri_test_queue_state(f.instance).state;
+    TextureRunSubmission result;
+    result.submitted = f.submit(list, fail_middle ? 0 : kTarget);
+    g_texture_run_reads = nullptr;
+    const auto after = asagiri_test_queue_state(f.instance).state;
+    const size_t decoded_runs = asagiri_test_last_texture_run_count(f.instance);
+    result.reads = std::move(reads);
+    result.object_calls = f.object_find_calls;
+    result.state = after;
+    result.run_entries = decoded_runs;
+    if (fail_middle) {
+        CHECK(!result.submitted);
+        CHECK(before.bindings == after.bindings && before.dirty_mask == after.dirty_mask &&
+              before.dynamic_dirty_mask == after.dynamic_dirty_mask && before.vb_dirty_mask == after.vb_dirty_mask);
+        return result;
+    }
+    CHECK(result.submitted && verify(f, 0));
+    asagiri_test_wait_retired(f.instance);
+    result.pixels = f.pixels;
+    const auto* profile = asagiri_test_profile(f.instance);
+    result.bind_tex = profile->bind_tex.load(std::memory_order_relaxed);
+    return result;
+}
+
+void end_to_end_texture_runs() {
+    const auto baseline = submit_texture_run(false);
+    const auto compact = submit_texture_run(true);
+    CHECK(baseline.submitted && compact.submitted && baseline.pixels == compact.pixels);
+    CHECK(baseline.state.bindings == compact.state.bindings &&
+          baseline.state.dirty_mask == compact.state.dirty_mask &&
+          baseline.state.dynamic_dirty_mask == compact.state.dynamic_dirty_mask &&
+          baseline.state.vb_dirty_mask == compact.state.vb_dirty_mask &&
+          std::equal(std::begin(baseline.state.bindings.cb2_rev), std::end(baseline.state.bindings.cb2_rev),
+                     std::begin(compact.state.bindings.cb2_rev)));
+    CHECK(baseline.reads == compact.reads);
+    if (baseline.object_calls != compact.object_calls || baseline.object_calls.size() != 7) {
+        std::fprintf(stderr, "object pin counts baseline=%zu compact=%zu\n", baseline.object_calls.size(), compact.object_calls.size());
+        for (const auto& call : baseline.object_calls) { std::fprintf(stderr, "  pin %#llx\n", static_cast<unsigned long long>(call.first)); }
+    }
+    CHECK(baseline.object_calls == compact.object_calls && baseline.object_calls.size() == 7 &&
+          baseline.object_calls[4].first == kTarget + 0x100 &&
+          baseline.object_calls[5].first == kTarget + 0x200 &&
+          baseline.object_calls[6].first == kTarget + 0x300);
+    if (!(baseline.bind_tex == 3 && compact.bind_tex == 3 && baseline.run_entries == 0 &&
+          compact.run_entries == 3)) {
+        std::fprintf(stderr, "texture-run counters baseline=(%llu,%llu) compact=(%llu,%llu)\n",
+                     static_cast<unsigned long long>(baseline.bind_tex),
+                     static_cast<unsigned long long>(baseline.run_entries),
+                     static_cast<unsigned long long>(compact.bind_tex),
+                     static_cast<unsigned long long>(compact.run_entries));
+    }
+    CHECK(baseline.bind_tex == 3 && compact.bind_tex == 3 && baseline.run_entries == 0 &&
+          compact.run_entries == 3);
+
+    const auto failed_baseline = submit_texture_run(false, true);
+    const auto failed_compact = submit_texture_run(true, true);
+    CHECK(!failed_baseline.submitted && !failed_compact.submitted);
+    CHECK(failed_baseline.run_entries == 0 && failed_compact.run_entries == 3);
+    CHECK(failed_baseline.state.bindings == failed_compact.state.bindings &&
+          std::equal(std::begin(failed_baseline.state.bindings.cb2_rev),
+                     std::end(failed_baseline.state.bindings.cb2_rev),
+                     std::begin(failed_compact.state.bindings.cb2_rev)) &&
+          failed_baseline.reads == failed_compact.reads &&
+          failed_baseline.object_calls == failed_compact.object_calls &&
+          failed_baseline.object_calls.size() == 6 &&
+          failed_baseline.object_calls[4].first == kTarget + 0x100 &&
+          failed_baseline.object_calls[5].first == 0x7fffffff);
+    set_test_env("ASAGIRI_W24_TEX_RUN", nullptr);
+    set_test_env("ASAGIRI_PROFILE", nullptr);
+}
+
 void stamps() {
     constexpr uint64_t base = 0x800000, region = 65536;
     auto storage = std::make_unique<BufferPlan>();
@@ -417,6 +553,7 @@ int main() {
     stamps();
     hash_fixture::run();
     stage_writes();
+    end_to_end_texture_runs();
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
     setup(*f);

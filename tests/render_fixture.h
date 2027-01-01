@@ -25,6 +25,7 @@ struct Fixture {
     std::map<uint64_t, asagiri_sync_desc> syncs;
     std::map<uint32_t, asagiri_shader> shaders;
     std::map<std::pair<uint64_t, uint32_t>, asagiri_shader> program_shaders;
+    std::vector<std::pair<uint64_t, uint64_t>> object_find_calls;
     asagiri_effect_point_fn effect = nullptr;
     asagiri_memory_find_run_fn find_run = nullptr;
     std::vector<uint8_t> pixels;
@@ -60,6 +61,7 @@ struct Fixture {
     static bool object(void* data, uint64_t address, uint64_t generation, asagiri_object_desc* out) {
         auto& f = *static_cast<Fixture*>(data);
         if (generation != 1 || f.submitter != std::this_thread::get_id()) { return false; }
+        f.object_find_calls.emplace_back(address, generation);
         auto lookup = [&](auto& table, asagiri_object_kind kind) {
             const auto it = table.find(address);
             if (it == table.end()) { return false; }
