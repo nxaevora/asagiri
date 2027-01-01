@@ -4,14 +4,19 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object);
 
 namespace {
 
+constexpr const char* kInvalidArgumentMessage = "asagiri_create: invalid argument";
+constexpr const char* kMaxAnisotropyMessage = "asagiri_create: max_anisotropy is out of range";
+
 struct LogState {
     int count = 0;
     asagiri_log_level last_level = ASAGIRI_LOG_INFO;
+    const char* last_message = nullptr;
 };
 
 void* dummy_memory_find(void*, uint64_t, uint64_t) { return nullptr; }
@@ -33,11 +38,12 @@ void dummy_frame_done(void*, uint64_t) {}
 
 void dummy_effect_point(void*, const char*, asagiri_vulkan_handle, const asagiri_target*, uint32_t) {}
 
-void dummy_log(void* user_data, asagiri_log_level level, const char*) {
+void dummy_log(void* user_data, asagiri_log_level level, const char* message) {
     LogState* state = static_cast<LogState*>(user_data);
     if (state != nullptr) {
         state->count++;
         state->last_level = level;
+        state->last_message = message;
     }
 }
 
@@ -230,6 +236,32 @@ void test_create_rejects_zero_handles() {
     expect_create_rejected("create(queue 0)", info);
 }
 
+void test_create_max_anisotropy() {
+    LogState state;
+    asagiri_create_info info = make_valid_info(&state);
+    info.max_anisotropy = 17u;
+    info.device = 0;
+    expect_create_rejected("create(max_anisotropy 17)", info);
+    expect_true("max_anisotropy refusal names the field",
+                state.last_message != nullptr && std::strcmp(state.last_message, kMaxAnisotropyMessage) == 0);
+
+    const uint32_t accepted[] = {0u, 1u, 16u};
+    for (uint32_t value : accepted) {
+        LogState accepted_state;
+        asagiri_create_info accepted_info = make_valid_info(&accepted_state);
+        accepted_info.max_anisotropy = value;
+        // device 0 reaches the handle check, so acceptance is visible before the Vulkan loader runs.
+        accepted_info.device = 0;
+        asagiri* out = nullptr;
+        expect_result("create(accepted max_anisotropy)", asagiri_create(&accepted_info, &out),
+                      ASAGIRI_RESULT_INVALID_ARGUMENT);
+        expect_true("accepted max_anisotropy leaves out NULL", out == nullptr);
+        expect_true("accepted max_anisotropy passes validation",
+                    accepted_state.last_message != nullptr &&
+                        std::strcmp(accepted_state.last_message, kInvalidArgumentMessage) == 0);
+    }
+}
+
 void test_object_event_validation() {
     asagiri_object_event event{};
     event.size = sizeof(event);
@@ -308,6 +340,7 @@ int main() {
     test_create_rejects_each_null_callback();
     test_create_rejects_bad_host_memory_coherent();
     test_create_rejects_zero_handles();
+    test_create_max_anisotropy();
     test_object_event_validation();
     test_object_events_reject_null_instance();
     test_range_events_reject_null_instance();

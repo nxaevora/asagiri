@@ -223,6 +223,8 @@ constexpr const char* kReadbackResetFenceError = "asagiri_range_need_read: vkRes
 constexpr const char* kReadbackSubmitError = "asagiri_range_need_read: submit_readback failed";
 constexpr const char* kReadbackWaitError = "asagiri_range_need_read: readback vkWaitForFences failed";
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
+constexpr const char* kCreateMaxAnisotropy = "asagiri_create: max_anisotropy is out of range";
+constexpr uint32_t kMaxAnisotropy = 16u;
 constexpr const char* kCreateOutOfMemory = "asagiri_create: out of memory";
 constexpr const char* kCreateThreadFailed = "asagiri_create: thread start failed";
 constexpr const char* kSubmissionInstanceNull = "asagiri_submission_submit: instance is NULL";
@@ -1386,6 +1388,10 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->device_memory_type_index >= VK_MAX_MEMORY_TYPES ||
         info->host_memory_coherent > 1u) {
         log_refusal(&info->callbacks, info->user_data, true, kCreateInvalidArgument);
+        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    }
+    if (info->max_anisotropy > kMaxAnisotropy) {
+        log_refusal(&info->callbacks, info->user_data, true, kCreateMaxAnisotropy);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
     if (info->device == 0 || info->queue == 0) {

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 static int failures = 0;
 
@@ -26,9 +27,27 @@ static void check_size(const char* name, size_t size, size_t expected) {
     }
 }
 
+static void check_offset(const char* name, size_t offset, size_t expected) {
+    if (offset != expected) {
+        fprintf(stderr, "%s: offset %zu is not %zu\n", name, offset, expected);
+        failures++;
+    }
+}
+
 static void check_interface_version(void) {
-    if (ASAGIRI_INTERFACE_VERSION != 5u) {
-        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 5\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+    if (ASAGIRI_INTERFACE_VERSION != 6u) {
+        fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 6\n", (unsigned)ASAGIRI_INTERFACE_VERSION);
+        failures++;
+    }
+}
+
+static void check_target_names(void) {
+    if (strcmp(ASAGIRI_TARGET_SHADOW_CASCADE_0, "shadow_cascade_0") != 0) {
+        fprintf(stderr, "ASAGIRI_TARGET_SHADOW_CASCADE_0 mismatch\n");
+        failures++;
+    }
+    if (strcmp(ASAGIRI_TARGET_SHADOW_CASCADE_1, "shadow_cascade_1") != 0) {
+        fprintf(stderr, "ASAGIRI_TARGET_SHADOW_CASCADE_1 mismatch\n");
         failures++;
     }
 }
@@ -143,6 +162,15 @@ static void check_create_info(void) {
     asagiri_create_info value = {0};
     (void)value;
     check_offsets("asagiri_create_info", offsetof(asagiri_create_info, size), offsetof(asagiri_create_info, version));
+    check_offset("asagiri_create_info::render_scale", offsetof(asagiri_create_info, render_scale), 156);
+    check_offset("asagiri_create_info::max_anisotropy", offsetof(asagiri_create_info, max_anisotropy), 160);
+}
+
+static void check_host_buffer_bind(void) {
+    asagiri_host_buffer_bind value = {0};
+    (void)value;
+    check_offset("asagiri_host_buffer_bind::program_address",
+                 offsetof(asagiri_host_buffer_bind, program_address), 24);
 }
 
 static void check_command_list(void) {
@@ -179,10 +207,12 @@ int main(void) {
     check_target();
     check_callbacks();
     check_create_info();
+    check_host_buffer_bind();
     check_command_list();
     check_submission_target();
     check_submission();
     check_interface_version();
+    check_target_names();
     check_memory_find_run();
     return failures == 0 ? 0 : 1;
 }
