@@ -161,7 +161,7 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
-    bool stage_diag = false, wide_pins = false, decode_small = false;
+    bool stage_diag = false, wide_pins = false, decode_small = false, stage_fast = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1532,6 +1532,7 @@ const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return ins
 
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri* instance) { return instance->backend.queue; }
 
+bool asagiri_test_stage_fast(asagiri* instance) { return instance->stage_fast; }
 bool asagiri_test_decode_small(asagiri* instance) { return instance->decode_small; }
 
 size_t asagiri_test_last_texture_run_count(asagiri* instance) {
@@ -1735,6 +1736,22 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
                     "ASAGIRI_W26_DECODE_SMALL disabled. Require literal 1 without competing probes or pin cache");
             }
         }
+        const auto* fast = std::getenv("ASAGIRI_W26_STAGE_FAST");
+        const auto* fast_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST");
+        if ((fast && std::strcmp(fast, "0")) || (fast_alias && std::strcmp(fast_alias, "0"))) {
+            if (valid(fast) && valid(fast_alias) && (!fast || !fast_alias || !std::strcmp(fast, fast_alias)) &&
+                !instance->decode_small && !instance->decode && !instance->stage_diag && !instance->rejected_pins && !instance->wide_pins &&
+                inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
+                inactive("ASAGIRI_W26_BUFFER_SHADOW") && inactive("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW") &&
+                inactive("ASAGIRI_W26_PAGE_INDEX") && inactive("SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX") &&
+                inactive("ASAGIRI_W26_WRITE_MASK") && inactive("SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK") &&
+                inactive("ASAGIRI_W26_FINISH_RUN") && inactive("SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN")) {
+                instance->stage_fast = true;
+            } else if (instance->callbacks.log) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                    "ASAGIRI_W26_STAGE_FAST disabled. Require literal 1 without competing probes or other W26 experiments");
+            }
+        }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
         if (Profile::strict_switch("ASAGIRI_W24_DIAG") && !instance->profile && instance->callbacks.log) {
             instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
@@ -1884,6 +1901,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             batch->plan.shadow = std::make_unique<asagiri_res::BufferShadow>();
         }
         batch->plan.profile = instance->profile.get();
+        batch->plan.stage_fast = instance->stage_fast;
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
         auto& candidate = instance->queue_candidate;

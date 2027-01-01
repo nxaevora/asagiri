@@ -677,22 +677,63 @@ bool BufferCache::stage_observed(BufferPlan& plan, Span span, const char* role,
     return true;
 }
 
-bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
-                             void* user, std::string& error) {
-    if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
-        error = "invalid device buffer span";
+// Scalar arguments and a four-byte result keep the common probe in registers on Win64.
+[[gnu::noinline]] StageMiss BufferCache::checked_probe(BufferPlan& plan, uint64_t address, uint64_t size) {
+    StageMiss miss;
+    if (stage_lookup<false, true>(plan, {address, size}, &miss)) { miss.set = StageMiss::hit; }
+    return miss;
+}
+
+bool BufferCache::binding_miss(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span, const char* role,
+                               const asagiri_callbacks& callbacks, void* user, std::string& error) {
+    const auto miss = checked_probe(plan, span.address, span.size);
+    if (miss.set != StageMiss::hit && !stage_slow(plan, span, role, callbacks, user, error, miss)) { return false; }
+    last = {span, plan.serial, plan.writes.size(), plan.stamp(span.address)};
+    return true;
+}
+
+bool BufferCache::stage_profiled(BufferPlan& plan, BufferPlan::StagedBinding* last, Span span, const char* role,
+                                const asagiri_callbacks& callbacks, void* user, std::string& error) {
+    BatchTimer timer(true, plan.prof_buffer_stage_ticks);
+    // Only profiled binding calls defer their guard until the inclusive timer starts.
+    if (last && binding_hit(plan, *last, span)) {
+        ++plan.span_hits;
+        return true;
+    }
+    const auto miss = checked_probe(plan, span.address, span.size);
+    if (miss.set == StageMiss::hit) {
+        ++plan.span_hits;
+    } else if (!stage_slow(plan, span, role, callbacks, user, error, miss)) {
         return false;
+    }
+    if (last) { *last = {span, plan.serial, plan.writes.size(), plan.stamp(span.address)}; }
+    return true;
+}
+
+bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
+                             void* user, std::string& error, StageMiss miss) {
+    // Baseline, diagnostic, invalid and large-write paths still do the original search.
+    if (miss.set == StageMiss::unchecked) {
+        if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
+            error = "invalid device buffer span";
+            return false;
+        }
+        miss.set = static_cast<uint16_t>(BufferPlan::span_index(span));
+        for (uint16_t i = 0; i < 2 && !plan.writes.empty(); ++i) {
+            const auto& way = plan.staged_spans[miss.set][i];
+            if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size) {
+                miss.stale = i;
+                break;
+            }
+        }
     }
     const auto end = span.address + span.size;
     const auto page = span.address / kPage;
     const bool single = !plan.has_large_write && span.size <= kPage && page == (end - 1) / kPage;
-    const auto span_idx = BufferPlan::span_index(span);
-    auto& ways = plan.staged_spans[span_idx];
-    auto& victim = plan.staged_spans_rr[span_idx];
-    // The inline lookup exhausted both ways unless a write intervened.
-    for (uint8_t i = 0; i < 2 && !plan.writes.empty(); ++i) {
-        auto& way = ways[i];
-        if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
+    auto& ways = plan.staged_spans[miss.set];
+    auto& victim = plan.staged_spans_rr[miss.set];
+    if (miss.stale < 2 && !plan.writes.empty()) {
+        auto& way = ways[miss.stale];
         if (way.writes == plan.batch_writes_rev || !plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
             if (plan.diag) { ++plan.diag->slow_revalidated; }
             way.writes = plan.batch_writes_rev;
@@ -701,8 +742,7 @@ bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, cons
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
-        victim = i;
-        break;
+        victim = static_cast<uint8_t>(miss.stale);
     }
     const auto page_start = span.address & ~(kPage - 1);
     const auto page_end = PageRunSet::page_end(end);
