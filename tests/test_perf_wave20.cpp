@@ -5,6 +5,7 @@
 #include "textured_fixture.h"
 
 #include <cstdlib>
+#include <string>
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
@@ -12,6 +13,15 @@ const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 #define CHECK(...) do { if (!(__VA_ARGS__)) { \
     std::fprintf(stderr, "wave20 line %d: %s\n", __LINE__, #__VA_ARGS__); std::abort(); \
 } } while (false)
+
+static void set_test_env(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) { setenv(name, value, 1); }
+    else { unsetenv(name); }
+#endif
+}
 
 #include "hash_fixture.h"
 
@@ -238,23 +248,34 @@ int main() {
     reset_check.w24_first_use = reset_check.w24_cb2_reject = reset_check.prof_tex_run_count = 9;
     reset_check.reset();
     CHECK(!reset_check.w24_first_use && !reset_check.w24_cb2_reject && !reset_check.prof_tex_run_count);
-#ifdef _WIN32
-    _putenv_s("ASAGIRI_PROFILE", "1");
-    _putenv_s("ASAGIRI_W24_DIAG", "true");
-    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
-    _putenv_s("ASAGIRI_W24_DIAG", "0");
-    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
-    _putenv_s("ASAGIRI_W24_DIAG", "1");
-    CHECK(Profile::strict_switch("ASAGIRI_W24_DIAG"));
-#else
-    setenv("ASAGIRI_PROFILE", "1", 1);
-    setenv("ASAGIRI_W24_DIAG", "true", 1);
-    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
-    setenv("ASAGIRI_W24_DIAG", "0", 1);
-    CHECK(!Profile::strict_switch("ASAGIRI_W24_DIAG"));
-    setenv("ASAGIRI_W24_DIAG", "1", 1);
-    CHECK(Profile::strict_switch("ASAGIRI_W24_DIAG"));
-#endif
+    set_test_env("ASAGIRI_PROFILE", "1");
+    struct SwitchEnv { const char* plain; const char* prefixed; };
+    constexpr SwitchEnv switches[] = {
+        {"ASAGIRI_W24_DIAG", "SNX_ARCEUS_ASAGIRI_W24_DIAG"},
+        {"ASAGIRI_W24_CB2", "SNX_ARCEUS_ASAGIRI_W24_CB2"},
+        {"ASAGIRI_W24_WRITES", "SNX_ARCEUS_ASAGIRI_W24_WRITES"},
+        {"ASAGIRI_W24_TEX_RUN", "SNX_ARCEUS_ASAGIRI_W24_TEX_RUN"},
+        {"ASAGIRI_W24_PIPE", "SNX_ARCEUS_ASAGIRI_W24_PIPE"},
+    };
+    for (const auto& sw : switches) {
+        set_test_env(sw.plain, nullptr);
+        set_test_env(sw.prefixed, nullptr);
+        CHECK(!Profile::strict_switch(sw.plain));
+        set_test_env(sw.plain, "true");
+        CHECK(!Profile::strict_switch(sw.plain));
+        set_test_env(sw.plain, "0");
+        CHECK(!Profile::strict_switch(sw.plain));
+        set_test_env(sw.plain, "1");
+        CHECK(Profile::strict_switch(sw.plain));
+        set_test_env(sw.plain, nullptr);
+        set_test_env(sw.prefixed, "true");
+        CHECK(!Profile::strict_switch(sw.plain));
+        set_test_env(sw.prefixed, "0");
+        CHECK(!Profile::strict_switch(sw.plain));
+        set_test_env(sw.prefixed, "1");
+        CHECK(Profile::strict_switch(sw.plain));
+        set_test_env(sw.prefixed, nullptr);
+    }
     stamps();
     hash_fixture::run();
     stage_writes();
