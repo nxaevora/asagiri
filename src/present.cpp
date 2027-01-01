@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "target_image.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace asagiri_res {
@@ -94,11 +96,11 @@ asagiri_vulkan_handle Backend::register_target(NamedTargetEntry target) {
         }
         const auto old_image = entry->image;
         *entry = std::move(target);
-        entry->external_image = true;
+        entry->external_image = entry->image != 0;
         return old_image;
     }
     else {
-        target.external_image = true;
+        target.external_image = target.image != 0;
         target_table_.push_back(std::move(target));
     }
     return 0;
@@ -124,14 +126,14 @@ bool Backend::record_target_layout(VkCommandBuffer cb, std::string_view name, ui
         barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(entry->image));
-        barrier.subresourceRange.aspectMask = entry->owned_image ? entry->owned_image->format.aspect
-                                                                  : VK_IMAGE_ASPECT_COLOR_BIT;
+        barrier.subresourceRange.aspectMask = entry->owned_image ? entry->owned_image->format.aspect : entry->aspect;
         barrier.subresourceRange.levelCount = 1;
         barrier.subresourceRange.layerCount = 1;
         vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
+        if (entry->owned_image &&
+            !entry->owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(layout))) { return false; }
         entry->layout = layout;
-        if (entry->owned_image) { entry->owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(layout)); }
     }
     return true;
 }
@@ -145,31 +147,33 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
         entry = &target_table_.emplace_back();
         entry->name = op.view();
     }
-    if (entry->acquired || entry->released) { return; }
-    if (entry->owned_image && entry->id != id) {
-        entry->owned_image.reset();
-        entry->image = 0;
-        entry->layout = 0;
+    const auto format = nvn_format_to_vk(desc.format, desc.depth_stencil != 0);
+    const auto aspect = target_image_aspect_mask(format);
+    if (entry->acquired || entry->released) {
+        entry->pending_external = PendingTargetImage{0, 0, VK_IMAGE_LAYOUT_UNDEFINED, desc.width, desc.height,
+                                                     id, desc, aspect, true, true};
+        entry->pending_remove = false;
+        return;
     }
+    if (entry->external_image && entry->id == id) {
+        entry->width = desc.width;
+        entry->height = desc.height;
+        entry->aspect = aspect;
+        entry->descriptor = desc;
+        entry->has_descriptor = true;
+        return;
+    }
+    if (entry->owned_image && entry->id != id) { entry->owned_image.reset(); }
     entry->id = id;
     entry->width = desc.width;
     entry->height = desc.height;
+    entry->aspect = aspect;
+    entry->descriptor = desc;
+    entry->has_descriptor = true;
+    entry->external_image = false;
+    entry->pending_remove = false;
     entry->semaphore = 0;
-    if (!entry->external_image && !entry->owned_image && entry->image == 0) {
-        std::string error;
-        auto image = textures_.create_private(desc, error);
-        if (!image) {
-            if (callbacks_.log != nullptr) {
-                callbacks_.log(user_, ASAGIRI_LOG_ERROR, error.empty() ? "target image creation failed" : error.c_str());
-            }
-            entry->image = 0;
-            entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-            return;
-        }
-        entry->owned_image = std::move(image);
-        entry->image = reinterpret_cast<uintptr_t>(entry->owned_image->image);
-        entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    }
+    entry->image = entry->owned_image ? reinterpret_cast<uintptr_t>(entry->owned_image->image) : 0;
 }
 
 // Binds may precede the draw that first creates the image. Never allocate a
@@ -177,16 +181,63 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
 void Backend::refresh_targets(Batch& batch) {
     std::lock_guard lock(target_mutex_);
     for (auto& entry : target_table_) {
-        if (entry.acquired || entry.released || !entry.id.address) { continue; }
+        if (entry.acquired || entry.released || entry.pending_remove || entry.external_image || !entry.id.address) { continue; }
+        if (std::find(batch.failed_target_resolves.begin(), batch.failed_target_resolves.end(), entry.id) !=
+            batch.failed_target_resolves.end()) { continue; }
+        const asagiri_texture_desc* desc = nullptr;
         if (auto it = batch.objects.find(entry.id); it != batch.objects.end()) {
-            const auto& desc = std::get<asagiri_texture_desc>(*it->second);
-            auto image = textures_.existing(desc, entry.id.generation);
-            if (image || entry.owned_image) {
+            desc = &std::get<asagiri_texture_desc>(*it->second);
+        } else if (entry.has_descriptor) {
+            desc = &entry.descriptor;
+        }
+        if (desc) {
+            auto image = textures_.existing(*desc, entry.id.generation);
+            if (!image) {
+                std::string error;
+                image = textures_.resolve(*desc, error, entry.id.generation);
+                if (!image && callbacks_.log) {
+                    callbacks_.log(user_, ASAGIRI_LOG_ERROR,
+                                   error.empty() ? "target image resolution failed" : error.c_str());
+                }
+            }
+            if (image) {
                 entry.owned_image = std::move(image);
-                entry.image = entry.owned_image ? reinterpret_cast<uintptr_t>(entry.owned_image->image) : 0;
+                entry.image = reinterpret_cast<uintptr_t>(entry.owned_image->image);
+                entry.aspect = entry.owned_image->format.aspect;
+                entry.layout = entry.owned_image->layout.state(0, 0)->layout;
+            } else {
+                entry.owned_image.reset();
+                entry.image = 0;
+                batch.failed_target_resolves.push_back(entry.id);
             }
         }
-        if (entry.owned_image) { entry.layout = entry.owned_image->layout.state(0, 0)->layout; }
+    }
+}
+
+void Backend::remove_target_texture(asagiri_objects::Identity id) {
+    std::lock_guard lock(target_mutex_);
+    for (auto& entry : target_table_) {
+        if (entry.id != id) { continue; }
+        if (entry.owned_image && entry.owned_image->storage_size) {
+            std::lock_guard invalid_lock(invalid_mutex_);
+            invalid_.push_back({entry.owned_image->gva, entry.owned_image->storage_size});
+        }
+        if (entry.acquired) {
+            entry.pending_remove = true;
+            entry.pending_external.reset();
+            continue;
+        }
+        entry.image = 0;
+        entry.semaphore = 0;
+        entry.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        entry.owned_image.reset();
+        entry.id = {};
+        entry.descriptor = {};
+        entry.has_descriptor = false;
+        entry.released = false;
+        entry.external_image = false;
+        entry.pending_remove = false;
+        entry.pending_external.reset();
     }
 }
 
@@ -321,7 +372,19 @@ asagiri_result Backend::release(const asagiri_target& target, const char*& reaso
     entry->acquired = false;
     // The releasing thread cannot mutate the recorder's image layout tracker.
     entry->released = bool(entry->owned_image);
-    if (entry->pending_external) {
+    if (entry->pending_remove) {
+        entry->image = 0;
+        entry->semaphore = 0;
+        entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        entry->owned_image.reset();
+        entry->id = {};
+        entry->descriptor = {};
+        entry->has_descriptor = false;
+        entry->released = false;
+        entry->external_image = false;
+        entry->pending_remove = false;
+        entry->pending_external.reset();
+    } else if (entry->pending_external) {
         const auto pending = *entry->pending_external;
         entry->image = pending.image;
         entry->semaphore = pending.semaphore;
@@ -329,9 +392,12 @@ asagiri_result Backend::release(const asagiri_target& target, const char*& reaso
         entry->width = pending.width;
         entry->height = pending.height;
         entry->owned_image.reset();
-        entry->id = {};
+        entry->id = pending.has_id ? pending.id : asagiri_objects::Identity{};
+        entry->descriptor = pending.descriptor;
+        entry->has_descriptor = pending.has_descriptor;
+        entry->aspect = pending.aspect;
         entry->released = false;
-        entry->external_image = true;
+        entry->external_image = pending.image != 0;
         entry->pending_external.reset();
     }
     return ASAGIRI_RESULT_OK;

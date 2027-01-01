@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -42,4 +44,12 @@ inline const HostBufferOverride* find_host_override(const std::vector<HostBuffer
         if (entry.stage == stage && entry.slot == slot) { return &entry; }
     }
     return nullptr;
+}
+
+// Materialize an override into a descriptor-sized staging slice. A short
+// override has deterministic zero-filled tail bytes and a long one is clipped.
+inline void copy_host_override_bytes(const HostBufferOverride& source, size_t bytes, uint8_t* destination) {
+    const size_t copy = std::min(bytes, source.bytes.size());
+    if (copy) { std::memcpy(destination, source.bytes.data(), copy); }
+    if (copy < bytes) { std::memset(destination + copy, 0, bytes - copy); }
 }

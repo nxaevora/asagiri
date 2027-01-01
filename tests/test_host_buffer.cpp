@@ -96,11 +96,25 @@ void test_find_override() {
     expect_true("find override empty list is NULL", find_host_override({}, 0, 0) == nullptr);
 }
 
+void test_stage_copy_size_policy() {
+    HostBufferOverride entry;
+    entry.bytes = {0x91, 0x82, 0x73, 0x64};
+    std::vector<uint8_t> staged(8, 0xff);
+    copy_host_override_bytes(entry, staged.size(), staged.data());
+    const std::vector<uint8_t> expected{0x91, 0x82, 0x73, 0x64, 0, 0, 0, 0};
+    expect_true("short host override is copied and zero padded", staged == expected);
+    std::vector<uint8_t> clipped(2, 0);
+    copy_host_override_bytes(entry, clipped.size(), clipped.data());
+    expect_true("long host override is clipped to descriptor range",
+                clipped == std::vector<uint8_t>({0x91, 0x82}));
+}
+
 } // namespace
 
 int main() {
     test_copy_overrides();
     test_copy_empty();
     test_find_override();
+    test_stage_copy_size_policy();
     return failures == 0 ? 0 : 1;
 }

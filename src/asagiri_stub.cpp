@@ -7,7 +7,6 @@
 #include "range_table.h"
 #include "vk_record.h"
 #include "host_buffer.h"
-#include "target_image.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
@@ -69,16 +68,6 @@ struct TargetEntry {
     bool acquired = false;
     asagiri_vulkan_handle acquired_image = 0;
 };
-struct ImageCacheEntry {
-    uint64_t texture_address = 0; uint32_t texture_generation = 0;
-    uint64_t object_address = 0; uint32_t object_generation = 0;
-    VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED; uint32_t width = 0, height = 0;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    uint64_t retire_after_serial = 0;
-};
-struct RetiredImage { VkImage image = VK_NULL_HANDLE; VkDeviceMemory memory = VK_NULL_HANDLE; uint64_t retire_after_token = 0; };
-
 struct Snapshot {
     uint64_t sync_token = 0;
     uint64_t frame_number = 0;
@@ -93,7 +82,6 @@ struct Snapshot {
     std::vector<RangeWrite> host_ranges;
     unsigned slot_id = kNoSlot;
     asagiri_vulkan_handle command_buffer = 0;
-    std::vector<HostBufferOverride> host_overrides;
 };
 
 static_assert(std::is_nothrow_move_assignable_v<Snapshot>);
@@ -201,8 +189,6 @@ struct asagiri {
 
     std::mutex target_mutex;
     std::vector<TargetEntry> target_table;
-    std::vector<ImageCacheEntry> image_cache;
-    std::vector<RetiredImage> retired_images;
     std::atomic<uint64_t> newest_submitted_serial{0};
 
     std::mutex completion_mutex;
@@ -1043,7 +1029,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
     snapshot.completion_fence = submission.completion_fence;
-    copy_host_overrides(submission, snapshot.host_overrides);
+    copy_host_overrides(submission, snapshot.batch->host_overrides);
 
     auto& stream = snapshot.stream;
     {
@@ -1139,76 +1125,6 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
     return ASAGIRI_RESULT_OK;
 }
 
-bool prepare_target_images(asagiri* instance, const Snapshot& snapshot) {
-    for (const auto& compact : snapshot.stream.ops) {
-        if (compact.code != asagiri_op::kNvnOpBindTargetName) {
-            continue;
-        }
-        asagiri_op::DecodedOp decoded;
-        compact.expand(snapshot.stream, decoded);
-        const auto& bind = std::get<asagiri_op::BindTargetName>(decoded.value);
-        asagiri_object_desc object{};
-        if (!instance->callbacks.object_find(instance->user_data, bind.texture, bind.generation, &object) ||
-            object.kind != ASAGIRI_OBJECT_TEXTURE || object.data == nullptr ||
-            object.data_size != sizeof(asagiri_texture_desc)) {
-            continue;
-        }
-        asagiri_texture_desc texture{};
-        std::memcpy(&texture, object.data, sizeof(texture));
-        std::lock_guard lock(instance->target_mutex);
-        ImageCacheEntry* cached = nullptr;
-        for (auto& entry : instance->image_cache) {
-            if (entry.object_address == bind.texture && entry.object_generation == bind.generation) {
-                cached = &entry;
-                break;
-            }
-        }
-        if (cached == nullptr) {
-            TargetImageHandle image;
-            TargetImageCreateError create_error;
-            const auto format = nvn_format_to_vk(texture.format, texture.depth_stencil != 0);
-            if (!target_image_create(instance->loader, instance->device, instance->device_memory_type_index,
-                                     texture.width, texture.height, format, texture.depth_stencil != 0,
-                                     image, create_error)) {
-                if (instance->callbacks.log != nullptr) {
-                    instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR,
-                                            create_error.stage != nullptr ? create_error.stage :
-                                                                            "target image creation failed");
-                }
-                if (image.image || image.memory) {
-                    target_image_destroy(instance->loader, instance->device, image.image, image.memory);
-                }
-                instance->backend.register_target({bind.name, 0, 0, 0, texture.width, texture.height, false, {}});
-                continue;
-            }
-            ImageCacheEntry entry;
-            entry.texture_address = texture.address;
-            entry.texture_generation = texture.pool_generation;
-            entry.object_address = bind.texture;
-            entry.object_generation = bind.generation;
-            entry.image = image.image;
-            entry.memory = image.memory;
-            entry.format = format;
-            entry.width = texture.width;
-            entry.height = texture.height;
-            cached = &instance->image_cache.emplace_back(entry);
-        }
-        const auto old = instance->backend.register_target({bind.name, from_vulkan_handle(cached->image), 0,
-                                                            static_cast<uint32_t>(cached->layout), cached->width,
-                                                            cached->height, false, {}});
-        if (old && old != from_vulkan_handle(cached->image)) {
-            const auto retire_after = snapshot.batch->plan.serial;
-            for (auto& entry : instance->image_cache) {
-                if (from_vulkan_handle(entry.image) == old) {
-                    entry.retire_after_serial = retire_after;
-                    break;
-                }
-            }
-        }
-    }
-    return true;
-}
-
 // Only the recorder touches the pools. Completion hands back a bit after the
 // fence and submission_done, before releasing the corresponding capacity.
 bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
@@ -1216,7 +1132,6 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     auto& backend = instance->backend;
     backend.import_target_layouts();
     backend.apply_invalidations(batch);
-    if (!prepare_target_images(instance, snapshot)) { return false; }
     if (snapshot.stream.lists.empty() && batch.present.empty()) { return true; }
     {
         std::lock_guard lock(instance->retire_mutex);
@@ -1274,6 +1189,7 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     if (!backend.record(batch, cb, batch.initial, snapshot.stream, all, batch.error) ||
         !backend.preserve_feedback(batch, cb, batch.error) ||
         (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
+    backend.refresh_targets(batch);
     for (const auto& target : snapshot.targets) {
         if (!target.texture.address && !backend.record_target_layout(cb, target.name, target.exit_layout)) {
             batch.error = "failed to record target layout";
@@ -1405,17 +1321,6 @@ void completion_thread_main(asagiri* instance) {
         }
         if (wait_result == VK_SUCCESS) { instance->release_batch(std::move(snapshot.batch)); }
         else { snapshot.batch.reset(); }
-        if (wait_result == VK_SUCCESS) {
-            std::lock_guard lock(instance->target_mutex);
-            for (auto it = instance->image_cache.begin(); it != instance->image_cache.end();) {
-                if (it->retire_after_serial && it->retire_after_serial <= completed_serial) {
-                    target_image_destroy(instance->loader, instance->device, it->image, it->memory);
-                    it = instance->image_cache.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
         if (pooled && wait_result == VK_SUCCESS) {
             std::lock_guard lock(instance->retire_mutex);
             instance->retire_slots |= 1u << snapshot.slot_id;
@@ -1557,7 +1462,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->host_memory_coherent > 1u) {
+    if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->device_memory_type_index >= VK_MAX_MEMORY_TYPES ||
+        info->host_memory_coherent > 1u) {
         log_refusal(&info->callbacks, info->user_data, true, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
@@ -1676,10 +1582,6 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
         slot.abandoned.reset();
     }
     instance->backend.warn_acquired();
-    for (const auto& entry : instance->image_cache) {
-        target_image_destroy(instance->loader, instance->device, entry.image, entry.memory);
-    }
-    instance->image_cache.clear();
     delete instance;
     return ASAGIRI_RESULT_OK;
 }
@@ -1755,7 +1657,10 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
             for (const auto& bind : snapshot.stream.binds) {
                 if (bind.kind != kBindKindStorage || bind.size == 0) { continue; }
                 const bool already_reported = std::any_of(snapshot.host_ranges.begin(), snapshot.host_ranges.end(),
-                    [&](const RangeWrite& write) { return write.address == bind.addr && write.length == bind.size; });
+                    [&](const RangeWrite& write) { return write.address == bind.addr && write.length == bind.size; }) ||
+                    std::any_of(snapshot.writes.begin(), snapshot.writes.end(), [&](const RangeWrite& write) {
+                        return write.address == bind.addr && write.length == bind.size;
+                    });
                 if (!already_reported) {
                     snapshot.host_ranges.push_back({bind.addr, bind.size, snapshot.sync_token,
                                                     snapshot.completion_fence, 0, 0, {}, serial, 0, false, {}});
@@ -1844,9 +1749,9 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     }
 }
 
-// The current Backend owns images through its target registry. V5 texture removal
-// invalidation is handled by that registry and TextureCache rather than a second image cache.
-void retire_removed_texture(asagiri*, uint64_t, uint64_t) {}
+void retire_removed_texture(asagiri* instance, uint64_t address, uint64_t generation) {
+    instance->backend.remove_target_texture({ASAGIRI_OBJECT_TEXTURE, address, uint32_t(generation)});
+}
 
 extern "C" asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
     return accept_object_event(instance, object, false, kObjectChangedCall);
@@ -1965,18 +1870,7 @@ extern "C" asagiri_result asagiri_target_release(asagiri* instance, const asagir
         return reject_submission(instance, "invalid target release", nullptr, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
     const char* reason = nullptr;
-    const auto old_image = instance->backend.target_image(target->name);
     const auto result = instance->backend.release(*target, reason);
-    if (result == ASAGIRI_RESULT_OK && old_image && instance->backend.target_image(target->name) != old_image) {
-        const auto retire_after = instance->newest_submitted_serial.load(std::memory_order_acquire);
-        std::lock_guard lock(instance->target_mutex);
-        for (auto& image : instance->image_cache) {
-            if (reinterpret_cast<uintptr_t>(image.image) == old_image) {
-                image.retire_after_serial = retire_after;
-                break;
-            }
-        }
-    }
     return reason ? reject_submission(instance, reason, nullptr, result) : result;
 }
 

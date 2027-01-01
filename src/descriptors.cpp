@@ -405,6 +405,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return bank >= 3 && bank <= 17 ? binding(state, stage, 0, bank - 3) : Span{};
     };
+    auto host_override = [&](uint32_t bank) -> const HostBufferOverride* {
+        // NVN UBO banks 3..17 map directly to engine buffer slots 0..14.
+        if (bank < 3 || bank > 17) { return nullptr; }
+        return find_host_override(batch.host_overrides, stage, bank - 3);
+    };
     auto padded = [&](Span span, uint32_t& slot, uint32_t& epoch) {
         // Dynamic and static paths (including memo replay) only reach here
         // for an unaligned address or a span shorter than the shader reads.
@@ -491,6 +496,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
         // Dynamic slots are always drawn from CB3..17 by copy_shader().
         const auto bank = e.source_bank - 3;
+        if (host_override(e.source_bank)) {
+            static_mask |= 1u << bank;
+            continue;
+        }
         const auto& raw = b.ubo[stage][bank];
         Span span = (b.ubo_mask[stage] & (1u << bank)) ? Span{raw.addr, raw.size} : Span{};
         const bool regular = candidate_hit && span.size &&
@@ -864,6 +873,14 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
             const auto d = meta.dynamic_cb_slot[i];
             if (d != UINT8_MAX && (pass.dyn_padded_mask & (1u << d))) { continue; }
+            if (const auto* override_entry = host_override(bank)) {
+                StagingSlice slice;
+                if (!allocate_raw(bytes, slice)) { return false; }
+                copy_host_override_bytes(*override_entry, bytes, slice.mapped);
+                dst.host = host_info(slice, bytes);
+                has_host_ubo = true;
+                continue;
+            }
             auto span = bank_span(bank);
             if (span.valid()) {
                 span.size = std::min<uint64_t>(bytes, span.size);

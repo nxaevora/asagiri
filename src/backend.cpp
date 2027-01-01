@@ -50,7 +50,7 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     user_ = info.user_data;
     callbacks_ = info.callbacks;
     objects_ = &cache;
-    memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent);
+    memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent, info.device_memory_type_index);
     staging.init(device, &vk, &memory_, &resource_destroy_gen_);
     buffers.init(device, &vk, &memory_, &staging, &resource_destroy_gen_);
     textures_.init(device, &vk, &memory_, &resource_destroy_gen_);
@@ -840,6 +840,8 @@ void Batch::reset() noexcept {
     previous_counters.reset();
     recording_started = false;
     images.clear();
+    host_overrides.clear();
+    failed_target_resolves.clear();
     storage_images.clear();
     samplers.clear();
     layout_rollback.clear();
@@ -951,7 +953,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             ctx.barrier(vk, cb);
         }
     } close{record_, *vk_, cb, batch.plan.profile};
-    const VkRecordContext context{cb, vk_->commands};
+    const VkRecordContext context{cb, vk_->commands, nullptr, nullptr, &batch.host_overrides};
     const InlineUpdate update{state, nullptr, error};
     auto replay_bind = [&](const auto& b) {
         // Only private replay can skip a redundant VB bind. Never

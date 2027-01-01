@@ -4,6 +4,7 @@
 
 #include "buffer_ops.h"
 #include "graphics_pipeline.h"
+#include "host_buffer.h"
 #include "texture_cache.h"
 
 #include <algorithm>
@@ -174,6 +175,11 @@ struct IndexedStageData {
 struct PendingTargetImage {
     asagiri_vulkan_handle image = 0, semaphore = 0;
     uint32_t layout = 0, width = 0, height = 0;
+    asagiri_objects::Identity id{};
+    asagiri_texture_desc descriptor{};
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    bool has_id = false;
+    bool has_descriptor = false;
 };
 
 struct NamedTargetEntry {
@@ -185,7 +191,11 @@ struct NamedTargetEntry {
     asagiri_objects::Identity id{};
     bool released = false;
     bool external_image = false;
+    bool pending_remove = false;
     std::optional<PendingTargetImage> pending_external;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    asagiri_texture_desc descriptor{};
+    bool has_descriptor = false;
 };
 
 struct Work {
@@ -377,6 +387,8 @@ struct Batch {
     bool recording_started = false;
     VkDeviceSize counter_cursor = 0;
     std::vector<Image> images;
+    std::vector<HostBufferOverride> host_overrides;
+    std::vector<asagiri_objects::Identity> failed_target_resolves;
     std::set<TextureImage*> storage_images;
     std::vector<Sampler> samplers;
     std::vector<std::pair<TextureImage*, ImageLayoutTracker>> layout_rollback;
@@ -690,6 +702,7 @@ public:
         }
         shaders_.notify(event);
     }
+    void remove_target_texture(asagiri_objects::Identity id);
     QueueState queue;
     StagingRing staging;
     BufferCache buffers;

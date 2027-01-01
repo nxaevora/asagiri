@@ -28,12 +28,13 @@ bool vk_error(std::string& error, const char* call, VkResult result) {
 } // namespace
 
 void DeviceMemoryAllocator::init(VkDevice device, const VulkanLoader* loader, uint32_t host_type_index,
-                                 bool host_coherent) {
+                                 bool host_coherent, uint32_t device_type_index) {
     std::lock_guard lock(mutex_);
     shutdown_locked();
     device_ = device;
     loader_ = loader;
     host_type_index_ = host_type_index;
+    requested_device_type_index_ = device_type_index;
     host_coherent_ = host_coherent;
 }
 
@@ -49,6 +50,7 @@ void DeviceMemoryAllocator::shutdown_locked() {
     dedicated_.clear();
     device_ = VK_NULL_HANDLE;
     loader_ = nullptr;
+    requested_device_type_index_ = UINT32_MAX;
     probed_ = false;
     d24s8_supported_ = false;
 }
@@ -116,10 +118,18 @@ bool DeviceMemoryAllocator::ensure_probed_locked(std::string& error) {
     }
     d24s8_supported_ = result == VK_SUCCESS;
 
-    // ABI v3 supplies only the host type. Prefer a non-host type usable for both buffers and optimal images.
+    // Use the V5-selected memory type when it is compatible with both buffers
+    // and optimal images. Older callers keep the automatic non-host preference.
     const uint32_t common = buffer_req.memoryTypeBits & image_req.memoryTypeBits;
     const uint32_t preferred = common & ~type_bit(host_type_index_);
-    device_type_index_ = common ? std::countr_zero(preferred ? preferred : common) : host_type_index_;
+    if (requested_device_type_index_ != UINT32_MAX) {
+        if (!(common & type_bit(requested_device_type_index_))) {
+            return fail(error, "configured device memory type cannot back buffers and optimal images");
+        }
+        device_type_index_ = requested_device_type_index_;
+    } else {
+        device_type_index_ = common ? std::countr_zero(preferred ? preferred : common) : host_type_index_;
+    }
     probed_ = true;
     return true;
 }
