@@ -45,6 +45,40 @@ void control_reader() {
     check(copies == 1 && barriers == 1 && record.pending_xfb_spans.empty(), "pending control UBO");
 }
 
+void deferred_writes() {
+    static unsigned barriers, updates, copies;
+    static VkPipelineStageFlags expected;
+    VulkanLoader vk;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags, uint32_t n, const VkMemoryBarrier* m, uint32_t,
+                               const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {
+        check(!updates && !copies && !barriers && src == expected && dst == VK_PIPELINE_STAGE_TRANSFER_BIT,
+              "one dependency before all deferred transfers");
+        if (src & VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT) {
+            check(n == 1 && (m->srcAccessMask & VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT) &&
+                  m->dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT, "preserve counter visibility");
+        } else {
+            check(!n && !m, "vertex WAR needs execution ordering only");
+        }
+        ++barriers;
+    };
+    vk.cmdUpdateBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) { ++updates; };
+    vk.cmdCopyBuffer = [](VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*) { ++copies; };
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        RecordContext record;
+        barriers = updates = copies = 0;
+        expected = (mask & 1 ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0) |
+                   (mask & 2 ? VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT : 0);
+        record.sources = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | (expected & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+        record.flush_xfb_control(vk, {});
+        check(!barriers, "no dependency without pending transfers");
+        record.pending_xfb_updates.resize(8);
+        record.pending_xfb_copies.push_back({{}, {}, 0, 4, bool(mask & 2)});
+        record.flush_xfb_control(vk, {});
+        check(barriers == unsigned(mask != 0) && updates == 8 && copies == 1, "deferred transfer batch");
+    }
+}
+
 void owned() {
     RangeTable table;
     auto buffer = std::make_shared<DeviceBuffer>();
@@ -303,6 +337,7 @@ int main() {
     using namespace asagiri_res;
     owned();
     control_reader();
+    deferred_writes();
     render_test::Fixture f;
     check(f.init(), "fixture");
     asagiri_objects::Cache objects;

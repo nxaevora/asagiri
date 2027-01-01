@@ -57,6 +57,8 @@ void RecordContext::defer_control(Span span) {
 void RecordContext::barrier(const VulkanLoader& vk, VkCommandBuffer cb) {
     ++barrier_serial;
     flush_xfb_control(vk, cb);
+    // ALL_GRAPHICS already covers the indexed fetch marker on this barrier.
+    sources &= ~VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
     // Also reset after flushing a deferred span whose command failed to queue.
     written_min = read_min = UINT64_MAX;
     written_max = read_max = 0;
@@ -700,6 +702,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             changed &= ~(((1u << count) - 1) << first);
         }
         if (draw->kind >= kDrawKindIndexed) {
+            // Indexed vertex fetches can cover the remainder of a shared buffer.
+            record_.sources |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
             auto bind = [&](VkBuffer buffer, VkDeviceSize offset, VkIndexType type) {
                 if (shadow.index == buffer && shadow.index_offset == offset && shadow.index_type == type) { return; }
                 vk_->cmdBindIndexBuffer(cb, buffer, offset, type);
