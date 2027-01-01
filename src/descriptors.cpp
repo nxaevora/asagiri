@@ -449,6 +449,66 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         }
         return seen == last.cb2_count;
     };
+    // write_inline appends one record per stamp, even for repeated writes.
+    // A stamp mismatch needs the complete suffix, including overwritten pages.
+    auto prove_writes = [&](const LastStageHit& last, const StageMemo& entry, bool pages_changed) {
+        const auto& plan = batch.plan;
+        if (!last.device_inputs ||
+            last.overflow || last.large_gen != plan.large_write_gen_ || plan.has_large_write ||
+            last.sequence != last.write_count || plan.write_stamp_gen_ != plan.writes.size() ||
+            last.write_count >= plan.writes.size() || entry.has_unaligned_ssbo || entry.static_dev_overflow ||
+            (meta.uses_tex && !meta.memo_tex_handles)) { return false; }
+        const auto constants = bank_span(1);
+        if (last.constants.address != constants.address || last.constants.size != constants.size) { return false; }
+        for (auto mask = meta.ubo_mask; mask; mask &= mask - 1) {
+            const auto slot = std::countr_zero(mask);
+            if (last.static_ubos[slot] != b.ubo[stage][slot] || !bank_span(slot + 3).valid()) { return false; }
+        }
+        if (!pages_changed) { return true; }
+        if (plan.writes.size() - last.write_count > 16) { return false; }
+
+        // A write evicts entire 4 KiB staging pages. Reject shared pages
+        // and masked 64 KiB aliases even for byte-disjoint destinations.
+        uint32_t expected[LastStageHit::kMaxStagePages];
+        std::copy_n(last.epochs, last.bucket_count, expected);
+        const auto& arena = entry.persist_ok ? persist_keys_ : transient_keys_;
+        for (size_t n = last.write_count; n < plan.writes.size(); ++n) {
+            const auto w = plan.writes[n].span;
+            if (!w.valid() || w.size > 64 * 4096) { return false; }
+            const auto end = w.address + w.size - 1;
+            auto disjoint = [&](Span dep) {
+                if (!dep.valid()) { return false; }
+                const auto tail = dep.address + dep.size - 1;
+                if ((dep.address >> 12) <= (end >> 12) && (w.address >> 12) <= (tail >> 12)) { return false; }
+                if ((tail >> 16) - (dep.address >> 16) >= LastStageHit::kMaxStagePages) { return false; }
+                for (auto page = dep.address >> 16; page <= (tail >> 16); ++page) {
+                    for (auto dst = w.address >> 16; dst <= (end >> 16); ++dst) {
+                        if (page != dst && (page & 1023) == (dst & 1023)) { return false; }
+                    }
+                }
+                return true;
+            };
+            if (constants.size && !disjoint(constants)) { return false; }
+            for (auto mask = meta.ubo_mask; mask; mask &= mask - 1) {
+                if (!disjoint(bank_span(3 + std::countr_zero(mask)))) { return false; }
+            }
+            for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+                if (!disjoint(last.handle_ubos[i])) { return false; }
+            }
+            for (unsigned i = 0; i < entry.tex_span_count; ++i) {
+                if (!disjoint(arena.spans[entry.tex_span_begin + i])) { return false; }
+            }
+            for (auto page = w.address >> 16; page <= (end >> 16); ++page) {
+                for (unsigned i = 0; i < last.bucket_count; ++i) {
+                    if (last.buckets[i] == (page & 1023)) { expected[i] = uint32_t(n + 1); }
+                }
+            }
+        }
+        for (unsigned i = 0; i < last.bucket_count; ++i) {
+            if (expected[i] != plan.page_write_epoch_[last.buckets[i]]) { return false; }
+        }
+        return true;
+    };
     auto matches = [&](const LastStageHit& last) {
         const auto& table = persist_stage_memo_[stage];
         if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
@@ -486,11 +546,15 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             const auto old = last.handle_ubos[i];
             if (old.address != cur.address || old.size != cur.size) { return miss(batch.prof_lsh_miss_other); }
         }
+        if (batch.w24_writes && (last.write_serial != batch.plan.serial ||
+            last.sequence != last.write_count || batch.plan.write_stamp_gen_ != batch.plan.writes.size() ||
+            last.write_count > batch.plan.writes.size())) { return miss(batch.prof_lsh_miss_write); }
         if (last.write_count != batch.plan.writes.size()) {
             // Every handle word was CPU-owned at validation. Unchanged bank
             // coverage proves that ownership still holds, even for split handles.
-            if (meta.ssbo_mask || entry.has_host_ubo || last.ubo_rev != b.ubo_rev[stage] ||
-                last.ssbo_bind_rev != batch.ssbo_bind_rev || !last.unchanged(batch.plan)) {
+            if (meta.ssbo_mask || entry.has_host_ubo || last.ssbo_bind_rev != batch.ssbo_bind_rev ||
+                ((last.ubo_rev != b.ubo_rev[stage] || !last.unchanged(batch.plan)) &&
+                 (!batch.w24_writes || !prove_writes(last, entry, !last.unchanged(batch.plan))))) {
                 diag_count(batch.w24_write_reject);
                 if (meta.ssbo_mask || entry.has_host_ubo) { diag_count(batch.w24_write_ssbo_host_tex); }
                 else if (last.ubo_rev != b.ubo_rev[stage]) { diag_count(batch.w24_write_ubo_rev); }
@@ -637,7 +701,24 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         last.pool_rev = b.pool_rev;
         last.tex_gen = tex_gen;
         last.ubo_rev = b.ubo_rev[stage];
-        for (auto mask = static_mask; mask; mask &= mask - 1) {
+        if (batch.w24_writes) {
+            last.write_serial = batch.plan.serial;
+            last.sequence = batch.plan.write_stamp_gen_;
+            last.constants = bank_span(1);
+            last.device_inputs = !pass.dyn_padded_mask && !entry.has_host_ubo && !meta.ssbo_mask;
+            for (const auto& e : meta.entries) {
+                if (e.kind != ASAGIRI_BINDING_CB) { continue; }
+                const auto span = bank_span(e.source_bank);
+                if (!span.valid() || (span.address & 255) || span.size < e.source_offset ||
+                    host_override(e.source_bank)) { last.device_inputs = false; break; }
+            }
+            for (unsigned i = 0; i < meta.memo_tex_bank_count; ++i) {
+                const auto& range = meta.memo_tex_banks[i];
+                const auto span = bank_span(range.bank);
+                if (!span.valid() || range.max_word >= span.size / 4) { last.device_inputs = false; }
+            }
+        }
+        for (auto mask = batch.w24_writes ? meta.ubo_mask : static_mask; mask; mask &= mask - 1) {
             const auto slot = std::countr_zero(mask);
             last.static_ubos[slot] = b.ubo[stage][slot];
         }
@@ -697,9 +778,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             return true;
         };
         if (candidate_hit && last.dynamic_mask == dynamic_mask && same_static()) {
-            if (batch.w24_cb2) {
+            if (batch.w24_cb2 || batch.w24_writes) {
                 if (!reuse(table[last.memo_index])) { return false; }
-                remember(table[last.memo_index]);
+                if (last.ubo_rev != b.ubo_rev[stage] || last.cb2_rev != b.cb2_rev[stage] ||
+                    last.write_count != batch.plan.writes.size()) { remember(table[last.memo_index]); }
             } else {
                 if (last.ubo_rev != b.ubo_rev[stage]) { track_inputs(last); }
                 last.ubo_rev = b.ubo_rev[stage];
@@ -869,9 +951,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (hit) { cached->writes = batch.plan.batch_writes_rev; }
         }
         if (hit) {
-            if (!batch.w24_cb2) { remember(*cached); }
+            if (!batch.w24_cb2 && !batch.w24_writes) { remember(*cached); }
             if (!reuse(*cached)) { return false; }
-            if (batch.w24_cb2) { remember(*cached); }
+            if (batch.w24_cb2 || batch.w24_writes) { remember(*cached); }
             return true;
         }
     }

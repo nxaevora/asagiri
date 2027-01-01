@@ -275,6 +275,10 @@ struct LastStageHit {
     uint32_t large_gen = 0;
     uint8_t bucket_count = 0;
     uint8_t cb2_count = 0;
+    uint64_t write_serial = 0;
+    uint32_t sequence = 0;
+    Span constants{};
+    bool device_inputs = false;
     bool overflow = false, cb2_valid = false;
 
     void track(const BufferPlan& plan, Span span) {
@@ -307,7 +311,7 @@ struct LastStageHit {
 
 struct Batch {
     void reset() noexcept;
-    bool w24_cb2 = false;
+    bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
         return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +

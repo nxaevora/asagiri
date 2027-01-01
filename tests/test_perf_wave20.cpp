@@ -485,7 +485,8 @@ void stamps() {
     cache->end_prepare();
 }
 
-void stage_writes() {
+void stage_writes(bool writes) {
+    set_test_env("ASAGIRI_PROFILE", "1");
     // The VS samples from a handle-only bank distinct from its dynamic UBO.
     Bindings<2> vs{kVs.header, {kVs.entries[0], kFs.entries[1]}};
     vs.header.entry_count = 2;
@@ -506,10 +507,12 @@ void stage_writes() {
     start.insert(start.end() - 14, {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 1, 0, bank, 0, 16, 0});
     CHECK(f.submit(start, kTarget) && verify(f, 0));
     asagiri_test_wait_retired(f.instance);
+    CHECK(asagiri_test_profile(f.instance));
     const auto& p = *asagiri_test_profile(f.instance);
     auto check = [&](uint32_t address, unsigned expected) {
         auto list = start;
         const auto hits = p.last_stage_hits.load();
+        list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 0, 2, 0, bank, 0, 16, 0});
         list.insert(list.end(), {kNvnOpReportValue, 16, 16, 0, 77, 0, address, 0});
         list.insert(list.end(), issue.begin(), issue.end());
         CHECK(f.submit(list, kTarget) && verify(f, 0));
@@ -517,25 +520,29 @@ void stage_writes() {
         CHECK(p.last_stage_hits == hits + expected);
     };
     // The FS has storage bindings and must always use full validation.
-    check(0xd00000, 1);
+    check(0xd00000, writes ? 1 : 0);
+    check(bank + 4096, writes ? 1 : 0);
     check(bank + 64, 0);
     check(kUniform + 64, 0);
     check(kUniform + 1024 * 65536, 0);
     CHECK(p.lsh_miss_write >= 7);
 }
 
-enum class Cb2Change { Unrelated, Primary, Auxiliary, RawUbo, BindImage, TextureGeneration, Eviction };
+enum class Cb2Change { Unrelated, Primary, Auxiliary, RawUbo, BindImage, TextureGeneration, Eviction,
+                       Rebind, Moved, Padded, Repeat, Lost, StalePage, Large, TextureWrite, StaleMemo, Random };
 
+using StageTrace = std::vector<std::pair<uint64_t, uint64_t>>;
 struct Cb2Outcome {
     State state;
     uint64_t fast_hits = 0, cb2_misses = 0, other_misses = 0;
     uint64_t snapshot_uid = 0;
     bool snapshot_valid = false;
     bool ok = false;
+    StageTrace mappings, uploads;
 };
 
-Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
-    Fixture f;
+Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false, bool writes = false) {
+    struct TracedFixture : Fixture { StageTrace mappings; } f;
     CHECK(f.init());
     setup(f);
     auto& texture_pool = f.pools[kTexPool];
@@ -558,6 +565,10 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     if (change == Cb2Change::RawUbo) {
         layout.entries[1] = {2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 2, 32, 0, 0};
     }
+    if (change >= Cb2Change::Rebind) {
+        layout.header.entry_count = 2;
+        layout.entries[1] = kVs.entries[0];
+    }
     f.shaders[1] = {sizeof(asagiri_shader), kVersion, kQuadFragment, std::size(kQuadFragment),
                     &layout, sizeof(layout.header) + layout.header.entry_count * sizeof(asagiri_binding_entry)};
 
@@ -565,7 +576,10 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     Backend backend;
     asagiri_create_info info{};
     info.user_data = &f;
-    info.callbacks.memory_find = Fixture::find;
+    info.callbacks.memory_find = [](void* data, uint64_t address, uint64_t size) {
+        static_cast<TracedFixture*>(data)->mappings.emplace_back(address, size);
+        return Fixture::find(data, address, size);
+    };
     info.callbacks.object_find = Fixture::object;
     info.callbacks.shader_get = [](void* user, uint64_t, uint64_t, uint32_t stage, asagiri_shader* out) {
         *out = static_cast<Fixture*>(user)->shaders.at(stage);
@@ -575,6 +589,7 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     Batch batch;
     batch.plan.serial = 1;
     batch.w24_cb2 = enabled;
+    batch.w24_writes = writes;
     QueueState queue;
     auto& state = queue.state;
     state.bindings.active_program[1] = {kProgram, 1, 2, 2, 1};
@@ -583,6 +598,8 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     state.bindings.cb2_words[1][tex_word] = (1u << 20) | 1u;
     if (combined) { state.bindings.cb2_words[1][24] = 0; }
     state.bindings.cb2_rev[1] = 1;
+    state.bindings.ubo_mask[1] = 1;
+    state.bindings.ubo[1][0] = {kUniform, change == Cb2Change::Padded ? 8u : 16u};
     Profile profile;
     batch.plan.profile = &profile;
     backend.begin_prepare(batch);
@@ -599,7 +616,51 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     const auto hits = batch.prof_last_stage_hits;
     const auto cb2_misses = batch.prof_lsh_miss_cb2;
     const auto other_misses = batch.prof_lsh_miss_other;
+    auto& last = batch.last_stage_hit[1].lookup(captured->uid);
+    auto write = [&](uint64_t addr, uint64_t size = 4) { CHECK(batch.plan.write({addr, size}, error)); };
     switch (change) {
+    case Cb2Change::Random: {
+        uint32_t seed = 27;
+        const auto sample = batch.stages.back().descriptors.view(batch.descriptors)[0].sample_index;
+        for (unsigned i = 0; i < 100000; ++i) {
+            seed = seed * 1664525u + 1013904223u;
+            auto& b = state.bindings;
+            b.ubo[1][1] = {seed, 64};
+            b.ubo_mask[1] |= 2;
+            if (!(seed & 31)) { b.ubo[1][0].addr ^= 256; }
+            ++b.ubo_rev[1];
+            b.cb2_words[1][40] = seed;
+            ++b.cb2_rev[1];
+            if (!(i % 71)) { write(kUniform + 4096); }
+            CHECK(issue());
+            const auto& pass = batch.stages.back();
+            CHECK(pass.dyn_cb[0].address == b.ubo[1][0].addr && pass.dyn_cb[0].size == 16 &&
+                  pass.descriptors.count == 2 && pass.memo_id && pass.dyn_padded_mask == 0);
+            const auto desc = pass.descriptors.view(batch.descriptors);
+            CHECK(desc[0].sample_index == sample);
+        }
+        break;
+    }
+    case Cb2Change::Rebind:
+    case Cb2Change::Moved:
+    case Cb2Change::Padded:
+        state.bindings.ubo[1][1] = {kUniform + 256, 16};
+        state.bindings.ubo_mask[1] |= 2;
+        if (change == Cb2Change::Moved) { state.bindings.ubo[1][0].addr += 256; }
+        ++state.bindings.ubo_rev[1];
+        ++state.bindings.cb2_rev[1];
+        write(0xd00000);
+        break;
+    case Cb2Change::Lost:
+    case Cb2Change::Repeat:
+    case Cb2Change::StalePage:
+        write(change == Cb2Change::Lost ? kUniform : kUniform + 4096);
+        write(kUniform + 4096);
+        if (change == Cb2Change::StalePage) { ++batch.plan.page_write_epoch_[kUniform >> 16]; }
+        break;
+    case Cb2Change::Large: write(0xd00000, 65 * 65536); break;
+    case Cb2Change::TextureWrite: ++state.bindings.ubo_rev[1]; write(kTexture); break;
+    case Cb2Change::StaleMemo: ++last.memo_id; break;
     case Cb2Change::Unrelated:
         state.bindings.cb2_words[1][40] = 0x55;
         ++state.bindings.cb2_rev[1];
@@ -636,7 +697,9 @@ Cb2Outcome cb2_case(bool enabled, Cb2Change change, bool combined = false) {
     const bool ok = issue();
     const auto& latest = batch.last_stage_hit[1].lookup(captured->uid);
     Cb2Outcome out{state, batch.prof_last_stage_hits - hits, batch.prof_lsh_miss_cb2 - cb2_misses,
-                   batch.prof_lsh_miss_other - other_misses, latest.shader_uid, latest.cb2_valid, ok};
+                   batch.prof_lsh_miss_other - other_misses, latest.shader_uid, latest.cb2_valid, ok,
+                   std::move(f.mappings), {}};
+    for (const auto& upload : batch.plan.uploads) { out.uploads.emplace_back(upload.address, upload.source.size); }
     backend.rollback_textures(nullptr);
     return out;
 }
@@ -667,15 +730,35 @@ void cb2_exact() {
     const auto evicted_on = cb2_case(true, Cb2Change::Eviction);
     CHECK(evicted_on.ok && !evicted_on.fast_hits && evicted_on.snapshot_valid && evicted_on.snapshot_uid == 257);
 
+    StageTrace mappings, uploads;
+    for (unsigned flags = 0; flags < 4; ++flags) {
+        auto run = [&](Cb2Change change) { return cb2_case(flags & 1, change, false, flags & 2); };
+        CHECK(run(Cb2Change::Rebind).fast_hits == (flags == 3));
+        CHECK(run(Cb2Change::Repeat).fast_hits == bool(flags & 2));
+        if (flags == 3) {
+            for (auto change : {Cb2Change::Moved, Cb2Change::Padded, Cb2Change::Lost, Cb2Change::StalePage,
+                                Cb2Change::Large, Cb2Change::TextureWrite, Cb2Change::StaleMemo}) {
+                const auto result = run(change);
+                CHECK(!result.fast_hits);
+            }
+        }
+        const auto random = run(Cb2Change::Random);
+        CHECK(random.ok && !random.mappings.empty());
+        if (!flags) { mappings = random.mappings; uploads = random.uploads; }
+        CHECK(random.mappings == mappings && random.uploads == uploads);
+    }
     Batch recycled;
+    recycled.w24_writes = true;
     recycled.w24_cb2 = true;
     auto& prior = recycled.last_stage_hit[1].lookup(1);
+    prior.write_serial = prior.sequence = 1;
     prior.cb2_valid = true;
     prior.cb2_count = 1;
     prior.cb2_indices[0] = 8;
     prior.cb2_values[0] = 0x1234;
     recycled.reset();
-    CHECK(!recycled.w24_cb2 && !recycled.last_stage_hit[1].lookup(1).cb2_valid &&
+    CHECK(!prior.write_serial && !prior.sequence);
+    CHECK(!recycled.w24_writes && !recycled.w24_cb2 && !recycled.last_stage_hit[1].lookup(1).cb2_valid &&
           recycled.last_stage_hit[1].lookup(1).cb2_count == 0);
 }
 } // namespace
@@ -715,9 +798,13 @@ int main() {
     }
     stamps();
     hash_fixture::run();
-    stage_writes();
     cb2_exact();
-    end_to_end_texture_runs();
+    for (unsigned flags = 0; flags < 4; ++flags) {
+        set_test_env("SNX_ARCEUS_ASAGIRI_W24_WRITES", flags & 2 ? "1" : "0");
+        set_test_env("SNX_ARCEUS_ASAGIRI_W24_CB2", flags & 1 ? "1" : "0");
+        stage_writes(flags & 2);
+        end_to_end_texture_runs();
+    }
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
     setup(*f);

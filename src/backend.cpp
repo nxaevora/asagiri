@@ -795,7 +795,7 @@ void Backend::rollback_textures(Profile* profile) noexcept {
 }
 
 void Batch::reset() noexcept {
-    w24_cb2 = false;
+    w24_cb2 = w24_writes = false;
     prep_cache = {};
     max_persist_memo_id = next_sample_id = 0;
     transient_memo_id = kMaxPersistMemoIds + 1;
