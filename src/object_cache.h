@@ -48,15 +48,26 @@ struct ViewLease {
 // A view owns descriptors, but only the bits establish batch membership.
 // The submitter seals the snapshot before handing it to the recorder.
 struct Snapshot {
+    // Only enabled batches allocate this storage. Keep it across pool reuse.
+    std::unique_ptr<ViewLease> view;
     Sparse sparse;
-    std::optional<ViewLease> view;
-    const Owner* pinned(Identity id) const;
-    const Owner& at(Identity id) const;
+    const Owner* pinned_view(Identity id) const;
+    const Owner* pinned(Identity id) const {
+        if (view) { return pinned_view(id); }
+        const auto it = sparse.find(id);
+        return it == sparse.end() ? nullptr : &it->second;
+    }
+    const Owner& at(Identity id) const {
+        if (view) {
+            if (auto* pin = pinned_view(id)) { return *pin; }
+        }
+        return sparse.at(id);
+    }
     bool contains(Identity id) const { return pinned(id) != nullptr; }
     size_t size() const { return sparse.size() + (view ? view->members.count() : 0); }
     bool empty() const { return size() == 0; }
     void clear() {
-        if (view) { view->members.reset(); view.reset(); }
+        if (view) { view->members.reset(); *view = {}; }
         sparse.clear();
     }
 };
@@ -138,10 +149,15 @@ public:
     size_t size() const;
     // The engine may call back into notify during object_find. Never hold the cache mutex across that call.
     const char* capture(const asagiri_op::DecodedOp& op, const asagiri_callbacks& callbacks, void* user, Snapshot& out);
-    const char* pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
-                    const Payload** payload = nullptr, PinCounts* counts = nullptr);
+    [[gnu::always_inline]] const char* pin(Identity id, const asagiri_callbacks& callbacks, void* user,
+                                          Snapshot& out, const Payload** payload = nullptr, PinCounts* counts = nullptr) {
+        if (views_) [[unlikely]] { return pin_impl(id, callbacks, user, out, payload, counts); }
+        return pin_impl(id, callbacks, user, out.sparse, payload, counts);
+    }
 
 private:
+    template<class Pins>
+    const char* pin_impl(Identity, const asagiri_callbacks&, void*, Pins&, const Payload**, PinCounts*);
     struct Entry {
         uint64_t generation;
         std::shared_ptr<const Payload> payload;

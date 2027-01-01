@@ -341,7 +341,8 @@ struct Batch {
     void reset() noexcept;
     bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
-        return (wide_pins ? sizeof(PinCache) + (wide_pins->history ? sizeof(PinCache::History) : 0) : 0) +
+        return (objects.view ? sizeof(asagiri_objects::ViewLease) : 0) +
+               (wide_pins ? sizeof(PinCache) + (wide_pins->history ? sizeof(PinCache::History) : 0) : 0) +
                (plan.shadow ? sizeof(*plan.shadow) : 0) +
                (decode_diag ? sizeof(*decode_diag) : 0) + (pin_diag ? sizeof(*pin_diag) : 0) +
                indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
@@ -369,7 +370,7 @@ struct Batch {
         BufferPlan::WriteStamp stamp{};
     };
     std::array<PaddedHit, 16> padded_hit_cache{};
-    uint32_t stage_memo_epoch = 1;
+    uint32_t stage_memo_epoch = 1, pin_cache_epoch = 1;
     struct ProgramCacheSlot {
         asagiri_vk::ShaderKey key;
         uint32_t epoch = 0;
@@ -410,7 +411,6 @@ struct Batch {
     };
     static constexpr size_t kPinCacheSlots = asagiri_objects::PinDiag::kSlots;
     std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
-    uint32_t pin_cache_epoch = 1;
     std::unique_ptr<PinCache> wide_pins;
     std::unique_ptr<asagiri_op::DecodeDiag> decode_diag;
     std::unique_ptr<asagiri_objects::PinDiag> pin_diag;

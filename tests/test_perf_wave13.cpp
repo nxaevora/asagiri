@@ -278,7 +278,7 @@ struct Wave13Test {
         // must not fall through to a guest memory lookup or a guest VkBuffer.
         Batch host_batch;
         host_batch.plan.serial = 2;
-        host_batch.objects = b.objects;
+        host_batch.objects.sparse = b.objects.sparse;
         State host_state{};
         host_state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         host_state.bindings.set_descriptor_buffer(0, 0, 0, 0x12340000, 256);

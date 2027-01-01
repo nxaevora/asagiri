@@ -366,6 +366,7 @@ void test_alternating_targets(unsigned targets) {
     for (unsigned frame = 0; frame < targets + 6; ++frame) {
         Snapshot baseline, out;
         trial.cache.begin_view(out);
+        check(!baseline.view && out.view, "ordinary snapshots must not allocate view storage");
         const auto target = id(802 + frame % targets);
         if (frame == 1) {
             trial.cache.begin_view(older);
@@ -403,6 +404,10 @@ void test_alternating_targets(unsigned targets) {
             check(c.covered == 803 && c.repeat == 1 && out.sparse.empty(), "alternating coverage");
         }
         window.add(c, true);
+        const auto* storage = out.view.get();
+        out.clear();
+        check(out.view.get() == storage && !out.view->owner && !out.view->counts.attempts &&
+              !out.view->members.any() && !out.view->poisoned, "lease storage retained stale state");
     }
     check(window.full == 6 && !window.warm_locks && !window.total.builds && !window.total.missing &&
           !window.mismatches, "alternating steady state");

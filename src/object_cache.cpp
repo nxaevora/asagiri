@@ -7,7 +7,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <stdexcept>
+#include <type_traits>
 
 namespace {
 
@@ -115,20 +115,14 @@ struct ViewState {
     }
 };
 
-const Owner* Snapshot::pinned(Identity id) const {
-    if (view && view->owner && PinView::eligible(id.kind)) {
+const Owner* Snapshot::pinned_view(Identity id) const {
+    if (view->owner && PinView::eligible(id.kind)) {
         const auto& v = *view->owner;
         const auto slot = v.find(id);
         if (slot < v.size && view->members[slot]) { return &v.items[slot].payload; }
     }
     const auto it = sparse.find(id);
     return it == sparse.end() ? nullptr : &it->second;
-}
-
-const Owner& Snapshot::at(Identity id) const {
-    if (!view) { return sparse.at(id); }
-    if (auto* pin = pinned(id)) { return *pin; }
-    throw std::out_of_range("object not pinned");
 }
 
 bool Cache::enable_views(uint64_t initial_epoch) noexcept {
@@ -140,7 +134,11 @@ bool Cache::enable_views(uint64_t initial_epoch) noexcept {
 }
 
 void Cache::begin_view(Snapshot& snapshot) {
-    auto& lease = snapshot.view.emplace();
+    if (!snapshot.view) {
+        snapshot.view.reset(new (std::nothrow) ViewLease);
+        if (!snapshot.view) { return; }
+    }
+    auto& lease = *snapshot.view;
     std::lock_guard lock(mutex_);
     lease.epoch = views_->epoch.load(std::memory_order_relaxed);
     lease.owner = views_->published;
@@ -176,6 +174,7 @@ static const Payload* admit(ViewLease& lease, const ViewState& state, Identity i
 // Extend only from verified live pins. A stale lease, a callback fill (even
 // a rejected publication), or a failed target pin rules out training.
 void Cache::seal_view(Snapshot& snapshot) noexcept {
+    if (!snapshot.view) { return; }
     auto& lease = *snapshot.view;
     auto& c = lease.counts;
     auto& state = *views_;
@@ -491,9 +490,18 @@ size_t Cache::size() const {
     return live_.size();
 }
 
-const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* user, Snapshot& out,
-                       const Payload** result, PinCounts* counts) {
-    auto* lease = out.view ? &*out.view : nullptr;
+// Select once at the call site. The ordinary specialization takes the
+// original sparse map and has no lease, membership or counter work.
+template<class Pins>
+const char* Cache::pin_impl(Identity id, const asagiri_callbacks& callbacks, void* user, Pins& pins,
+                            const Payload** result, PinCounts* counts) {
+    constexpr bool WithView = std::is_same_v<Pins, Snapshot>;
+    ViewLease* lease = nullptr;
+    if constexpr (WithView) { lease = pins.view.get(); }
+    auto& out = [&]() -> Sparse& {
+        if constexpr (WithView) { return pins.sparse; }
+        else { return pins; }
+    }();
     if (lease) {
         if (const auto* pinned = admit(*lease, *views_, id)) {
             if (result) { *result = pinned; }
@@ -512,7 +520,7 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
         }
         return fail("missing object address or generation");
     }
-    if (auto it = out.sparse.find(id); it != out.sparse.end()) {
+    if (auto it = out.find(id); it != out.end()) {
         if (lease) { ++lease->counts.sparse_hits; }
         if (counts) {
             ++counts->snapshot;
@@ -551,14 +559,14 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
         auto payload = std::make_shared<Payload>();
         if (const char* error = copy_descriptor(desc, *payload)) { return fail(error); }
         cached = std::move(payload);
-        std::shared_ptr<const PinView> retired;
+        std::conditional_t<WithView, std::shared_ptr<const PinView>, std::nullptr_t> retired{};
         if (lease) { ++lease->counts.locks; }
         // A racing change/removal must not be undone by publishing an older engine snapshot.
         std::lock_guard<std::mutex> lock(mutex_);
         if (revision == revision_) {
             const uint64_t dependency = has_backing_pool(*cached) ? pool_revision_ : 0;
             if (epochs_) { epochs_->advance(); }
-            if (views_) { retired = views_->invalidate(id.kind); }
+            if constexpr (WithView) { retired = views_->invalidate(id.kind); }
             const auto result = live_.insert_or_assign(key, Entry{id.generation, cached, dependency});
             if (epochs_) {
                 ++epochs_->mutations.published;
@@ -569,10 +577,13 @@ const char* Cache::pin(Identity id, const asagiri_callbacks& callbacks, void* us
             if (counts) { ++counts->publish_reject; }
         }
     }
-    const auto it = out.sparse.emplace(id, std::move(cached)).first;
+    const auto it = out.emplace(id, std::move(cached)).first;
     if (result) { *result = it->second.get(); }
     return nullptr;
 }
+
+template const char* Cache::pin_impl(Identity, const asagiri_callbacks&, void*, Sparse&, const Payload**, PinCounts*);
+template const char* Cache::pin_impl(Identity, const asagiri_callbacks&, void*, Snapshot&, const Payload**, PinCounts*);
 
 const char* Cache::capture(const asagiri_op::DecodedOp& op, const asagiri_callbacks& callbacks, void* user,
                            Snapshot& out) {
