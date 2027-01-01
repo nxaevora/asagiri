@@ -79,6 +79,9 @@ void dense_binds(Fixture& f) {
     fast->flush_profile_ticks();
     CHECK(profile->prep_ops == 25000 && profile->run_binds == b.binds.size());
     std::string line;
+    profile->rec_access = 120000;
+    profile->rec_sets = 230000;
+    profile->rec_pipe_draw = 340000;
     profile->frames = 1;
     profile->report(Profile::Clock::now(), Profile::fast_now(), false,
                     [](void* out, asagiri_log_level, const char* msg) { *static_cast<std::string*>(out) = msg; }, &line);
@@ -86,11 +89,26 @@ void dense_binds(Fixture& f) {
                      "lsh_miss_dyn=", "lsh_miss_other=", "fin_lookup_us=", "fin_page_copy_us=", "fin_subpage_copy_us="}) {
         CHECK(line.find(key) != std::string::npos);
     }
+    CHECK(line.find("rec_access_us=120.0") != std::string::npos &&
+          line.find("rec_sets_us=230.0") != std::string::npos &&
+          line.find("rec_pipe_draw_us=340.0") != std::string::npos);
+    line.clear();
+    profile->rec_access = 120000;
+    profile->rec_sets = 230000;
+    profile->rec_pipe_draw = 340000;
     profile->w24_diag = true;
     profile->frames = 1;
     profile->report(Profile::Clock::now(), Profile::fast_now(), false,
-                    [](void* out, asagiri_log_level, const char* msg) { *static_cast<std::string*>(out) = msg; }, &line);
-    CHECK(line.find("ASAGIRI_W24_DIAG frames=1") != std::string::npos &&
+                    [](void* out, asagiri_log_level, const char* msg) {
+                        auto& text = *static_cast<std::string*>(out);
+                        if (!text.empty()) { text += '\n'; }
+                        text += msg;
+                    }, &line);
+    CHECK(line.find("ASAGIRI_PROFILE frames=1") != std::string::npos &&
+          line.find("ASAGIRI_W24_DIAG frames=1") != std::string::npos &&
+          line.find("rec_access_us=120.0") != std::string::npos &&
+          line.find("rec_sets_us=230.0") != std::string::npos &&
+          line.find("rec_pipe_draw_us=340.0") != std::string::npos &&
           line.find("lsh_cb2=") != std::string::npos && line.find("bind_tex=") != std::string::npos &&
           line.find("rec_pipe_draw_us=") != std::string::npos);
     CHECK(!profile->prep_ops && !profile->run_binds);

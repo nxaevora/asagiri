@@ -320,6 +320,21 @@ const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, De
                                          DecodedListRange list, std::string& error) {
     PrepTimer timer(batch, batch.prof_state_ticks);
     auto ops = std::span(stream.ops).subspan(list.op_begin, list.op_count);
+    if (batch.plan.profile && batch.plan.profile->w24_diag) {
+        size_t i = 0;
+        while (i < ops.size()) {
+            if (ops[i].code != kNvnOpBindTexture) { ++i; continue; }
+            size_t end = i + 1;
+            while (end < ops.size() && ops[end].code == kNvnOpBindTexture) { ++end; }
+            const auto length = end - i;
+            if (length >= 2) {
+                ++batch.prof_tex_run_count;
+                batch.prof_tex_run_ops += length;
+                batch.prof_tex_run_max = std::max<uint64_t>(batch.prof_tex_run_max, length);
+            }
+            i = end;
+        }
+    }
     for (auto& op : ops) {
         if (batch.plan.profile) {
             switch (op.code) {
@@ -654,6 +669,13 @@ void Batch::flush_profile_ticks() const {
     p.bind_program.fetch_add(prof_bind_program, std::memory_order_relaxed);
     p.bind_tex.fetch_add(prof_bind_tex, std::memory_order_relaxed);
     p.bind_vertex.fetch_add(prof_bind_vertex, std::memory_order_relaxed);
+    if (p.w24_diag) {
+        p.tex_run_count.fetch_add(prof_tex_run_count, std::memory_order_relaxed);
+        p.tex_run_ops.fetch_add(prof_tex_run_ops, std::memory_order_relaxed);
+        auto old = p.tex_run_max.load(std::memory_order_relaxed);
+        while (old < prof_tex_run_max && !p.tex_run_max.compare_exchange_weak(
+                   old, prof_tex_run_max, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
     p.lsh_miss_uid.fetch_add(prof_lsh_miss_uid, std::memory_order_relaxed);
     p.lsh_miss_write.fetch_add(prof_lsh_miss_write, std::memory_order_relaxed);
     p.lsh_miss_cb2.fetch_add(prof_lsh_miss_cb2, std::memory_order_relaxed);

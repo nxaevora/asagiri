@@ -31,6 +31,7 @@ struct Profile {
     Counter fin_pad_hash{}, fin_pad_copy{}, fin_subpage{}, fin_drain_work{}, fin_drain_wait{}, fin_lookup_copy{};
     Counter padded_unaligned{}, padded_short{}, digest_absent{}, digest_changed{}, digest_forced{};
     Counter bind_runs{}, run_binds{}, bind_state{}, bind_program{}, bind_tex{}, bind_vertex{};
+    Counter tex_run_count{}, tex_run_ops{}, tex_run_max{};
     Counter lsh_miss_uid{}, lsh_miss_write{}, lsh_miss_cb2{}, lsh_miss_dyn{}, lsh_miss_other{};
     Counter prep_ops{}, prep_expanded{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
@@ -117,6 +118,7 @@ struct Profile {
         const auto bind_runs_v = average(bind_runs), run_binds_v = average(run_binds);
         const auto bind_state_v = average(bind_state), bind_program_v = average(bind_program);
         const auto bind_tex_v = average(bind_tex), bind_vertex_v = average(bind_vertex);
+        const auto tex_runs_v = average(tex_run_count), tex_run_ops_v = average(tex_run_ops), tex_run_max_v = average(tex_run_max);
         const auto lsh_uid_v = average(lsh_miss_uid), lsh_write_v = average(lsh_miss_write);
         const auto lsh_cb2_v = average(lsh_miss_cb2), lsh_dyn_v = average(lsh_miss_dyn);
         const auto lsh_other_v = average(lsh_miss_other);
@@ -163,7 +165,7 @@ struct Profile {
                       ubo_us, average(memo_ineligible), ssbo_us, micros(hash_wait), self_us,
                       micros(stage_hit), micros(stage_miss), micros(stage_handle), micros(stage_indexed),
                       validate_us, other_us, average(subpage_uploads), average(decode_reallocs),
-                      micros(rec_upload), micros(rec_access), micros(rec_sets), micros(rec_pipe_draw),
+                      micros(rec_upload), rec_access_v, rec_sets_v, rec_pipe_v,
                       micros(rec_ops), micros(rec_targets), micros(rec_shader),
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
                       average(miss_other), average(dyn_back_range), average(dyn_back_pad), average(dyn_back_dev),
@@ -186,11 +188,12 @@ struct Profile {
                           "ASAGIRI_W24_DIAG frames=%llu lsh_uid=%.1f lsh_write=%.1f lsh_cb2=%.1f "
                           "lsh_dyn=%.1f lsh_other=%.1f bind_runs=%.1f run_binds=%.1f "
                           "bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
+                          "tex_runs=%.1f tex_run_ops=%.1f tex_run_max=%.1f "
                           "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                           "rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f",
                           static_cast<unsigned long long>(frame_count), lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v,
                           lsh_other_v, bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v,
-                          bind_vertex_v, prep_state_v, prep_write_v, prep_draw_v,
+                          bind_vertex_v, tex_runs_v, tex_run_ops_v, tex_run_max_v, prep_state_v, prep_write_v, prep_draw_v,
                           rec_access_v, rec_sets_v, rec_pipe_v);
             log(user, ASAGIRI_LOG_INFO, line);
         }
