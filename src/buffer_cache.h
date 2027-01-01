@@ -6,6 +6,9 @@
 #include "profile.h"
 #include "range_table.h"
 #include "staging_ring.h"
+#include "stage_diag.h"
+
+#include <optional>
 
 #include <array>
 #include <bit>
@@ -341,6 +344,7 @@ struct BufferPlan {
         uint64_t dirty_lo = 0, dirty_hi = 0;
         uint32_t count = 0;
     };
+    std::optional<StageDiag> diag;
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
     uint64_t prof_buf_find_ticks = 0, prof_buf_subpage_ticks = 0, prof_buf_defer_ticks = 0;
@@ -386,6 +390,7 @@ struct BufferPlan {
     bool migrated = false;
 
     void reset() noexcept {
+        diag.reset();
         profile = nullptr;
         deferred_padded.clear();
         padded_uploads.clear();
@@ -454,27 +459,51 @@ struct BufferPlan {
 
 // Revalidate only if a write could have touched the cached region.
 // stage() supplies its own inclusive timer around the probe and any fallback.
-inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
-    BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
+template<bool Diagnose>
+inline bool stage_probe(BufferPlan& plan, Span span) {
+    if constexpr (Diagnose) { ++plan.diag->attempts; }
     if (plan.has_large_write || !span.valid() ||
-        span.address + span.size > UINT64_MAX - (BufferPlan::kRegionBytes - 1)) { return false; }
+        span.address + span.size > UINT64_MAX - (BufferPlan::kRegionBytes - 1)) {
+        if constexpr (Diagnose) {
+            ++plan.diag->fallback;
+            ++(plan.has_large_write ? plan.diag->large_write : plan.diag->invalid);
+        }
+        return false;
+    }
     constexpr auto page_bytes = asagiri_mem::kGuestPageBytes;
     const auto page = span.address / page_bytes;
     if (page == (span.address + span.size - 1) / page_bytes) {
         const auto& cached = plan.page_slot(page);
+        if constexpr (Diagnose) { ++plan.diag->single_page; }
         if (cached.page == page && cached.stamp == plan.stamp(span.address)) {
+            if constexpr (Diagnose) { ++plan.diag->page_hit; }
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
-    }
-    for (const auto& way : plan.staged_spans[BufferPlan::span_index(span)]) {
-        if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size &&
-            (way.write_rev == plan.writes.size() || plan.unchanged(span, way.stamp))) {
-            if (plan.profile) { ++plan.span_hits; }
-            return true;
+        if constexpr (Diagnose) {
+            if (cached.page == page) { ++plan.diag->stamp_mismatch; }
+            else if (cached.page != UINT64_MAX) { ++plan.diag->page_conflict; }
         }
     }
+    const auto& ways = plan.staged_spans[BufferPlan::span_index(span)];
+    for (const auto& way : ways) {
+        if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
+        if (way.write_rev != plan.writes.size()) {
+            if constexpr (Diagnose) { ++plan.diag->rev_check; }
+            if (!plan.unchanged(span, way.stamp)) { continue; }
+            if constexpr (Diagnose) { ++plan.diag->rev_hit; }
+        }
+        if constexpr (Diagnose) { ++(&way == ways ? plan.diag->way0 : plan.diag->way1); }
+        if (plan.profile) { ++plan.span_hits; }
+        return true;
+    }
+    if constexpr (Diagnose) { ++plan.diag->fallback; }
     return false;
+}
+
+inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
+    BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
+    return plan.diag ? stage_probe<true>(plan, span) : stage_probe<false>(plan, span);
 }
 
 void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
@@ -497,6 +526,7 @@ public:
         if (!plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
             last.serial == plan.serial &&
             (last.write_rev == plan.writes.size() || plan.unchanged(span, last.stamp))) {
+            if (plan.diag) { ++plan.diag->binding_hit; }
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }

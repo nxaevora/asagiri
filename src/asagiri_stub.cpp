@@ -124,6 +124,7 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
+    bool stage_diag = false;
 #ifdef ASAGIRI_TEST_PUBLICATION
     size_t test_last_texture_run_count = 0;
 #endif
@@ -1297,6 +1298,7 @@ void asagiri_thread_main(asagiri* instance) {
 }
 
 void completion_thread_main(asagiri* instance) {
+    asagiri_res::StageWindow window;
     for (;;) {
         Snapshot snapshot;
         {
@@ -1304,7 +1306,7 @@ void completion_thread_main(asagiri* instance) {
             instance->record_cv.wait(lock, [instance] {
                 return instance->closing.load(std::memory_order_acquire) || !instance->record_ring.empty();
             });
-            if (instance->record_ring.empty()) { return; }
+            if (instance->record_ring.empty()) { break; }
             snapshot = std::move(instance->record_ring.front());
             instance->record_ring.pop_front();
         }
@@ -1322,6 +1324,21 @@ void completion_thread_main(asagiri* instance) {
         }
         instance->backend.staging.reclaim(completed_serial, wait_result == VK_SUCCESS);
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
+        if (const auto& plan = snapshot.batch->plan; plan.diag) {
+            // Split the existing inclusive timers without sampling the clock again.
+            auto diag = *plan.diag;
+            diag.defer_ticks = plan.prof_buf_defer_ticks - diag.scan_ticks;
+            diag.find_ticks = plan.prof_buf_find_ticks;
+            diag.subpage_ticks = plan.prof_buf_subpage_ticks;
+            diag.drain_work_ticks = plan.prof_fin_drain_work_ticks;
+            diag.drain_wait_ticks = plan.prof_fin_drain_wait_ticks;
+            const auto drain = diag.drain_work_ticks + diag.drain_wait_ticks;
+            diag.finish_other_ticks = plan.prof_hash_wait_ticks - std::min(plan.prof_hash_wait_ticks, drain);
+            window.add(diag, snapshot.is_frame_last == 1);
+            if (window.frames >= 600 || window.batches >= 65536) {
+                window.flush(instance->callbacks.log, instance->user_data);
+            }
+        }
         const bool pooled = snapshot.slot_id != kNoSlot;
         // An unconfirmed command buffer must keep every resource it references.
         if (pooled && wait_result != VK_SUCCESS) {
@@ -1347,6 +1364,7 @@ void completion_thread_main(asagiri* instance) {
         }
         instance->submit_cv.notify_all();
     }
+    window.flush(instance->callbacks.log, instance->user_data);
 }
 
 } // namespace
@@ -1508,6 +1526,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     }
 
     try {
+        instance->stage_diag = Profile::enabled(std::getenv("ASAGIRI_W26_STAGE_DIAG")) ||
+                               Profile::enabled(std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG"));
         if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
         instance->w24.cb2 = Profile::strict_switch("ASAGIRI_W24_CB2");
         instance->w24.writes = Profile::strict_switch("ASAGIRI_W24_WRITES");
@@ -1629,6 +1649,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
         Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
+        if (instance->stage_diag) { batch->plan.diag.emplace(); }
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;

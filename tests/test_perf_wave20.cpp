@@ -442,6 +442,62 @@ void end_to_end_texture_runs() {
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }
 
+void stage_counters() {
+    constexpr uint64_t base = 0x800000, page = 4096;
+    constexpr Span span{base, 16};
+    auto batch = std::make_unique<Batch>();
+    auto& plan = batch->plan;
+    CHECK(!plan.diag && !stage_fast_hit(plan, span));
+    auto& d = plan.diag.emplace();
+    auto& slot = plan.page_slot(base / page);
+    auto& ways = plan.staged_spans[BufferPlan::span_index(span)];
+    CHECK(!stage_fast_hit(plan, span));
+    slot.page = base / page;
+    CHECK(stage_fast_hit(plan, span));
+    plan.stamp_write(span);
+    CHECK(!stage_fast_hit(plan, span));
+    slot.page++;
+    ways[0] = {base, 16, 0, plan.staged_spans_epoch, 0, plan.stamp(base)};
+    CHECK(stage_fast_hit(plan, span));
+    std::swap(ways[0], ways[1]);
+    std::string error;
+    CHECK(plan.write({base + 65536, 4}, error));
+    CHECK(stage_fast_hit(plan, span));
+    plan.stamp_write(span);
+    CHECK(!stage_fast_hit(plan, span));
+    plan.has_large_write = true;
+    CHECK(!stage_fast_hit(plan, span));
+    CHECK(d.reconciled() && d.attempts == 7 && d.page_hit == 1 && d.way0 == 1 && d.way1 == 1);
+    CHECK(d.fallback == 4 && d.stamp_mismatch == 1 && d.page_conflict == 3);
+    CHECK(d.rev_check == 2 && d.rev_hit == 1 && d.large_write == 1);
+    StageWindow window;
+    window.add(d, false);
+    batch->reset();
+    CHECK(!plan.diag && !plan.prof_buf_defer_ticks && !plan.prof_hash_wait_ticks);
+    auto& fresh = plan.diag.emplace();
+    CHECK(!fresh.attempts && fresh.reconciled());
+    auto cache = std::make_unique<BufferCache>();
+    auto guest = std::make_unique<Fixture>();
+    guest->memory[base].resize(8 * page);
+    asagiri_callbacks cb{};
+    cb.memory_find = Fixture::find;
+    cache->begin_prepare();
+    plan.mark_written_page(base - page);
+    plan.mark_written_page(base + 3 * page);
+    CHECK(cache->stage(plan, {base, 3 * page}, "vertex", cb, guest.get(), error));
+    CHECK(fresh.boundary_scans == 1 && fresh.pages_probed == 2 && !fresh.boundary_stops);
+    CHECK(fresh.deferred_runs == 1 && fresh.deferred_pages == 3 && fresh.lookups == 1);
+    CHECK(plan.write({base + 12 * page, 4}, error));
+    CHECK(cache->stage(plan, {base, 3 * page}, "vertex", cb, guest.get(), error));
+    CHECK(fresh.slow_revalidated == 1 && fresh.reconciled());
+    cache->end_prepare();
+    window.add(fresh, true);
+    CHECK(window.batches == 2 && window.frames == 1 && window.totals.attempts == 9);
+    CHECK(!window.mismatches && window.totals.reconciled());
+    window.flush(nullptr, nullptr);
+    CHECK(!window.batches && !window.frames && !window.totals.attempts);
+}
+
 void stamps() {
     constexpr uint64_t base = 0x800000, region = 65536;
     auto storage = std::make_unique<BufferPlan>();
@@ -829,8 +885,32 @@ int main() {
         CHECK(Profile::strict_switch(sw.plain));
         set_test_env(sw.prefixed, nullptr);
     }
+    stage_counters();
     stamps();
-    hash_fixture::run();
+    // The last partial window must be logged before destroy returns, even
+    // without the general profiler. Only the literal "1" enables diagnostics.
+    static std::string summary;
+    auto capture = [](void*, asagiri_log_level, const char* text) {
+        if (std::string_view(text).starts_with("asagiri-w26-stage ")) {
+            CHECK(summary.empty());
+            summary = text;
+        }
+    };
+    set_test_env("ASAGIRI_PROFILE", nullptr);
+    set_test_env("ASAGIRI_W26_STAGE_DIAG", "true");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", "0");
+    const auto baseline = hash_fixture::exercise(1, false, capture);
+    CHECK(baseline == hash_fixture::exercise(4, false, capture));
+    CHECK(summary.empty());
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", "1");
+    CHECK(baseline == hash_fixture::exercise(4, true, capture));
+    CHECK(summary.find("batches=1 ") != std::string::npos &&
+          summary.find("mismatches=0 attempts=") != std::string::npos &&
+          summary.find("attempts=0 ") == std::string::npos &&
+          summary.find("finish_other_ticks=") != std::string::npos);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG", nullptr);
+    set_test_env("ASAGIRI_W26_STAGE_DIAG", nullptr);
+    set_test_env("ASAGIRI_PROFILE", "1");
     cb2_exact();
     for (unsigned flags = 0; flags < 4; ++flags) {
         set_test_env("SNX_ARCEUS_ASAGIRI_W24_WRITES", flags & 2 ? "1" : "0");
