@@ -429,6 +429,26 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto diag_count = [&](uint64_t& counter) {
         if (batch.plan.profile && batch.plan.profile->w24_diag) { ++counter; }
     };
+    auto cb2_snapshot_matches = [&](const LastStageHit& last) {
+        if (!batch.w24_cb2 || !last.cb2_valid || !meta.memo_tex_handles || meta.memo_tex_bank_overflow ||
+            meta.uses_cb2_ubo || meta.uses_bank2) { return false; }
+        unsigned seen = 0;
+        auto check_word = [&](uint32_t bank, uint32_t index) {
+            if (bank != 2) { return true; }
+            if (index >= std::size(b.cb2_words[stage]) || seen >= last.cb2_count ||
+                last.cb2_indices[seen] != index || last.cb2_values[seen] != b.cb2_words[stage][index]) {
+                return false;
+            }
+            ++seen;
+            return true;
+        };
+        for (uint8_t i = 0; i < meta.memo_tex_count; ++i) {
+            const auto& source = meta.memo_tex[i];
+            if (!check_word(source.bank, source.offset) ||
+                (source.combined && !check_word(source.aux_bank, source.aux_off))) { return false; }
+        }
+        return seen == last.cb2_count;
+    };
     auto matches = [&](const LastStageHit& last) {
         const auto& table = persist_stage_memo_[stage];
         if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
@@ -450,10 +470,12 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return miss(batch.prof_lsh_miss_other); }
         // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
         if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) {
-            diag_count(batch.w24_cb2_reject);
-            diag_count(meta.uses_bank2 ? batch.w24_cb2_ubo : batch.w24_cb2_handle);
-            diag_count(batch.w24_cb2_changed);
-            return miss(batch.prof_lsh_miss_cb2);
+            if (!cb2_snapshot_matches(last)) {
+                diag_count(batch.w24_cb2_reject);
+                diag_count(meta.uses_bank2 ? batch.w24_cb2_ubo : batch.w24_cb2_handle);
+                diag_count(batch.w24_cb2_changed);
+                return miss(batch.prof_lsh_miss_cb2);
+            }
         }
         if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return miss(batch.prof_lsh_miss_other); }
         // A dynamic UBO can also supply a handle. Its offset alone may
@@ -623,6 +645,28 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             last.handle_ubos[i] = bank_span(meta.memo_tex_banks[i].bank);
         }
         track_inputs(last);
+        last.cb2_count = 0;
+        last.cb2_valid = batch.w24_cb2 && meta.memo_tex_handles && !meta.memo_tex_bank_overflow &&
+                         !meta.uses_cb2_ubo && !meta.uses_bank2;
+        auto save_cb2_word = [&](uint32_t bank, uint32_t index) {
+            if (!last.cb2_valid || bank != 2) { return; }
+            if (index >= std::size(b.cb2_words[stage]) || last.cb2_count == LastStageHit::kMaxCb2Words) {
+                last.cb2_valid = false;
+                last.cb2_count = 0;
+                return;
+            }
+            const auto slot = last.cb2_count++;
+            last.cb2_indices[slot] = uint16_t(index);
+            last.cb2_values[slot] = b.cb2_words[stage][index];
+        };
+        if (last.cb2_valid) {
+            for (uint8_t i = 0; i < meta.memo_tex_count; ++i) {
+                const auto& source = meta.memo_tex[i];
+                save_cb2_word(source.bank, source.offset);
+                if (source.combined) { save_cb2_word(source.aux_bank, source.aux_off); }
+                if (!last.cb2_valid) { break; }
+            }
+        }
     };
     if (eligible) {
         auto& table = persist_stage_memo_[stage];
@@ -653,11 +697,17 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             return true;
         };
         if (candidate_hit && last.dynamic_mask == dynamic_mask && same_static()) {
-            if (last.ubo_rev != b.ubo_rev[stage]) { track_inputs(last); }
-            last.ubo_rev = b.ubo_rev[stage];
-            last.write_count = batch.plan.writes.size();
+            if (batch.w24_cb2) {
+                if (!reuse(table[last.memo_index])) { return false; }
+                remember(table[last.memo_index]);
+            } else {
+                if (last.ubo_rev != b.ubo_rev[stage]) { track_inputs(last); }
+                last.ubo_rev = b.ubo_rev[stage];
+                last.write_count = batch.plan.writes.size();
+                if (!reuse(table[last.memo_index])) { return false; }
+            }
             if (batch.plan.profile) { ++batch.prof_last_stage_hits; }
-            return reuse(table[last.memo_index]);
+            return true;
         }
         if (candidate_hit && batch.plan.profile) { ++batch.prof_lsh_miss_dyn; }
         append_key(pass.shader->uid);
@@ -819,8 +869,10 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             if (hit) { cached->writes = batch.plan.batch_writes_rev; }
         }
         if (hit) {
-            remember(*cached);
-            return reuse(*cached);
+            if (!batch.w24_cb2) { remember(*cached); }
+            if (!reuse(*cached)) { return false; }
+            if (batch.w24_cb2) { remember(*cached); }
+            return true;
         }
     }
     if (batch.plan.profile) { ++batch.prof_memo_miss; }

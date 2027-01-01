@@ -795,6 +795,7 @@ void Backend::rollback_textures(Profile* profile) noexcept {
 }
 
 void Batch::reset() noexcept {
+    w24_cb2 = false;
     prep_cache = {};
     max_persist_memo_id = next_sample_id = 0;
     transient_memo_id = kMaxPersistMemoIds + 1;
@@ -806,6 +807,9 @@ void Batch::reset() noexcept {
         program_cache.fill({});
         ubo_page_cache.fill({});
         stage_memo_epoch = 1;
+    }
+    for (auto& hits : last_stage_hit) {
+        for (auto& last : hits.entries) { last = {}; }
     }
     pipe_rev = 1;
     ssbo_bind_rev = 0;

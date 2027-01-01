@@ -266,12 +266,16 @@ struct PrepareCache {
 // all snapshots, and a table clear or replacement invalidates the index.
 struct LastStageHit {
     static constexpr unsigned kMaxStagePages = 16;
+    static constexpr unsigned kMaxCb2Words = asagiri_vk::kMaxMemoTex * 2;
     uint16_t buckets[kMaxStagePages]{};
     uint32_t epochs[kMaxStagePages]{};
+    uint16_t cb2_indices[kMaxCb2Words]{};
+    uint32_t cb2_values[kMaxCb2Words]{};
     size_t write_count = 0;
     uint32_t large_gen = 0;
     uint8_t bucket_count = 0;
-    bool overflow = false;
+    uint8_t cb2_count = 0;
+    bool overflow = false, cb2_valid = false;
 
     void track(const BufferPlan& plan, Span span) {
         if (!span.size || overflow) { return; }
@@ -303,6 +307,7 @@ struct LastStageHit {
 
 struct Batch {
     void reset() noexcept;
+    bool w24_cb2 = false;
     size_t arena_bytes() const {
         return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
@@ -679,6 +684,7 @@ struct SlotStageSetCache {
 
 class Backend {
     friend struct PrepareTest;
+    friend struct Wave24Cb2Test;
     friend struct Wave13Test;
     friend struct Wave14Test;
     friend struct Wave15Test;

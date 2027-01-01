@@ -1027,6 +1027,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
                                   asagiri_res::QueueState& candidate, const char** out_reason) {
     ProfileTimer timer_total(instance->profile.get(), &Profile::prep_total);
     instance->backend.begin_prepare(*snapshot.batch);
+    snapshot.batch->w24_cb2 = instance->w24.cb2;
     candidate.counters.batch_now_ns = 0;
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
