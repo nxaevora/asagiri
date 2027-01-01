@@ -3,6 +3,7 @@
 #pragma once
 
 #include "buffer_ops.h"
+#include "decode_diag.h"
 #include "graphics_pipeline.h"
 #include "host_buffer.h"
 #include "texture_cache.h"
@@ -313,7 +314,7 @@ struct Batch {
     void reset() noexcept;
     bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
-        return (pin_diag ? sizeof(*pin_diag) : 0) +
+        return (decode_diag ? sizeof(*decode_diag) : 0) + (pin_diag ? sizeof(*pin_diag) : 0) +
                indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
@@ -381,6 +382,7 @@ struct Batch {
     static constexpr size_t kPinCacheSlots = asagiri_objects::PinDiag::kSlots;
     std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
     uint32_t pin_cache_epoch = 1;
+    std::unique_ptr<asagiri_op::DecodeDiag> decode_diag;
     std::unique_ptr<asagiri_objects::PinDiag> pin_diag;
     asagiri_objects::Snapshot objects;
     asagiri_objects::PinCounts* bypass_pin(asagiri_object_kind kind) {

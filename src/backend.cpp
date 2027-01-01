@@ -865,6 +865,7 @@ void Batch::reset() noexcept {
     plan.reset();
     for (auto& stage : staged_ubo) { for (auto& binding : stage) { binding = {}; } }
     for (auto& binding : staged_vb) { binding = {}; }
+    if (decode_diag) { *decode_diag = {}; }
     if (pin_diag) { *pin_diag = {}; }
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});
@@ -1104,6 +1105,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
 
 bool Backend::record_expanded(Batch& batch, VkCommandBuffer cb, State& state, const CompactOp& compact,
                               const DecodedStream& stream, std::string& error) {
+    if (batch.decode_diag) { ++batch.decode_diag->record_expanded; }
     Op op;
     compact.expand(stream, op);
     if (compact.work_index == kNoWorkIndex) {

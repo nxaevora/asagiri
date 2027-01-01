@@ -209,6 +209,66 @@ void texture_runs(Fixture& f) {
     Words second;
     bind(second, 3, 4, 0x50005);
 
+    {
+        auto probe = std::make_unique<DecodeProbe>();
+        auto batch = std::make_unique<Batch>();
+        CHECK(!batch->decode_diag);
+        batch->decode_diag = std::make_unique<DecodeDiag>();
+        auto& d = *batch->decode_diag;
+        DecodedStream stream;
+        Words mix = first;
+        for (int i = 0; i < 2; ++i) {
+            mix.insert(mix.end(), {kNvnOpBindBuffer, 32, 32, 0, 0, 1, 0, 0, 1024, 0, 32, 0});
+        }
+        auto append = [&](const Words& words) {
+            std::string error;
+            const size_t n = words.size() * 4;
+            const auto* data = reinterpret_cast<const uint8_t*>(words.data());
+            bool ok = append_counted(data, n, stream, error, nullptr, true, d);
+            probe->observe(d, data, n, 5, true, ok);
+            return ok;
+        };
+        CHECK(append(mix) && d.logical == 10 && d.physical == 6 && d.texture == 6 &&
+              d.buffer == 2 && d.other == 2 && d.run_headers == 3 && d.side_entries == 7 &&
+              d.raw_bytes == 224 && d.native_bytes == 0 && d.append_growth && d.reserve_growth);
+        auto truncated = mix;
+        truncated.pop_back();
+        CHECK(!append(truncated) && stream.ops.size() == 6 && d.logical == 10 && d.bypass == 1);
+        CHECK(append(mix) && append(mix) && d.reconciled() && d.attempts == 4 &&
+              d.commits == 3 && d.failures == 1 && d.distance_2_4 == 1 && d.distance_1 == 1);
+        batch->reset();
+        CHECK(!d.attempts && !d.physical && !d.probed && !d.record_expanded && d.reconciled());
+
+        // Reusing the same pointer does not establish equality. Vary the last
+        // byte, wire version, mode and length separately.
+        DecodeProbe& fifo = *probe;
+        std::array<uint8_t, 16385> bytes{};
+        auto observe = [&](size_t n, uint32_t version = 5, bool runs = true) {
+            fifo.observe(d, bytes.data(), n, version, runs, true);
+        };
+        observe(16384);
+        bytes[16383] = 1;
+        observe(16384);
+        observe(16384, 4);
+        observe(16384, 5, false);
+        observe(16383);
+        CHECK(!d.reused_bytes);
+        bytes[16383] = 0;
+        observe(16384);
+        CHECK(d.distance_5_16 == 1 && d.reused_bytes == 16384);
+        for (int i = 0; i < 16; ++i) { observe(16385); }
+        observe(0);
+        observe(16384);
+        CHECK(d.bypass == 17 && d.distance_older == 1);
+        for (int i = 0; i < 16; ++i) { observe(1); }
+        const auto hits = d.reused_bytes;
+        observe(16384);
+        CHECK(d.evictions && d.reused_bytes == hits);
+        DecodeDiag max;
+        max.attempts = UINT64_MAX;
+        max.add(max);
+        CHECK(max.saturated && max.attempts == UINT64_MAX);
+    }
     DecodedStream baseline, compact;
     CHECK(append_list(first, baseline, false) && append_list(second, baseline, false));
     CHECK(append_list(first, compact, true) && append_list(second, compact, true));
@@ -325,7 +385,7 @@ struct TextureRunSubmission {
     bool submitted = false;
 };
 
-static std::string pin_log;
+static std::string pin_log, decode_log;
 
 TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) {
     set_test_env("ASAGIRI_PROFILE", "1");
@@ -333,8 +393,10 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) 
     set_test_env("ASAGIRI_W24_TEX_RUN", enabled ? "1" : "0");
     set_test_env("SNX_ARCEUS_ASAGIRI_W24_TEX_RUN", nullptr);
     pin_log.clear();
+    decode_log.clear();
     Fixture f;
     CHECK(f.init([](void*, asagiri_log_level, const char* msg) {
+        if (std::string_view(msg).starts_with("asagiri-w26-decode ")) { decode_log += msg; }
         if (std::string_view(msg).starts_with("asagiri-w26-pin ")) {
             pin_log += msg;
             pin_log += '\n';
@@ -406,10 +468,17 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) 
 void end_to_end_texture_runs() {
     set_test_env("ASAGIRI_W26_PIN_DIAG", "true");
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "0");
+    set_test_env("ASAGIRI_W26_DECODE_DIAG", "0");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG", "1");
     const auto baseline = submit_texture_run(false);
+    CHECK(decode_log.empty());
+    set_test_env("ASAGIRI_W26_DECODE_DIAG", nullptr);
     CHECK(pin_log.empty());
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "1");
     const auto compact = submit_texture_run(true);
+    CHECK(decode_log.find("batches=1 frames=1 rejected=0 mismatches=0 saturated=0 attempts=1 commits=1 failures=0") != std::string::npos);
+    CHECK(decode_log.find(" probed=1 ") != std::string::npos && decode_log.find(" draw=1 ") != std::string::npos);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG", nullptr);
     CHECK(pin_log.find("kind=all rejected=0 batches=1 frames=1 mismatches=0") != std::string::npos &&
           pin_log.find("lookup=7 invalid=0 failure=0") != std::string::npos &&
           pin_log.find("kind=texture ") != std::string::npos && pin_log.find("bypass=1 ") != std::string::npos);
@@ -444,7 +513,11 @@ void end_to_end_texture_runs() {
     const auto failed_baseline = submit_texture_run(false, true);
     CHECK(pin_log.empty());
     set_test_env("ASAGIRI_W26_PIN_DIAG", "1");
+    CHECK(decode_log.empty());
+    set_test_env("ASAGIRI_W26_DECODE_DIAG", "1");
     const auto failed_compact = submit_texture_run(true, true);
+    CHECK(decode_log.find("batches=1 frames=0 rejected=1 mismatches=0 saturated=0 attempts=1 commits=1 failures=0") != std::string::npos);
+    set_test_env("ASAGIRI_W26_DECODE_DIAG", nullptr);
     CHECK(pin_log.find("kind=all rejected=1 batches=1 frames=0 mismatches=0") != std::string::npos &&
           pin_log.find("lookup=6 invalid=0 failure=1") != std::string::npos &&
           pin_log.find("rejected=0 ") == std::string::npos);
