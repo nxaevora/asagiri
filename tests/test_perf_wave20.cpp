@@ -86,6 +86,13 @@ void dense_binds(Fixture& f) {
                      "lsh_miss_dyn=", "lsh_miss_other=", "fin_lookup_us=", "fin_page_copy_us=", "fin_subpage_copy_us="}) {
         CHECK(line.find(key) != std::string::npos);
     }
+    profile->w24_diag = true;
+    profile->frames = 1;
+    profile->report(Profile::Clock::now(), Profile::fast_now(), false,
+                    [](void* out, asagiri_log_level, const char* msg) { *static_cast<std::string*>(out) = msg; }, &line);
+    CHECK(line.find("ASAGIRI_W24_DIAG frames=1") != std::string::npos &&
+          line.find("lsh_cb2=") != std::string::npos && line.find("bind_tex=") != std::string::npos &&
+          line.find("rec_pipe_draw_us=") != std::string::npos);
     CHECK(!profile->prep_ops && !profile->run_binds);
     const auto saved = b.binds.size();
     Words bad{kNvnOpBindBuffer, 32, 32, 0, 0, 0, 1, 0, 64, 0, 16, 0,

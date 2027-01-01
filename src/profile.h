@@ -54,6 +54,7 @@ struct Profile {
     alignas(64) Clock::time_point start = Clock::now();
     uint64_t start_fast = fast_now();
     uint64_t frames = 0;
+    bool w24_diag = false;
     // Only the completion thread formats reports. Keep the growing diagnostic
     // line off its Win64 stack, allocated only when profiling is enabled.
     char line[4096];
@@ -113,6 +114,15 @@ struct Profile {
         const auto self_us = std::max(0.0, prep_us - ubo_us - ssbo_us - texture_us);
         const auto total_us = average(prep_total) / 1000, decode_us = micros(decode), buffer_us = micros(buffer_stage);
         const auto validate_us = micros(prep_validate);
+        const auto bind_runs_v = average(bind_runs), run_binds_v = average(run_binds);
+        const auto bind_state_v = average(bind_state), bind_program_v = average(bind_program);
+        const auto bind_tex_v = average(bind_tex), bind_vertex_v = average(bind_vertex);
+        const auto lsh_uid_v = average(lsh_miss_uid), lsh_write_v = average(lsh_miss_write);
+        const auto lsh_cb2_v = average(lsh_miss_cb2), lsh_dyn_v = average(lsh_miss_dyn);
+        const auto lsh_other_v = average(lsh_miss_other);
+        const auto prep_state_v = micros(prep_state), prep_write_v = micros(prep_write), prep_draw_v = micros(prep_draw);
+        const auto rec_access_v = micros(rec_access), rec_sets_v = micros(rec_sets), rec_pipe_v = micros(rec_pipe_draw);
+        const auto frame_count = frames;
         // Texel buffers bypass the UBO/SSBO wrappers. Subtract the exact
         // buffer time nested in prepare_stage, including these other bindings.
         const auto external_buffer_us = std::max(0.0, buffer_us - micros(stage_buffer));
@@ -158,7 +168,7 @@ struct Profile {
                       average(miss_first_use), average(miss_no_id), average(miss_layout), average(miss_dyn_backing),
                       average(miss_other), average(dyn_back_range), average(dyn_back_pad), average(dyn_back_dev),
                       average(dyn_back_base), average(dyn_back_slab), average(dyn_back_evict),
-                      micros(prep_state), micros(prep_write), micros(prep_draw),
+                      prep_state_v, prep_write_v, prep_draw_v,
                       average(m_new), average(m_stale), average(m_np_host), average(m_np_slice), average(m_np_tex),
                       average(m_short_bytes) / 1024, average(m_clears), average(padded_upload_bytes) / 1024,
                       static_cast<unsigned long long>(padded_slots.load(std::memory_order_relaxed)),
@@ -168,13 +178,25 @@ struct Profile {
                       micros(fin_subpage_copy), average(padded_unaligned), average(padded_short),
                       average(digest_absent), average(digest_changed), average(digest_forced), average(prep_ops),
                       average(prep_expanded),
-                      average(bind_runs), average(run_binds), average(bind_state), average(bind_program), average(bind_tex), average(bind_vertex),
-                      average(lsh_miss_uid), average(lsh_miss_write), average(lsh_miss_cb2), average(lsh_miss_dyn),
-                      average(lsh_miss_other));
+                      bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v, bind_vertex_v,
+                      lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v, lsh_other_v);
+        log(user, ASAGIRI_LOG_INFO, line);
+        if (w24_diag) {
+            std::snprintf(line, sizeof(line),
+                          "ASAGIRI_W24_DIAG frames=%llu lsh_uid=%.1f lsh_write=%.1f lsh_cb2=%.1f "
+                          "lsh_dyn=%.1f lsh_other=%.1f bind_runs=%.1f run_binds=%.1f "
+                          "bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
+                          "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
+                          "rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f",
+                          static_cast<unsigned long long>(frame_count), lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v,
+                          lsh_other_v, bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v,
+                          bind_vertex_v, prep_state_v, prep_write_v, prep_draw_v,
+                          rec_access_v, rec_sets_v, rec_pipe_v);
+            log(user, ASAGIRI_LOG_INFO, line);
+        }
         frames = 0;
         start = now;
         start_fast = now_fast;
-        log(user, ASAGIRI_LOG_INFO, line);
     }
 };
 

@@ -1387,6 +1387,7 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         instance->w24.tex_run = Profile::strict_switch("ASAGIRI_W24_TEX_RUN");
         instance->w24.pipe = Profile::strict_switch("ASAGIRI_W24_PIPE");
         instance->w24.diag = Profile::strict_switch("ASAGIRI_W24_DIAG") && instance->profile != nullptr;
+        if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
         instance->backend.init(instance->device, instance->loader, *info, instance->objects);
     } catch (const std::bad_alloc&) {
         delete instance;
