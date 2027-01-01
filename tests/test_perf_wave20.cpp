@@ -89,6 +89,7 @@ void dense_binds(Fixture& f) {
                      "lsh_miss_dyn=", "lsh_miss_other=", "fin_lookup_us=", "fin_page_copy_us=", "fin_subpage_copy_us="}) {
         CHECK(line.find(key) != std::string::npos);
     }
+    CHECK(line.find("ASAGIRI_W24_DIAG") == std::string::npos);
     CHECK(line.find("rec_access_us=120.0") != std::string::npos &&
           line.find("rec_sets_us=230.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=340.0") != std::string::npos);
@@ -99,11 +100,9 @@ void dense_binds(Fixture& f) {
     profile->w24_cb2_reject = 5;
     profile->w24_cb2_ubo = 2;
     profile->w24_cb2_handle = 3;
-    profile->w24_cb2_same = 1;
     profile->w24_cb2_changed = 4;
     profile->w24_write_reject = 6;
     profile->w24_write_ubo_rev = 2;
-    profile->w24_write_page_disjoint = 1;
     profile->w24_write_page_overlap = 2;
     profile->w24_write_ssbo_host_tex = 1;
     profile->tex_run_count = 7;
@@ -130,6 +129,13 @@ void dense_binds(Fixture& f) {
           line.find("cb2_handle=3.0") != std::string::npos && line.find("write_ubo_rev=2.0") != std::string::npos &&
           line.find("tex_run_max=6.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=") != std::string::npos);
+    auto once = [&](std::string_view key) {
+        const auto first = line.find(key);
+        return first != std::string::npos && line.find(key, first + key.size()) == std::string::npos;
+    };
+    CHECK(once("first=") && once("uid_collision=") && once("serial=") && once("cb2_ubo=") &&
+          once("cb2_handle=") && once("write_ubo_rev=") && once("write_page_overlap=") &&
+          once("write_ssbo_host_tex=") && once("tex_run_max="));
     CHECK(!profile->prep_ops && !profile->run_binds);
     const auto saved = b.binds.size();
     Words bad{kNvnOpBindBuffer, 32, 32, 0, 0, 0, 1, 0, 64, 0, 16, 0,
@@ -228,6 +234,10 @@ void stage_writes() {
 } // namespace
 
 int main() {
+    Batch reset_check;
+    reset_check.w24_first_use = reset_check.w24_cb2_reject = reset_check.prof_tex_run_count = 9;
+    reset_check.reset();
+    CHECK(!reset_check.w24_first_use && !reset_check.w24_cb2_reject && !reset_check.prof_tex_run_count);
 #ifdef _WIN32
     _putenv_s("ASAGIRI_PROFILE", "1");
     _putenv_s("ASAGIRI_W24_DIAG", "true");

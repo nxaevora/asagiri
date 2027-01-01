@@ -675,6 +675,18 @@ void Batch::flush_profile_ticks() const {
         auto old = p.tex_run_max.load(std::memory_order_relaxed);
         while (old < prof_tex_run_max && !p.tex_run_max.compare_exchange_weak(
                    old, prof_tex_run_max, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+        p.w24_first_use.fetch_add(w24_first_use, std::memory_order_relaxed);
+        p.w24_uid_collision.fetch_add(w24_uid_collision, std::memory_order_relaxed);
+        p.w24_serial_mismatch.fetch_add(w24_serial_mismatch, std::memory_order_relaxed);
+        p.w24_cb2_reject.fetch_add(w24_cb2_reject, std::memory_order_relaxed);
+        p.w24_write_reject.fetch_add(w24_write_reject, std::memory_order_relaxed);
+        p.w24_other_reject.fetch_add(w24_other_reject, std::memory_order_relaxed);
+        p.w24_cb2_ubo.fetch_add(w24_cb2_ubo, std::memory_order_relaxed);
+        p.w24_cb2_handle.fetch_add(w24_cb2_handle, std::memory_order_relaxed);
+        p.w24_cb2_changed.fetch_add(w24_cb2_changed, std::memory_order_relaxed);
+        p.w24_write_ubo_rev.fetch_add(w24_write_ubo_rev, std::memory_order_relaxed);
+        p.w24_write_page_overlap.fetch_add(w24_write_page_overlap, std::memory_order_relaxed);
+        p.w24_write_ssbo_host_tex.fetch_add(w24_write_ssbo_host_tex, std::memory_order_relaxed);
     }
     p.lsh_miss_uid.fetch_add(prof_lsh_miss_uid, std::memory_order_relaxed);
     p.lsh_miss_write.fetch_add(prof_lsh_miss_write, std::memory_order_relaxed);
@@ -802,6 +814,10 @@ void Batch::reset() noexcept {
     prof_validate_ticks = prof_decode_reallocs = 0;
     prof_bind_runs = prof_run_binds = prof_bind_state = prof_bind_program = prof_bind_tex = prof_bind_vertex = 0;
     prof_tex_run_count = prof_tex_run_ops = prof_tex_run_max = 0;
+    w24_first_use = w24_uid_collision = w24_serial_mismatch = 0;
+    w24_cb2_reject = w24_write_reject = w24_other_reject = 0;
+    w24_cb2_ubo = w24_cb2_handle = w24_cb2_changed = 0;
+    w24_write_ubo_rev = w24_write_page_overlap = w24_write_ssbo_host_tex = 0;
     prof_lsh_miss_uid = prof_lsh_miss_write = prof_lsh_miss_cb2 = prof_lsh_miss_dyn = prof_lsh_miss_other = 0;
     prof_prep_ops = prof_prep_expanded = 0;
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;

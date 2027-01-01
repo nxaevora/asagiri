@@ -33,8 +33,8 @@ struct Profile {
     Counter bind_runs{}, run_binds{}, bind_state{}, bind_program{}, bind_tex{}, bind_vertex{};
     Counter tex_run_count{}, tex_run_ops{}, tex_run_max{};
     Counter w24_first_use{}, w24_uid_collision{}, w24_serial_mismatch{}, w24_cb2_reject{}, w24_write_reject{}, w24_other_reject{};
-    Counter w24_cb2_ubo{}, w24_cb2_handle{}, w24_cb2_same{}, w24_cb2_changed{};
-    Counter w24_write_ubo_rev{}, w24_write_page_disjoint{}, w24_write_page_overlap{}, w24_write_ssbo_host_tex{};
+    Counter w24_cb2_ubo{}, w24_cb2_handle{}, w24_cb2_changed{};
+    Counter w24_write_ubo_rev{}, w24_write_page_overlap{}, w24_write_ssbo_host_tex{};
     Counter lsh_miss_uid{}, lsh_miss_write{}, lsh_miss_cb2{}, lsh_miss_dyn{}, lsh_miss_other{};
     Counter prep_ops{}, prep_expanded{};
     Counter prep_state{}, prep_write{}, prep_draw{}, stage_buffer{};
@@ -130,8 +130,8 @@ struct Profile {
         const auto serial_v = average(w24_serial_mismatch), cb2_v = average(w24_cb2_reject);
         const auto write_v = average(w24_write_reject), other_reject_v = average(w24_other_reject);
         const auto cb2_ubo_v = average(w24_cb2_ubo), cb2_handle_v = average(w24_cb2_handle);
-        const auto cb2_same_v = average(w24_cb2_same), cb2_changed_v = average(w24_cb2_changed);
-        const auto write_ubo_v = average(w24_write_ubo_rev), write_disjoint_v = average(w24_write_page_disjoint);
+        const auto cb2_changed_v = average(w24_cb2_changed);
+        const auto write_ubo_v = average(w24_write_ubo_rev);
         const auto write_overlap_v = average(w24_write_page_overlap), write_ssbo_v = average(w24_write_ssbo_host_tex);
         const auto prep_state_v = micros(prep_state), prep_write_v = micros(prep_write), prep_draw_v = micros(prep_draw);
         const auto rec_access_v = micros(rec_access), rec_sets_v = micros(rec_sets), rec_pipe_v = micros(rec_pipe_draw);
@@ -201,22 +201,16 @@ struct Profile {
                           "bind_state=%.1f bind_program=%.1f bind_tex=%.1f bind_vertex=%.1f "
                           "tex_runs=%.1f tex_run_ops=%.1f tex_run_max=%.1f "
                           "first=%.1f uid_collision=%.1f serial=%.1f cb2=%.1f write=%.1f other=%.1f "
-                          "cb2_ubo=%.1f cb2_handle=%.1f cb2_same=%.1f cb2_changed=%.1f "
-                          "write_ubo_rev=%.1f write_page_disjoint=%.1f write_page_overlap=%.1f write_ssbo_host_tex=%.1f "
-                          "first=%.1f uid_collision=%.1f serial=%.1f cb2=%.1f write=%.1f other=%.1f "
-                          "cb2_ubo=%.1f cb2_handle=%.1f cb2_same=%.1f cb2_changed=%.1f "
-                          "write_ubo=%.1f write_disjoint=%.1f write_overlap=%.1f write_ssbo_host_tex=%.1f "
+                          "cb2_ubo=%.1f cb2_handle=%.1f cb2_changed=%.1f "
+                          "write_ubo_rev=%.1f write_page_overlap=%.1f write_ssbo_host_tex=%.1f "
                           "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                           "rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f",
                           static_cast<unsigned long long>(frame_count), lsh_uid_v, lsh_write_v, lsh_cb2_v, lsh_dyn_v,
                           lsh_other_v, bind_runs_v, run_binds_v, bind_state_v, bind_program_v, bind_tex_v,
                           bind_vertex_v, tex_runs_v, tex_run_ops_v, tex_run_max_v,
                           first_v, uid_collision_v, serial_v, cb2_v, write_v, other_reject_v,
-                          cb2_ubo_v, cb2_handle_v, cb2_same_v, cb2_changed_v,
-                          write_ubo_v, write_disjoint_v, write_overlap_v, write_ssbo_v,
-                          first_v, uid_collision_v, serial_v, cb2_v, write_v, other_reject_v,
-                          cb2_ubo_v, cb2_handle_v, cb2_same_v, cb2_changed_v,
-                          write_ubo_v, write_disjoint_v, write_overlap_v, write_ssbo_v,
+                          cb2_ubo_v, cb2_handle_v, cb2_changed_v,
+                          write_ubo_v, write_overlap_v, write_ssbo_v,
                           prep_state_v, prep_write_v, prep_draw_v,
                           rec_access_v, rec_sets_v, rec_pipe_v);
             log(user, ASAGIRI_LOG_INFO, line);

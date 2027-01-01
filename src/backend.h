@@ -395,6 +395,10 @@ struct Batch {
     uint64_t prof_draws = 0, prof_xfb_draws = 0;
     uint64_t prof_bind_runs = 0, prof_run_binds = 0, prof_bind_state = 0, prof_bind_program = 0, prof_bind_tex = 0, prof_bind_vertex = 0;
     uint64_t prof_tex_run_count = 0, prof_tex_run_ops = 0, prof_tex_run_max = 0;
+    uint64_t w24_first_use = 0, w24_uid_collision = 0, w24_serial_mismatch = 0;
+    uint64_t w24_cb2_reject = 0, w24_write_reject = 0, w24_other_reject = 0;
+    uint64_t w24_cb2_ubo = 0, w24_cb2_handle = 0, w24_cb2_changed = 0;
+    uint64_t w24_write_ubo_rev = 0, w24_write_page_overlap = 0, w24_write_ssbo_host_tex = 0;
     uint64_t prof_lsh_miss_uid = 0, prof_lsh_miss_write = 0, prof_lsh_miss_cb2 = 0, prof_lsh_miss_dyn = 0, prof_lsh_miss_other = 0;
     uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;
     uint64_t prof_state_ticks = 0, prof_write_ticks = 0, prof_draw_ticks = 0, prof_stage_buffer_ticks = 0;
