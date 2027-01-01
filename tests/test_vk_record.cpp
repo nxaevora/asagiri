@@ -624,6 +624,97 @@ void test_bind_buffer() {
     expect_value("bind_buffer size", entry.size, value.size);
 }
 
+void test_bind_buffer_host_override() {
+    std::vector<uint8_t> pattern(64);
+    for (size_t i = 0; i < pattern.size(); ++i) { pattern[i] = static_cast<uint8_t>((i * 3 + 1) & 0xFFu); }
+    HostBufferOverride override_entry;
+    override_entry.stage = 5;
+    override_entry.slot = 3;
+    override_entry.size = pattern.size();
+    override_entry.bytes = pattern;
+    std::vector<HostBufferOverride> overrides;
+    overrides.push_back(override_entry);
+
+    std::vector<uint8_t> matched(32, 0);
+    put_u32(matched, 0, 1);
+    put_u32(matched, 4, 5);
+    put_u32(matched, 8, 3);
+    put_u32(matched, 12, 1);
+    put_u64(matched, 16, 0x12340000ULL);
+    put_u64(matched, 24, pattern.size());
+    const op::DecodedOp matched_op = decode_single("bind_buffer override decode", op::kNvnOpBindBuffer, matched);
+    Fixture matched_fixture;
+    matched_fixture.context.host_overrides = &overrides;
+    matched_fixture.context.log = capture_log;
+    log_count = 0;
+    if (record_decoded("bind_buffer override record", matched_fixture, matched_op)) {
+        expect_value("bind_buffer override entries", matched_fixture.state.bindings.buffers.size(), size_t{1});
+        if (!matched_fixture.state.bindings.buffers.empty()) {
+            const vkr::BufferBinding& entry = matched_fixture.state.bindings.buffers[0];
+            expect_value("bind_buffer override host size", entry.host_size, uint64_t{64});
+            expect_true("bind_buffer override host data is not NULL", entry.host_data != nullptr);
+            if (entry.host_data != nullptr) {
+                expect_true("bind_buffer override host data matches pattern",
+                            std::memcmp(entry.host_data, pattern.data(), pattern.size()) == 0);
+            }
+            expect_value("bind_buffer override guest size", entry.size, uint64_t{64});
+        }
+        expect_value("bind_buffer override no warning log count", log_count, 0);
+    }
+
+    std::vector<uint8_t> unmatched(32, 0);
+    put_u32(unmatched, 0, 2);
+    put_u32(unmatched, 4, 5);
+    put_u32(unmatched, 8, 4);
+    put_u32(unmatched, 12, 0);
+    put_u64(unmatched, 16, 0x22220000ULL);
+    put_u64(unmatched, 24, 0x80ULL);
+    const op::DecodedOp unmatched_op = decode_single("bind_buffer non-match decode", op::kNvnOpBindBuffer, unmatched);
+    Fixture unmatched_fixture;
+    unmatched_fixture.context.host_overrides = &overrides;
+    unmatched_fixture.context.log = capture_log;
+    if (record_decoded("bind_buffer non-match record", unmatched_fixture, unmatched_op)) {
+        expect_value("bind_buffer non-match entries", unmatched_fixture.state.bindings.buffers.size(), size_t{1});
+        if (!unmatched_fixture.state.bindings.buffers.empty()) {
+            const vkr::BufferBinding& entry = unmatched_fixture.state.bindings.buffers[0];
+            expect_true("bind_buffer non-match keeps guest data", entry.host_data == nullptr);
+            expect_value("bind_buffer non-match host size", entry.host_size, uint64_t{0});
+            expect_value("bind_buffer non-match guest addr", entry.addr, uint64_t{0x22220000ULL});
+            expect_value("bind_buffer non-match guest size", entry.size, uint64_t{0x80ULL});
+        }
+    }
+
+    std::vector<uint8_t> mismatched(32, 0);
+    put_u32(mismatched, 0, 3);
+    put_u32(mismatched, 4, 5);
+    put_u32(mismatched, 8, 3);
+    put_u32(mismatched, 12, 0);
+    put_u64(mismatched, 16, 0x33330000ULL);
+    put_u64(mismatched, 24, 32);
+    const op::DecodedOp mismatched_op = decode_single("bind_buffer size mismatch decode", op::kNvnOpBindBuffer,
+                                                      mismatched);
+    Fixture mismatch_fixture;
+    mismatch_fixture.context.host_overrides = &overrides;
+    mismatch_fixture.context.log = capture_log;
+    log_count = 0;
+    if (record_decoded("bind_buffer size mismatch record", mismatch_fixture, mismatched_op)) {
+        expect_value("bind_buffer size mismatch logs once", log_count, 1);
+        expect_true("bind_buffer size mismatch log text",
+                    last_log.find("host override") != std::string::npos && last_log.find("64") != std::string::npos);
+        expect_value("bind_buffer size mismatch entries", mismatch_fixture.state.bindings.buffers.size(), size_t{1});
+        if (!mismatch_fixture.state.bindings.buffers.empty()) {
+            const vkr::BufferBinding& entry = mismatch_fixture.state.bindings.buffers[0];
+            expect_value("bind_buffer size mismatch guest size", entry.size, uint64_t{32});
+            expect_value("bind_buffer size mismatch host size", entry.host_size, uint64_t{64});
+            expect_true("bind_buffer size mismatch host data is not NULL", entry.host_data != nullptr);
+            if (entry.host_data != nullptr) {
+                expect_true("bind_buffer size mismatch host data matches pattern",
+                            std::memcmp(entry.host_data, pattern.data(), pattern.size()) == 0);
+            }
+        }
+    }
+}
+
 void test_bind_texture() {
     std::vector<uint8_t> legacy(24, 0);
     put_u32(legacy, 0, 3);
@@ -641,6 +732,38 @@ void test_bind_texture() {
     expect_value("bind_texture slot", entry.slot, value.slot);
     expect_value("bind_texture handle", entry.handle, value.handle);
     expect_value("bind_texture plural", entry.plural, value.plural);
+}
+
+void test_set_pool() {
+    std::vector<uint8_t> texture(16, 0);
+    put_u64(texture, 0, 0x1122334455667788ULL);
+    put_u32(texture, 8, 7u);
+    put_u32(texture, 12, 3u);
+    const op::DecodedOp texture_op = decode_single("set_texture_pool decode", op::kNvnOpSetTexturePool, texture);
+    Fixture fixture;
+    if (!record_decoded("set_texture_pool record", fixture, texture_op)) { return; }
+    expect_value("set_texture_pool handle", fixture.state.bindings.texture_pool, 0x1122334455667788ULL);
+    expect_value("set_texture_pool sampler stays 0", fixture.state.bindings.sampler_pool, 0ULL);
+
+    std::vector<uint8_t> sampler(16, 0);
+    put_u64(sampler, 0, 0xAABBCCDDEEFF0011ULL);
+    put_u32(sampler, 8, 11u);
+    put_u32(sampler, 12, 5u);
+    const op::DecodedOp sampler_op = decode_single("set_sampler_pool decode", op::kNvnOpSetSamplerPool, sampler);
+    if (!record_decoded("set_sampler_pool record", fixture, sampler_op)) { return; }
+    expect_value("set_sampler_pool handle", fixture.state.bindings.sampler_pool, 0xAABBCCDDEEFF0011ULL);
+    expect_value("set_sampler_pool texture unchanged", fixture.state.bindings.texture_pool, 0x1122334455667788ULL);
+
+    std::vector<uint8_t> clear(16, 0);
+    const op::DecodedOp clear_texture = decode_single("clear texture pool decode", op::kNvnOpSetTexturePool, clear);
+    if (!record_decoded("clear texture pool record", fixture, clear_texture)) { return; }
+    expect_value("clear texture pool handle", fixture.state.bindings.texture_pool, 0ULL);
+    expect_value("clear texture pool sampler unchanged", fixture.state.bindings.sampler_pool,
+                 0xAABBCCDDEEFF0011ULL);
+
+    const op::DecodedOp clear_sampler = decode_single("clear sampler pool decode", op::kNvnOpSetSamplerPool, clear);
+    if (!record_decoded("clear sampler pool record", fixture, clear_sampler)) { return; }
+    expect_value("clear sampler pool handle", fixture.state.bindings.sampler_pool, 0ULL);
 }
 
 void test_bind_program() {
@@ -889,7 +1012,9 @@ int main() {
     test_bind_vertex_stream();
     test_bind_vertex_attrib();
     test_bind_buffer();
+    test_bind_buffer_host_override();
     test_bind_texture();
+    test_set_pool();
     test_bind_program();
     test_bind_state();
     test_draw();

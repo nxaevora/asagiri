@@ -24,6 +24,8 @@ inline constexpr uint32_t kProgramStageRecordBytes = 112;
 inline constexpr uint32_t kBindStateMaxWords = 5;
 inline constexpr uint32_t kRasterWordCount = 3;
 
+inline constexpr uint32_t kNvnOpSetTexturePool = 1;
+inline constexpr uint32_t kNvnOpSetSamplerPool = 2;
 inline constexpr uint32_t kNvnOpSetRenderTargets = 3;
 inline constexpr uint32_t kNvnOpSetViewport = 4;
 inline constexpr uint32_t kNvnOpSetScissor = 5;
@@ -329,10 +331,16 @@ struct BindTargetName {
     std::string name;
 };
 
+struct SetPool {
+    uint64_t pool = 0;
+    uint32_t generation = 0;
+    uint32_t native_epoch = 0;
+};
+
 using DecodedValue =
     std::variant<Draw, BindTexture, BindBuffer, BindVertexStream, Viewport, Scissor, RenderTargets, Stencil, BlendColor,
                  AlphaRef, DepthRange, ClearColor, ClearDepthStencil, Barrier, BindState, BindProgram, BindVertexAttrib,
-                 SetRaster, EffectPoint, BindTargetName>;
+                 SetRaster, EffectPoint, BindTargetName, SetPool>;
 
 struct DecodedOp {
     uint32_t code = 0;

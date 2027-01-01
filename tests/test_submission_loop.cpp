@@ -269,12 +269,24 @@ struct EngineSubmission {
     VkFence fence = VK_NULL_HANDLE;
 };
 
+struct ObjectFindCall {
+    uint64_t address = 0;
+    uint64_t generation = 0;
+};
+
+struct RangeWrittenCall {
+    uint64_t address = 0;
+    uint64_t length = 0;
+};
+
 struct EngineState {
     TestContext* context = nullptr;
     std::mutex mutex;
     std::condition_variable cv;
     std::vector<CallbackEvent> events;
     std::vector<EngineSubmission> submissions;
+    std::vector<ObjectFindCall> object_find_calls;
+    std::vector<RangeWrittenCall> written_ranges;
     int log_count = 0;
     asagiri_log_level last_log_level = ASAGIRI_LOG_INFO;
     std::string last_log_message;
@@ -311,7 +323,16 @@ void* onMemoryFindRun(void*, uint64_t, uint64_t, uint64_t* outLength) {
     return nullptr;
 }
 
-bool onObjectFind(void*, uint64_t, uint64_t, asagiri_object_desc*) { return false; }
+bool onObjectFind(void* user_data, uint64_t address, uint64_t generation, asagiri_object_desc*) {
+    EngineState* state = static_cast<EngineState*>(user_data);
+    if (state == nullptr) { return false; }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    ObjectFindCall call;
+    call.address = address;
+    call.generation = generation;
+    state->object_find_calls.push_back(call);
+    return false;
+}
 
 asagiri_result onShaderGet(void*, uint64_t, uint64_t, uint32_t, asagiri_shader*) { return ASAGIRI_RESULT_UNSUPPORTED; }
 
@@ -400,7 +421,15 @@ void onFrameDone(void* user_data, uint64_t frame_number) {
 
 asagiri_result onSubmitReadback(void*, asagiri_vulkan_handle, asagiri_vulkan_handle) { return ASAGIRI_RESULT_OK; }
 
-void onRangeGpuWritten(void*, uint64_t, uint64_t) {}
+void onRangeGpuWritten(void* user_data, uint64_t address, uint64_t length) {
+    EngineState* state = static_cast<EngineState*>(user_data);
+    if (state == nullptr) { return; }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    RangeWrittenCall call;
+    call.address = address;
+    call.length = length;
+    state->written_ranges.push_back(call);
+}
 
 asagiri_create_info makeCreateInfo(TestContext& ctx, EngineState& state) {
     asagiri_create_info info{};
@@ -662,6 +691,31 @@ void testSubmissionValidation(TestContext& ctx) {
     submission.is_frame_last = 2;
     submitAndCheck("submission_submit(is_frame_last 2)", &submission);
 
+    uint8_t hostBytes[4] = {1, 2, 3, 4};
+    asagiri_host_buffer_bind hostBind{};
+    hostBind.stage = 2;
+    hostBind.slot = 0;
+    hostBind.size = sizeof(hostBytes);
+    hostBind.data = hostBytes;
+    submission = base;
+    submission.host_buffers = nullptr;
+    submission.host_buffer_count = 1;
+    submitAndCheck("submission_submit(host_buffers NULL)", &submission);
+
+    asagiri_host_buffer_bind badHost = hostBind;
+    badHost.data = nullptr;
+    submission = base;
+    submission.host_buffers = &badHost;
+    submission.host_buffer_count = 1;
+    submitAndCheck("submission_submit(host buffer data NULL)", &submission);
+
+    badHost = hostBind;
+    badHost.size = 0;
+    submission = base;
+    submission.host_buffers = &badHost;
+    submission.host_buffer_count = 1;
+    submitAndCheck("submission_submit(host buffer size 0)", &submission);
+
     submission = base;
     submission.completion_fence = 0;
     const asagiri_result nullReasonResult = asagiri_submission_submit(instance, &submission, nullptr);
@@ -825,6 +879,259 @@ void testSubmissionLoop(TestContext& ctx) {
     delete state;
 }
 
+void appendU32(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+}
+
+void appendU64(std::vector<uint8_t>& out, uint64_t value) {
+    appendU32(out, static_cast<uint32_t>(value & 0xFFFFFFFFu));
+    appendU32(out, static_cast<uint32_t>(value >> 32));
+}
+
+std::vector<uint8_t> makeSetTexturePoolList(uint64_t pool, uint32_t generation, uint32_t native_epoch) {
+    constexpr uint32_t kSetTexturePoolCode = 1u;
+    constexpr uint32_t kSetPoolBytes = 16u;
+    std::vector<uint8_t> list;
+    appendU32(list, kSetTexturePoolCode);
+    appendU32(list, kSetPoolBytes);
+    appendU32(list, kSetPoolBytes);
+    appendU32(list, 0u);
+    appendU64(list, pool);
+    appendU32(list, generation);
+    appendU32(list, native_epoch);
+    return list;
+}
+
+void testPoolValidation(TestContext& ctx) {
+    EngineState state;
+    state.context = &ctx;
+    asagiri_create_info info = makeCreateInfo(ctx, state);
+    asagiri* instance = nullptr;
+    expect_result("pool validation create", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
+    if (instance == nullptr) {
+        expect_true("pool validation create sets instance", false);
+        return;
+    }
+
+    constexpr uint64_t kPoolAddress = 0x12345000ULL;
+    constexpr uint32_t kPoolGeneration = 7u;
+    std::vector<uint8_t> missing_list = makeSetTexturePoolList(kPoolAddress, kPoolGeneration, 1u);
+    asagiri_command_list missing_cl{};
+    missing_cl.size = sizeof(missing_cl);
+    missing_cl.version = ASAGIRI_INTERFACE_VERSION;
+    missing_cl.data = missing_list.data();
+    missing_cl.length = missing_list.size();
+    asagiri_submission missing_submission{};
+    missing_submission.size = sizeof(missing_submission);
+    missing_submission.version = ASAGIRI_INTERFACE_VERSION;
+    missing_submission.command_lists = &missing_cl;
+    missing_submission.command_list_count = 1;
+    missing_submission.sync_token = 101;
+    missing_submission.completion_fence = 0x1234;
+    const char* reason = nullptr;
+    expect_result("non-zero missing pool is refused",
+                  asagiri_submission_submit(instance, &missing_submission, &reason), ASAGIRI_RESULT_UNSUPPORTED);
+    const char* kExpectedMissingReason = "asagiri_submission_submit: texture pool not found";
+    expect_true("missing pool sets texture pool reason",
+                reason != nullptr && std::string(reason) == kExpectedMissingReason);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("missing pool calls object_find once", state.object_find_calls.size() == 1);
+        if (state.object_find_calls.size() == 1) {
+            expect_true("missing pool object_find address", state.object_find_calls[0].address == kPoolAddress);
+            expect_true("missing pool object_find generation", state.object_find_calls[0].generation == kPoolGeneration);
+        }
+        expect_true("missing pool logs once", state.log_count == 1);
+        expect_true("missing pool logs warning", state.last_log_level == ASAGIRI_LOG_WARNING);
+        expect_true("missing pool records no callbacks", state.events.empty());
+        state.log_count = 0;
+        state.last_log_level = ASAGIRI_LOG_INFO;
+        state.last_log_message.clear();
+        state.object_find_calls.clear();
+    }
+
+    VkFenceCreateInfo fence_info{};
+    fence_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    expect_true("create pool fence", ctx.vk.createFence(ctx.device, &fence_info, nullptr, &fence) == VK_SUCCESS);
+    VkSemaphoreCreateInfo semaphore_info{};
+    semaphore_info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    VkSemaphore semaphore = VK_NULL_HANDLE;
+    expect_true("create pool semaphore",
+                ctx.vk.createSemaphore(ctx.device, &semaphore_info, nullptr, &semaphore) == VK_SUCCESS);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        EngineSubmission record;
+        record.sync_token = 102;
+        record.fence = fence;
+        record.signal_semaphore = semaphore;
+        record.has_wait = false;
+        state.submissions.push_back(record);
+    }
+    std::vector<uint8_t> zero_list = makeSetTexturePoolList(0ULL, 9u, 2u);
+    asagiri_command_list zero_cl{};
+    zero_cl.size = sizeof(zero_cl);
+    zero_cl.version = ASAGIRI_INTERFACE_VERSION;
+    zero_cl.data = zero_list.data();
+    zero_cl.length = zero_list.size();
+    const asagiri_vulkan_handle signal_handle = handle_to_u64(semaphore);
+    asagiri_submission zero_submission{};
+    zero_submission.size = sizeof(zero_submission);
+    zero_submission.version = ASAGIRI_INTERFACE_VERSION;
+    zero_submission.command_lists = &zero_cl;
+    zero_submission.command_list_count = 1;
+    zero_submission.sync_token = 102;
+    zero_submission.signal_semaphores = &signal_handle;
+    zero_submission.signal_semaphore_count = 1;
+    zero_submission.completion_fence = handle_to_u64(fence);
+    reason = nullptr;
+    expect_result("zero pool is accepted", asagiri_submission_submit(instance, &zero_submission, &reason),
+                  ASAGIRI_RESULT_OK);
+    expect_true("zero pool sets no reason", reason == nullptr);
+    waitForEventCount(state, 2, "zero pool callbacks");
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("zero pool does not call object_find", state.object_find_calls.empty());
+        expect_true("zero pool does not log", state.log_count == 0);
+        expect_true("zero pool does not fail submit", !state.submit_failed);
+    }
+    expect_result("destroy pool validation instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    if (semaphore != VK_NULL_HANDLE) { ctx.vk.destroySemaphore(ctx.device, semaphore, nullptr); }
+    if (fence != VK_NULL_HANDLE) { ctx.vk.destroyFence(ctx.device, fence, nullptr); }
+}
+
+std::vector<uint8_t> makeStorageDrawList(uint64_t address, uint64_t size) {
+    constexpr uint32_t kBindBufferCode = 13u;
+    constexpr uint32_t kBindBufferPayloadBytes = 32u;
+    constexpr uint32_t kDrawCode = 15u;
+    constexpr uint32_t kDrawPayloadBytes = 40u;
+    std::vector<uint8_t> list;
+    appendU32(list, kBindBufferCode);
+    appendU32(list, kBindBufferPayloadBytes);
+    appendU32(list, kBindBufferPayloadBytes);
+    appendU32(list, 0u);
+    appendU32(list, 1u);
+    appendU32(list, 2u);
+    appendU32(list, 0u);
+    appendU32(list, 0u);
+    appendU64(list, address);
+    appendU64(list, size);
+    appendU32(list, kDrawCode);
+    appendU32(list, kDrawPayloadBytes);
+    appendU32(list, kDrawPayloadBytes);
+    appendU32(list, 0u);
+    for (int i = 0; i < 8; ++i) { appendU32(list, 0u); }
+    appendU64(list, 0ULL);
+    return list;
+}
+
+void testHostBufferOverrides(TestContext& ctx) {
+    EngineState state;
+    state.context = &ctx;
+    asagiri_create_info info = makeCreateInfo(ctx, state);
+    asagiri* instance = nullptr;
+    expect_result("host override create", asagiri_create(&info, &instance), ASAGIRI_RESULT_OK);
+    if (instance == nullptr) {
+        expect_true("host override create sets instance", false);
+        return;
+    }
+
+    VkFence fences[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkSemaphore semaphores[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    for (int i = 0; i < 2; ++i) {
+        VkFenceCreateInfo fenceInfo{};
+        fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        expect_true("create host override fence",
+                    ctx.vk.createFence(ctx.device, &fenceInfo, nullptr, &fences[i]) == VK_SUCCESS);
+        VkSemaphoreCreateInfo semaphoreInfo{};
+        semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        expect_true("create host override semaphore",
+                    ctx.vk.createSemaphore(ctx.device, &semaphoreInfo, nullptr, &semaphores[i]) == VK_SUCCESS);
+    }
+    const uint64_t tokens[2] = {201, 202};
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        for (int i = 0; i < 2; ++i) {
+            EngineSubmission record;
+            record.sync_token = tokens[i];
+            record.fence = fences[i];
+            record.signal_semaphore = semaphores[i];
+            record.has_wait = false;
+            state.submissions.push_back(record);
+        }
+    }
+
+    constexpr uint64_t kStorageAddress = 0x56780000ULL;
+    constexpr uint64_t kStorageSize = 0x100ULL;
+    std::vector<uint8_t> list_bytes = makeStorageDrawList(kStorageAddress, kStorageSize);
+    asagiri_command_list list{};
+    list.size = sizeof(list);
+    list.version = ASAGIRI_INTERFACE_VERSION;
+    list.data = list_bytes.data();
+    list.length = list_bytes.size();
+
+    auto submit = [&instance, &list, &fences, &semaphores](int index, const asagiri_host_buffer_bind* hosts,
+                                                           uint32_t host_count, const char* what) {
+        const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphores[index]);
+        asagiri_submission submission{};
+        submission.size = sizeof(submission);
+        submission.version = ASAGIRI_INTERFACE_VERSION;
+        submission.command_lists = &list;
+        submission.command_list_count = 1;
+        submission.sync_token = index == 0 ? 201 : 202;
+        submission.signal_semaphores = &signalHandle;
+        submission.signal_semaphore_count = 1;
+        submission.completion_fence = handle_to_u64(fences[index]);
+        submission.host_buffer_count = host_count;
+        submission.host_buffers = hosts;
+        const char* reason = nullptr;
+        expect_result(what, asagiri_submission_submit(instance, &submission, &reason), ASAGIRI_RESULT_OK);
+        expect_true("host override submit sets no reason", reason == nullptr);
+    };
+
+    submit(0, nullptr, 0, "submit with no host overrides");
+    waitForEventCount(state, 2, "no host override callbacks");
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("no host override records one range", state.written_ranges.size() == 1);
+        if (state.written_ranges.size() == 1) {
+            expect_true("no host override range address", state.written_ranges[0].address == kStorageAddress);
+            expect_true("no host override range length", state.written_ranges[0].length == kStorageSize);
+        }
+        expect_true("no host override does not log", state.log_count == 0);
+        state.written_ranges.clear();
+    }
+
+    uint8_t hostData[16];
+    for (size_t i = 0; i < sizeof(hostData); ++i) { hostData[i] = static_cast<uint8_t>(0xA0u + i); }
+    asagiri_host_buffer_bind hostBind{};
+    hostBind.stage = 2;
+    hostBind.slot = 0;
+    hostBind.size = sizeof(hostData);
+    hostBind.data = hostData;
+    submit(1, &hostBind, 1, "submit with host override");
+    waitForEventCount(state, 4, "host override callbacks");
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("host override records one matching range", state.written_ranges.size() == 1);
+        if (state.written_ranges.size() == 1) {
+            expect_true("host override range address", state.written_ranges[0].address == kStorageAddress);
+            expect_true("host override range length", state.written_ranges[0].length == kStorageSize);
+        }
+        expect_true("host override does not log", state.log_count == 0);
+        expect_true("host override does not fail submit", !state.submit_failed);
+    }
+
+    expect_result("destroy host override instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    for (int i = 0; i < 2; ++i) {
+        if (semaphores[i] != VK_NULL_HANDLE) { ctx.vk.destroySemaphore(ctx.device, semaphores[i], nullptr); }
+        if (fences[i] != VK_NULL_HANDLE) { ctx.vk.destroyFence(ctx.device, fences[i], nullptr); }
+    }
+}
+
 void testDestroyDrains(TestContext& ctx) {
     EngineState* state = new EngineState();
     state->context = &ctx;
@@ -925,6 +1232,8 @@ int main() {
     testUnsupportedCalls(ctx);
     testSubmissionValidation(ctx);
     testSubmissionLoop(ctx);
+    testPoolValidation(ctx);
+    testHostBufferOverrides(ctx);
     testDestroyDrains(ctx);
     destroyTestContext(ctx);
     return failures == 0 ? 0 : 1;

@@ -11,6 +11,7 @@
 namespace asagiri_op {
 namespace {
 
+constexpr uint32_t kLegacySetPoolBytes = 16;
 constexpr uint32_t kLegacyDrawBytes = 40;
 constexpr uint32_t kLegacyBindTextureBytes = 24;
 constexpr uint32_t kLegacyBindBufferBytes = 32;
@@ -66,6 +67,8 @@ struct OpNameEntry {
 };
 
 constexpr OpNameEntry kOpNames[] = {
+    {kNvnOpSetTexturePool, "SET_TEXTURE_POOL"},
+    {kNvnOpSetSamplerPool, "SET_SAMPLER_POOL"},
     {kNvnOpSetRenderTargets, "SET_RENDER_TARGETS"},
     {kNvnOpSetViewport, "SET_VIEWPORT"},
     {kNvnOpSetScissor, "SET_SCISSOR"},
@@ -136,6 +139,8 @@ const char* find_op_name(uint32_t code) {
 
 bool is_supported_code(uint32_t code) {
     switch (code) {
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool:
         case kNvnOpSetRenderTargets:
         case kNvnOpSetViewport:
         case kNvnOpSetScissor:
@@ -753,9 +758,24 @@ bool decode_bind_target_name(const uint8_t* p, uint32_t raw_bytes, uint32_t nati
     return decode_synthetic_name(p, kBindTargetNameHeaderBytes, name_bytes, raw_bytes, out.name, err);
 }
 
+bool decode_set_pool(const uint8_t* p, uint32_t raw_bytes, uint32_t native_bytes, SetPool& out, EntryError& err) {
+    if (!check_synthetic_header(raw_bytes, native_bytes, kLegacySetPoolBytes, err)) { return false; }
+    out.pool = read_u64(p + 0);
+    out.generation = read_u32(p + 8);
+    out.native_epoch = read_u32(p + 12);
+    return true;
+}
+
 bool decode_entry(uint32_t code, const uint8_t* payload, uint32_t raw_bytes, uint32_t native_bytes, DecodedOp& out,
                   EntryError& err) {
     switch (code) {
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool: {
+            SetPool op;
+            if (!decode_set_pool(payload, raw_bytes, native_bytes, op, err)) { return false; }
+            out.value = std::move(op);
+            return true;
+        }
         case kNvnOpSetRenderTargets: {
             RenderTargets op;
             if (!decode_render_targets(payload, raw_bytes, native_bytes, op, err)) { return false; }

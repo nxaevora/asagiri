@@ -28,8 +28,33 @@ static void check_size(const char* name, size_t size, size_t expected) {
 }
 
 static void check_interface_version() {
-    if (ASAGIRI_INTERFACE_VERSION != 4u) {
-        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 4\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+    if (ASAGIRI_INTERFACE_VERSION != 5u) {
+        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 5\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+        failures++;
+    }
+}
+
+static void check_offset(const char* name, size_t offset, size_t expected) {
+    if (offset != expected) {
+        std::fprintf(stderr, "%s: offset %zu is not %zu\n", name, offset, expected);
+        failures++;
+    }
+}
+
+static void check_create_rejects_wrong_header() {
+    asagiri_create_info info{};
+    info.size = 152;
+    info.version = ASAGIRI_INTERFACE_VERSION;
+    asagiri* out = nullptr;
+    if (asagiri_create(&info, &out) != ASAGIRI_RESULT_INVALID_ARGUMENT || out != nullptr) {
+        std::fprintf(stderr, "asagiri_create accepts create_info size 152\n");
+        failures++;
+    }
+    info.size = sizeof(info);
+    info.version = 4u;
+    out = nullptr;
+    if (asagiri_create(&info, &out) != ASAGIRI_RESULT_INVALID_ARGUMENT || out != nullptr) {
+        std::fprintf(stderr, "asagiri_create accepts interface version 4\n");
         failures++;
     }
 }
@@ -113,10 +138,18 @@ int main() {
     check_struct<asagiri_range>("asagiri_range");
     check_struct<asagiri_target>("asagiri_target");
     check_struct<asagiri_callbacks>("asagiri_callbacks");
-    check_struct<asagiri_create_info>("asagiri_create_info");
+    check_struct_size<asagiri_create_info>("asagiri_create_info", 160);
+    check_offset("asagiri_create_info::device_memory_type_index",
+                 offsetof(asagiri_create_info, device_memory_type_index), 152);
     check_struct<asagiri_command_list>("asagiri_command_list");
     check_struct<asagiri_submission_target>("asagiri_submission_target");
-    check_struct<asagiri_submission>("asagiri_submission");
+    check_struct_size<asagiri_submission>("asagiri_submission", 112);
+    check_offset("asagiri_submission::host_buffer_count", offsetof(asagiri_submission, host_buffer_count), 100);
+    check_offset("asagiri_submission::host_buffers", offsetof(asagiri_submission, host_buffers), 104);
+    check_size("asagiri_host_buffer_bind", sizeof(asagiri_host_buffer_bind), 24);
+    check_offset("asagiri_host_buffer_bind::size", offsetof(asagiri_host_buffer_bind, size), 8);
+    check_offset("asagiri_host_buffer_bind::data", offsetof(asagiri_host_buffer_bind, data), 16);
     check_interface_version();
+    check_create_rejects_wrong_header();
     return failures == 0 ? 0 : 1;
 }

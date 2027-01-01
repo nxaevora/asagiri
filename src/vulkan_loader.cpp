@@ -61,5 +61,9 @@ bool VulkanLoader::loadDevice(VkDevice device, std::string& error) {
     ok = ok && loadDeviceProc(getProc, device, "vkCreateFence", createFence, error);
     ok = ok && loadDeviceProc(getProc, device, "vkDestroyFence", destroyFence, error);
     ok = ok && loadDeviceProc(getProc, device, "vkResetFences", resetFences, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkCreateImage", createImage, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkDestroyImage", destroyImage, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkGetImageMemoryRequirements", getImageMemoryRequirements, error);
+    ok = ok && loadDeviceProc(getProc, device, "vkBindImageMemory", bindImageMemory, error);
     return ok;
 }

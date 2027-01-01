@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 // Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
-#define ASAGIRI_INTERFACE_VERSION 4u
+#define ASAGIRI_INTERFACE_VERSION 5u
 
 // Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
 typedef uint64_t asagiri_vulkan_handle;
@@ -314,6 +314,8 @@ typedef struct asagiri_create_info {
     asagiri_settings settings;
     asagiri_callbacks callbacks;
     void* user_data;
+    // Vulkan memory type index for device-local image memory.
+    uint32_t device_memory_type_index;
 } asagiri_create_info;
 
 // Raw recorded command list bytes. data stays valid for the call.
@@ -332,6 +334,14 @@ typedef struct asagiri_submission_target {
     uint32_t entry_layout;
     uint32_t exit_layout;
 } asagiri_submission_target;
+
+// One host-owned buffer override for the engine buffer binding at stage and slot.
+typedef struct asagiri_host_buffer_bind {
+    uint32_t stage;
+    uint32_t slot;
+    uint64_t size;
+    const void* data;
+} asagiri_host_buffer_bind;
 
 // One queue submission: command lists, sync token, semaphores, target layouts and frame number.
 // sync_token is passed to submission_done and frame_number is passed to frame_done.
@@ -352,6 +362,9 @@ typedef struct asagiri_submission {
     asagiri_vulkan_handle completion_fence;
     // 1 when this submission is the last queue submission of its frame, else 0.
     uint32_t is_frame_last;
+    // Optional host-buffer overrides; host_buffers holds host_buffer_count entries.
+    uint32_t host_buffer_count;
+    const asagiri_host_buffer_bind* host_buffers;
 } asagiri_submission;
 
 // Creates one Asagiri instance. Validates info, out_instance, the nested headers, all callbacks and the handles.
