@@ -22,6 +22,100 @@ static bool sample_dimension(uint32_t type) {
     return true;
 }
 
+namespace {
+
+constexpr uint32_t kAnisotropyOverride = 16;
+
+struct SamplerProbe {
+    std::vector<float> max_anisotropy;
+    std::vector<VkBool32> anisotropy_enable;
+};
+
+PFN_vkCreateSampler original_create_sampler = nullptr;
+SamplerProbe* sampler_probe = nullptr;
+
+VkResult VKAPI_CALL capture_sampler(VkDevice device, const VkSamplerCreateInfo* info,
+                                    const VkAllocationCallbacks* alloc, VkSampler* sampler) {
+    if (sampler_probe) {
+        sampler_probe->max_anisotropy.push_back(info->maxAnisotropy);
+        sampler_probe->anisotropy_enable.push_back(info->anisotropyEnable);
+    }
+    return original_create_sampler(device, info, alloc, sampler);
+}
+
+void patch_texture(Fixture& f, uint32_t type, uint32_t levels, uint32_t depth) {
+    uint32_t tic[8];
+    std::memcpy(tic, f.memory[kTexTable].data() + 32, sizeof(tic));
+    tic[2] = 3u << 21;               // Block-linear header, GVA high words zero.
+    tic[3] = (levels - 1u) << 28;    // Mip count, tile dimensions zero.
+    tic[4] = (type << 23) | 1u;      // Two texels wide.
+    tic[5] = 1u | ((depth - 1u) << 16);
+    tic[7] = (levels - 1u) << 4;     // Select every mip.
+    std::memcpy(f.memory[kTexTable].data() + 32, tic, sizeof(tic));
+    f.memory[kTexture].resize(65536);
+}
+
+void patch_sampler(Fixture& f, uint32_t aniso_index, uint32_t mag, uint32_t min, uint32_t mip) {
+    uint32_t tsc[8];
+    std::memcpy(tsc, f.memory[kSamplerTable].data() + 32, sizeof(tsc));
+    tsc[0] = (tsc[0] & ~(7u << 20)) | ((aniso_index & 7u) << 20);
+    tsc[1] = mag | (min << 4) | (mip << 6);
+    std::memcpy(f.memory[kSamplerTable].data() + 32, tsc, sizeof(tsc));
+}
+
+bool anisotropy_case(const char* name, uint32_t type, uint32_t levels, uint32_t depth,
+                     uint32_t aniso_index, uint32_t mag, uint32_t min, uint32_t mip, uint32_t view_type,
+                     bool shadow, uint32_t override, float expected) {
+    Fixture f;
+    f.max_anisotropy = override;
+    if (!f.init()) {
+        std::fprintf(stderr, "anisotropy %s: init failed\n", name);
+        return false;
+    }
+    setup(f);
+    patch_texture(f, type, levels, depth);
+    patch_sampler(f, aniso_index, mag, min, mip);
+    Bindings<4> layout = kFs;
+    if (view_type != 1 || shadow) {
+        layout.entries[1].aux_flags = (view_type << 16) | (shadow ? 1u << 19 : 0u);
+        f.shaders[1].binding_layout = &layout;
+        f.shaders[1].binding_layout_size = sizeof(layout);
+    }
+    SamplerProbe probe;
+    sampler_probe = &probe;
+    auto& loader = asagiri_test_loader(f.instance);
+    original_create_sampler = loader.createSampler;
+    loader.createSampler = capture_sampler;
+    const bool submitted = f.submit(draw(0, kFloat), kTarget);
+    sampler_probe = nullptr;
+    if (!submitted) {
+        std::fprintf(stderr, "anisotropy %s: submit failed\n", name);
+        return false;
+    }
+    if (probe.max_anisotropy.size() != 1 || probe.max_anisotropy[0] != expected ||
+        probe.anisotropy_enable[0] != (expected > 1.0f ? VK_TRUE : VK_FALSE)) {
+        std::fprintf(stderr, "anisotropy %s: samplers %zu, max %.1f enable %u, expected %.1f\n", name,
+                     probe.max_anisotropy.size(), probe.max_anisotropy.empty() ? 0.0f : probe.max_anisotropy[0],
+                     probe.anisotropy_enable.empty() ? 0u : unsigned(probe.anisotropy_enable[0]), expected);
+        return false;
+    }
+    return true;
+}
+
+bool check_anisotropy() {
+    // Guest anisotropy indices map to 2, 4, 6, 8, 10, 16 (index 0 maps to 1). Only the first case is
+    // eligible for the raise; every other case must keep the guest value.
+    return anisotropy_case("mipmapped 2D linear", 1, 2, 1, 1, 2, 2, 2, 1, false, kAnisotropyOverride, 16.0f) &&
+           anisotropy_case("nearest", 1, 2, 1, 2, 1, 1, 2, 1, false, kAnisotropyOverride, 4.0f) &&
+           anisotropy_case("non-mipmapped", 1, 1, 1, 3, 2, 2, 2, 1, false, kAnisotropyOverride, 6.0f) &&
+           anisotropy_case("3D", 2, 2, 2, 4, 2, 2, 2, 2, false, kAnisotropyOverride, 8.0f) &&
+           anisotropy_case("depth-compare", 1, 2, 1, 5, 2, 2, 2, 1, true, kAnisotropyOverride, 10.0f) &&
+           anisotropy_case("mip-nearest", 1, 2, 1, 1, 2, 2, 1, 1, false, kAnisotropyOverride, 2.0f) &&
+           anisotropy_case("never-lower", 1, 2, 1, 7, 2, 2, 2, 1, false, 4, 16.0f);
+}
+
+} // namespace
+
 int main() {
     for (auto type : {3u, 5u, 2u}) {
         if (!sample_dimension(type)) {
@@ -72,5 +166,6 @@ int main() {
         std::fprintf(stderr, "warm GPU uniform did not reuse scratch\n");
         return 1;
     }
+    if (!check_anisotropy()) { return 1; }
     return 0;
 }

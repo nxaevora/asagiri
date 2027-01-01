@@ -417,6 +417,13 @@ bool Backend::prepare_texture_index(Batch& batch, const State& state, uint32_t& 
     sample.srgb = t.srgb && srgb_convert(tsc.data());
     sample.sampler = decode_tsc(tsc.data(), sample.raw || t.reads_stencil ? FormatKind::Uint : format.kind,
                                 sample.shadow);
+    // Engine anisotropy raises only mipmapped linear 2D samplers and never lowers the guest value.
+    if (max_anisotropy_ > 1 && t.levels > 1 && ((tsc[1] >> 6) & 3) >= 2 &&
+        (sample.type == VK_IMAGE_VIEW_TYPE_2D || sample.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY) &&
+        sample.sampler.min_filter == 1 && sample.sampler.mag_filter == 1 && !sample.sampler.compare_enable &&
+        max_anisotropy_ > sample.sampler.max_aniso) {
+        sample.sampler.max_aniso = static_cast<uint8_t>(max_anisotropy_);
+    }
     uint32_t layer = 0;
     auto image = submit_tex_init_.resolve(t, layer, error);
     if (!image) { return false; }
