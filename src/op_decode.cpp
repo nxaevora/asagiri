@@ -1178,7 +1178,7 @@ bool decode_downsample(const uint8_t* p, uint32_t raw_bytes, uint32_t native_byt
 }
 
 // Keep one opcode-to-type mapping for both decoders and the recorder.
-template<class Visitor>
+template<bool general_only = false, class Visitor>
 bool dispatch(uint32_t code, Visitor visit) {
     switch (code) {
         case kNvnOpSetTexturePool:
@@ -1201,9 +1201,11 @@ bool dispatch(uint32_t code, Visitor visit) {
         case kNvnOpSetAlphaRef:
             return visit.template operator()<AlphaRef>(decode_alpha_ref);
         case kNvnOpBindTexture:
-            return visit.template operator()<BindTexture>(decode_bind_texture);
+            if constexpr (general_only) { return false; }
+            else { return visit.template operator()<BindTexture>(decode_bind_texture); }
         case kNvnOpBindBuffer:
-            return visit.template operator()<BindBuffer>(decode_bind_buffer);
+            if constexpr (general_only) { return false; }
+            else { return visit.template operator()<BindBuffer>(decode_bind_buffer); }
         case kNvnOpBindState:
             return visit.template operator()<BindState>(decode_bind_state);
         case kNvnOpDraw:
@@ -1262,7 +1264,13 @@ bool dispatch(uint32_t code, Visitor visit) {
     }
 }
 
+// Keep the large decoded temporaries and switch spills off the bind path.
 template<class Visitor>
+[[gnu::noinline]] bool visit_general(uint32_t code, Visitor& visit) {
+    return dispatch<true, Visitor&>(code, visit);
+}
+
+template<bool small = false, class Visitor>
 DecodeResult walk(const uint8_t* data, size_t length, Visitor visit) {
     if (!data && length) {
         return fail(DecodeResultCode::InvalidArgument, "data is NULL with length " + std::to_string(length));
@@ -1301,9 +1309,28 @@ DecodeResult walk(const uint8_t* data, size_t length, Visitor visit) {
                             std::to_string(remaining - kEntryHeaderBytes) + " remain");
         }
         const uint8_t* payload = entry + kEntryHeaderBytes;
-        if (!dispatch(code, [&]<class T>(auto decode) {
+        auto general = [&] {
+            auto typed = [&]<class T>(auto decode) {
                 return visit.template operator()<T>(code, offset, payload, raw_bytes, native_bytes, decode, err);
-            })) {
+            };
+            if constexpr (small) { return visit_general(code, typed); }
+            else { return dispatch(code, typed); }
+        };
+        bool ok;
+        if constexpr (small) {
+            if (code == kNvnOpBindBuffer) {
+                ok = visit.template operator()<BindBuffer>(code, offset, payload, raw_bytes, native_bytes,
+                                                           decode_bind_buffer, err);
+            } else if (code == kNvnOpBindTexture) {
+                ok = visit.template operator()<BindTexture>(code, offset, payload, raw_bytes, native_bytes,
+                                                            decode_bind_texture, err);
+            } else {
+                ok = general();
+            }
+        } else {
+            ok = general();
+        }
+        if (!ok) {
             if (err.code == DecodeResultCode::Ok) { set_error(err, DecodeResultCode::UnsupportedOp, "unsupported op code"); }
             return fail(err.code, where() + ": " + err.reason);
         }
@@ -1377,7 +1404,7 @@ void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs, bool texture
     if (texture_runs_enabled) { grow(texture_runs, std::min<size_t>(bytes / 48, 40 * 1024)); }
 }
 
-template<bool counted>
+template<bool counted, bool small = false>
 static bool append_list(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
                         uint64_t* reallocs, ProgramDecode programs, bool texture_runs_enabled, DecodeDiag* d) {
     const size_t begin = out.ops.size(), first_word = out.arena.size(), first_bind = out.binds.size();
@@ -1395,7 +1422,7 @@ static bool append_list(const uint8_t* data, size_t length, DecodedStream& out, 
                 out.reserve_bytes(length, reallocs, texture_runs_enabled);
             }
         }
-        auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
+        auto result = walk<small>(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
             ++logical_count;
             if constexpr (counted) {
@@ -1609,6 +1636,12 @@ static bool append_list(const uint8_t* data, size_t length, DecodedStream& out, 
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
                                   uint64_t* reallocs, ProgramDecode programs, bool texture_runs_enabled) {
     return append_list<false>(data, length, out, error, reallocs, programs, texture_runs_enabled, nullptr);
+}
+
+bool append_small(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
+                  uint64_t* reallocs, bool texture_runs_enabled) {
+    return append_list<false, true>(data, length, out, error, reallocs, ProgramDecode::Submission,
+                                    texture_runs_enabled, nullptr);
 }
 
 bool append_counted(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,

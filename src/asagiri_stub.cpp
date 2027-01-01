@@ -161,7 +161,7 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
-    bool stage_diag = false, wide_pins = false;
+    bool stage_diag = false, wide_pins = false, decode_small = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1110,6 +1110,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
             const auto* data = static_cast<const uint8_t*>(source.data);
             const bool ok = diag
                 ? asagiri_op::append_counted(data, source.length, stream, error, reallocs, instance->w24.tex_run, *diag)
+                : instance->decode_small
+                ? asagiri_op::append_small(data, source.length, stream, error, reallocs, instance->w24.tex_run)
                 : asagiri_op::decode_command_stream_append(data, source.length, stream, error, reallocs,
                                                             asagiri_op::ProgramDecode::Submission, instance->w24.tex_run);
             if (diag) {
@@ -1530,6 +1532,8 @@ const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return ins
 
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri* instance) { return instance->backend.queue; }
 
+bool asagiri_test_decode_small(asagiri* instance) { return instance->decode_small; }
+
 size_t asagiri_test_last_texture_run_count(asagiri* instance) {
     return instance->test_last_texture_run_count;
 }
@@ -1691,15 +1695,15 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         instance->w24.tex_run = Profile::strict_switch("ASAGIRI_W24_TEX_RUN");
         instance->w24.pipe = Profile::strict_switch("ASAGIRI_W24_PIPE");
         instance->w24.diag = Profile::strict_switch("ASAGIRI_W24_DIAG") && instance->profile != nullptr;
+        auto inactive = [](const char* key) {
+            auto* value = std::getenv(key);
+            return !value || !std::strcmp(value, "0");
+        };
         const auto* shadow = std::getenv("ASAGIRI_W26_BUFFER_SHADOW");
         const auto* shadow_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW");
         if ((shadow && std::strcmp(shadow, "0")) || (shadow_alias && std::strcmp(shadow_alias, "0"))) {
             auto pair_ok = [&](const char* a, const char* b) {
                 return valid(a) && valid(b) && (!a || !b || !std::strcmp(a, b));
-            };
-            auto inactive = [](const char* key) {
-                auto* value = std::getenv(key);
-                return !value || !std::strcmp(value, "0");
             };
             if (pair_ok(shadow, shadow_alias) && instance->stage_diag &&
                 pair_ok(std::getenv("ASAGIRI_W26_STAGE_DIAG"), std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_DIAG")) &&
@@ -1713,6 +1717,22 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
             } else if (instance->callbacks.log) {
                 instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
                     "ASAGIRI_W26_BUFFER_SHADOW disabled. Require literal 1 and standalone W26_STAGE_DIAG=1");
+            }
+        }
+        const auto* small = std::getenv("ASAGIRI_W26_DECODE_SMALL");
+        const auto* small_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL");
+        if ((small && std::strcmp(small, "0")) || (small_alias && std::strcmp(small_alias, "0"))) {
+            if (valid(small) && valid(small_alias) && (!small || !small_alias || !std::strcmp(small, small_alias)) &&
+                !instance->decode && !instance->stage_diag && !instance->rejected_pins && !instance->wide_pins &&
+                inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
+                inactive("ASAGIRI_W26_BUFFER_SHADOW") && inactive("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW") &&
+                inactive("ASAGIRI_W26_PAGE_INDEX") && inactive("SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX") &&
+                inactive("ASAGIRI_W26_WRITE_MASK") && inactive("SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK") &&
+                inactive("ASAGIRI_W26_FINISH_RUN") && inactive("SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN")) {
+                instance->decode_small = true;
+            } else if (instance->callbacks.log) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                    "ASAGIRI_W26_DECODE_SMALL disabled. Require literal 1 without competing probes or pin cache");
             }
         }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }

@@ -12,6 +12,7 @@ asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
 const void* asagiri_test_pooled_batch(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri*);
+bool asagiri_test_decode_small(asagiri*);
 size_t asagiri_test_last_texture_run_count(asagiri*);
 
 namespace asagiri_res {
@@ -384,7 +385,7 @@ struct TextureRunSubmission {
     std::vector<std::pair<uint64_t, uint64_t>> object_calls;
     State state;
     uint64_t bind_tex = 0, run_entries = 0;
-    bool submitted = false;
+    bool submitted = false, small = false;
 };
 
 static std::string pin_log, decode_log;
@@ -445,6 +446,7 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false, 
     g_texture_run_reads = &reads;
     const auto before = asagiri_test_queue_state(f.instance).state;
     TextureRunSubmission result;
+    result.small = asagiri_test_decode_small(f.instance);
     result.submitted = f.submit(list, fail_middle ? 0 : kTarget);
     g_texture_run_reads = nullptr;
     const auto after = asagiri_test_queue_state(f.instance).state;
@@ -470,7 +472,9 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false, 
     return result;
 }
 
-void end_to_end_texture_runs() {
+void end_to_end_texture_runs(bool check_split) {
+    set_test_env("ASAGIRI_W26_DECODE_SMALL", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL", nullptr);
     set_test_env("ASAGIRI_W26_PIN_DIAG", "true");
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "0");
     set_test_env("ASAGIRI_W26_DECODE_DIAG", "0");
@@ -553,6 +557,26 @@ void end_to_end_texture_runs() {
     CHECK(submit_texture_run(false).object_calls == baseline.object_calls);
     set_test_env("ASAGIRI_W26_PIN_CACHE", nullptr);
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", nullptr);
+    if (check_split) {
+        CHECK(!baseline.small);
+        set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL", "1");
+        const auto split = submit_texture_run(true);
+        CHECK(split.small && split.pixels == baseline.pixels && split.object_calls == baseline.object_calls &&
+              split.state.bindings == baseline.state.bindings && split.run_entries == 3);
+        set_test_env("ASAGIRI_W26_DECODE_SMALL", "0");
+        CHECK(!submit_texture_run(false).small);
+        set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_SMALL", nullptr);
+        set_test_env("ASAGIRI_W26_DECODE_SMALL", "true");
+        CHECK(!submit_texture_run(false).small);
+        set_test_env("ASAGIRI_W26_DECODE_SMALL", "1");
+        const auto failed = submit_texture_run(false, true);
+        CHECK(failed.small && !failed.submitted && failed.object_calls == failed_baseline.object_calls &&
+              failed.state.bindings == failed_baseline.state.bindings);
+        set_test_env("ASAGIRI_W26_DECODE_DIAG", "1");
+        CHECK(!submit_texture_run(false).small);
+        set_test_env("ASAGIRI_W26_DECODE_DIAG", nullptr);
+        set_test_env("ASAGIRI_W26_DECODE_SMALL", nullptr);
+    }
     set_test_env("ASAGIRI_W24_TEX_RUN", nullptr);
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }
@@ -1130,7 +1154,7 @@ int main() {
         set_test_env("SNX_ARCEUS_ASAGIRI_W24_WRITES", flags & 2 ? "1" : "0");
         set_test_env("SNX_ARCEUS_ASAGIRI_W24_CB2", flags & 1 ? "1" : "0");
         stage_writes(flags & 2);
-        end_to_end_texture_runs();
+        end_to_end_texture_runs(flags == 0);
     }
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());

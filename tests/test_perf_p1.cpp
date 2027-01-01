@@ -4,6 +4,8 @@
 #include "op_decode.h"
 #include "vk_record.h"
 
+#include <algorithm>
+#include <cstring>
 #include <cstdlib>
 #include <cstdio>
 #include <random>
@@ -111,7 +113,131 @@ void* operator new(size_t n) {
 void operator delete(void* p, size_t) noexcept { ::operator delete(p); }
 #endif
 
+namespace {
+void check_small(const std::vector<uint8_t>& all_ops) {
+    using Words = std::vector<uint32_t>;
+    const Words buffer{kNvnOpBindBuffer, 32, 32, 0, 0, 1, 3, 0, 42, 1, 4096, 1};
+    const Words texture{kNvnOpBindTexture, 24, 24, 0, 1, 2, 42, 1, 1, 0};
+    auto native = [](Words words) {
+        words[1] += 32;
+        words[2] += 8;
+        words[3] = 24;
+        words.insert(words.end(), {91, 92, kNativeVersion, 24, 123, 2, 9, 1});
+        return words;
+    };
+    auto join = [](Words a, const Words& b) {
+        a.insert(a.end(), b.begin(), b.end());
+        return a;
+    };
+    auto same_texture = [](BindTexture a, BindTexture b) {
+        check(a.stage == b.stage && a.slot == b.slot && a.handle == b.handle && a.plural == b.plural &&
+              a.texture == b.texture && a.generation == b.generation && a.resolved == b.resolved &&
+              a.has_native == b.has_native, "small texture fields");
+    };
+    for (bool runs : {false, true}) {
+        DecodedStream ref, got;
+        auto compare = [&](const uint8_t* p, size_t n, bool valid) {
+            std::string a, b;
+            uint64_t ra = 0, rb = 0;
+            const auto before = ref.lists.size();
+            const auto ops = got.ops.size(), words = got.arena.size(), binds = got.binds.size();
+            const auto textures = got.texture_runs.size();
+            const bool ok = decode_command_stream_append(p, n, ref, a, &ra, ProgramDecode::Submission, runs);
+            check(ok == valid && append_small(p, n, got, b, &rb, runs) == ok && a == b &&
+                  ref.status == got.status && ra == rb, "small status, first error and growth");
+            if (!valid) {
+                check(got.ops.size() == ops && got.arena.size() == words && got.binds.size() == binds &&
+                      got.texture_runs.size() == textures, "small prefix survives failure");
+            }
+            check(got.lists.size() == before + valid && ref.ops.size() == got.ops.size() &&
+                  ref.arena == got.arena && ref.binds.size() == got.binds.size() &&
+                  ref.texture_runs.size() == got.texture_runs.size(), "small storage and rollback");
+            for (size_t i = 0; i < ref.lists.size(); ++i) {
+                auto x = ref.lists[i], y = got.lists[i];
+                check(x.op_begin == y.op_begin && x.op_count == y.op_count &&
+                      x.logical_count == y.logical_count, "small list boundaries");
+            }
+            for (size_t i = 0; i < ref.ops.size(); ++i) {
+                auto& x = ref.ops[i];
+                auto& y = got.ops[i];
+                check(x.code == y.code && x.offset == y.offset && x.flags == y.flags &&
+                      x.work_index == y.work_index, "small op header");
+                if (x.code == kBindBufferRun) {
+                    check(x.bind_run.first == y.bind_run.first && x.bind_run.count == y.bind_run.count, "buffer run");
+                } else if (x.code == kBindTextureRun) {
+                    check(x.texture_run.first == y.texture_run.first && x.texture_run.count == y.texture_run.count,
+                          "texture run");
+                } else if (x.code == kNvnOpBindTexture) {
+                    same_texture(x.copy_inline<BindTexture>(), y.copy_inline<BindTexture>());
+                } else if (x.code == kNvnOpBindBuffer) {
+                    check(!std::memcmp(x.data, y.data, sizeof(x.data)), "standalone buffer");
+                }
+            }
+            for (size_t i = 0; i < ref.binds.size(); ++i) {
+                auto x = ref.binds[i], y = got.binds[i];
+                check(x.addr == y.addr && x.size == y.size && x.kind == y.kind && x.stage == y.stage &&
+                      x.slot == y.slot && !y.pad, "small buffer payload");
+            }
+            for (size_t i = 0; i < ref.texture_runs.size(); ++i) {
+                check(ref.texture_runs[i].offset == got.texture_runs[i].offset, "small texture offset");
+                same_texture(ref.texture_runs[i].bind, got.texture_runs[i].bind);
+            }
+        };
+        auto list = [&](const Words& w, bool valid = true) {
+            compare(reinterpret_cast<const uint8_t*>(w.data()), w.size() * 4, valid);
+        };
+        list(buffer);
+        list(join(buffer, native(buffer)));
+        check(got.ops.size() == 2 && got.ops.front().bind_run.count == 1, "separate buffer lists");
+        list(texture);
+        list(join(native(texture), texture));
+        list(join(join(native(buffer), texture), {kNvnOpBarrier, 8, 8, 0, 42, 0}));
+        for (auto fields : {Words{4, 0, 0}, Words{1, 256, 0}, Words{1, 0, 256}, Words{3, 1, 0},
+                            Words{3, 0, 4}, Words{3, 0, 3}}) {
+            auto w = buffer;
+            std::copy(fields.begin(), fields.end(), w.begin() + 4);
+            list(w);
+            list(native(w));
+        }
+        compare(all_ops.data(), all_ops.size(), true);
+        const auto prefix = join(join(texture, texture), join(buffer, buffer));
+        for (auto w : {native(buffer), native(texture)}) {
+            w[w.size() - 6] = 0;
+            list(join(prefix, w), false);
+            w[w.size() - 6] = kNativeVersion;
+            w[w.size() - 5] = 8;
+            list(join(prefix, w), false);
+        }
+        for (auto code : {kNvnOpBindBuffer, kNvnOpBindTexture}) {
+            list(join(prefix, {code}), false);
+            list(join(prefix, {code, 8, 8, 0, 0, 0}), false);
+            list(join(prefix, {code, 0, 0xfffffff8u, 8}), false);
+            list(join(prefix, {code, 32, 32, 0}), false);
+            list(join(prefix, {code | 0x10000u, 0, 0, 0}), false);
+        }
+#ifndef ASAGIRI_TSAN
+        // Reserve everything except the list boundary. Fail after both run
+        // arrays have been populated and the texture compaction pass has run.
+        for (bool split : {false, true}) {
+            DecodedStream s;
+            s.reserve_bytes(512, nullptr, runs);
+            s.binds.reserve(4);
+            std::string error;
+            const auto* data = reinterpret_cast<const uint8_t*>(prefix.data());
+            fail_next = true;
+            bool ok = split ? append_small(data, prefix.size() * 4, s, error, nullptr, runs)
+                            : decode_command_stream_append(data, prefix.size() * 4, s, error, nullptr,
+                                                           ProgramDecode::Submission, runs);
+            check(!ok && s.status == DecodeResultCode::OutOfMemory && s.ops.empty() && s.lists.empty() &&
+                  s.binds.empty() && s.texture_runs.empty() && s.arena.empty(), "small late growth rollback");
+        }
+#endif
+    }
+}
+} // namespace
+
 void check_stream(const std::vector<uint8_t>& wire) {
+    check_small(wire);
     static_assert(sizeof(CompactOp) == 64);
     std::vector<uint8_t> list;
     for (unsigned i = 0; i < 500; ++i) { list.insert(list.end(), wire.begin(), wire.end()); }
