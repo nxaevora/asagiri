@@ -47,6 +47,11 @@ struct VulkanLoader {
     PFN_vkDestroyFence destroyFence = nullptr;
     PFN_vkResetFences resetFences = nullptr;
 
+    PFN_vkCreateImage createImage = nullptr;
+    PFN_vkDestroyImage destroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements getImageMemoryRequirements = nullptr;
+    PFN_vkBindImageMemory bindImageMemory = nullptr;
+
     ~VulkanLoader();
     VulkanLoader() = default;
     VulkanLoader(const VulkanLoader&) = delete;

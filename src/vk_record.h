@@ -6,6 +6,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#include "host_buffer.h"
 #include "op_decode.h"
 
 #include <vulkan/vulkan.h>
@@ -66,6 +67,8 @@ struct BufferBinding {
     uint32_t plural = 0;
     uint64_t addr = 0;
     uint64_t size = 0;
+    const uint8_t* host_data = nullptr;
+    uint64_t host_size = 0;
 };
 
 struct TextureBinding {
@@ -87,6 +90,8 @@ struct BindingTable {
     std::vector<BufferBinding> buffers;
     std::vector<TextureBinding> textures;
     std::vector<ProgramBinding> programs;
+    uint64_t texture_pool = 0;
+    uint64_t sampler_pool = 0;
 };
 
 struct ClearColorIntent {
@@ -131,6 +136,7 @@ struct VkRecordContext {
     VkCommandFns functions;
     VkRecordLogFn log = nullptr;
     void* log_user_data = nullptr;
+    const std::vector<HostBufferOverride>* host_overrides = nullptr;
 };
 
 enum class VkRecordResultCode : uint32_t {

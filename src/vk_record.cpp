@@ -258,6 +258,9 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
             return require_value<EffectPoint>(op, code, reason);
         case kNvnOpBindTargetName:
             return require_value<BindTargetName>(op, code, reason);
+        case kNvnOpSetTexturePool:
+        case kNvnOpSetSamplerPool:
+            return require_value<SetPool>(op, code, reason);
         default:
             code = VkRecordResultCode::UnsupportedOp;
             reason = "unsupported op " + op_label(op.code);
@@ -265,7 +268,7 @@ bool validate_op(const VkRecordContext& context, const DecodedOp& op, VkRecordRe
     }
 }
 
-void store_buffer_binding(BindingTable& table, const BindBuffer& op) {
+void store_buffer_binding(const VkRecordContext& context, BindingTable& table, const BindBuffer& op) {
     BufferBinding entry;
     entry.kind = op.kind;
     entry.stage = op.stage;
@@ -273,6 +276,20 @@ void store_buffer_binding(BindingTable& table, const BindBuffer& op) {
     entry.plural = op.plural;
     entry.addr = op.addr;
     entry.size = op.size;
+    if (context.host_overrides != nullptr) {
+        const HostBufferOverride* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot);
+        if (override_entry != nullptr) {
+            if (override_entry->size != op.size && context.log != nullptr) {
+                const std::string message = "record_command_list: buffer binding stage " +
+                                            std::to_string(op.stage) + " slot " + std::to_string(op.slot) +
+                                            " size " + std::to_string(op.size) + " differs from host override size " +
+                                            std::to_string(override_entry->size);
+                context.log(context.log_user_data, message.c_str());
+            }
+            entry.host_data = override_entry->bytes.empty() ? nullptr : override_entry->bytes.data();
+            entry.host_size = override_entry->size;
+        }
+    }
     for (BufferBinding& existing : table.buffers) {
         if (existing.kind == entry.kind && existing.stage == entry.stage && existing.slot == entry.slot) {
             existing = entry;
@@ -425,10 +442,16 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
             break;
         }
         case kNvnOpBindBuffer:
-            store_buffer_binding(state.bindings, std::get<BindBuffer>(op.value));
+            store_buffer_binding(context, state.bindings, std::get<BindBuffer>(op.value));
             break;
         case kNvnOpBindTexture:
             store_texture_binding(state.bindings, std::get<BindTexture>(op.value));
+            break;
+        case kNvnOpSetTexturePool:
+            state.bindings.texture_pool = std::get<SetPool>(op.value).pool;
+            break;
+        case kNvnOpSetSamplerPool:
+            state.bindings.sampler_pool = std::get<SetPool>(op.value).pool;
             break;
         case kNvnOpBindProgram:
             store_program_binding(state.bindings, std::get<BindProgram>(op.value));
