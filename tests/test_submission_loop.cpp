@@ -512,6 +512,8 @@ void testSubmissionValidation(TestContext& ctx) {
     submission.host_buffers = &badHost;
     submission.host_buffer_count = 1;
     submitAndCheck("submission_submit(host buffer size 0)", &submission);
+    badHost.size = UINT64_MAX;
+    submitAndCheck("submission_submit(host buffer size overflow)", &submission);
 
     submission = base;
     submission.completion_fence = 0;
@@ -528,7 +530,8 @@ void testSubmissionValidation(TestContext& ctx) {
     }
 
     // A valid first list and a valid prefix of list 1 must both be discarded on refusal.
-    auto rejectSecond = [&](const uint32_t* bytes, size_t length, const char* name, const char* code) {
+    auto rejectSecond = [&](const uint32_t* bytes, size_t length, const char* name, const char* code,
+                            asagiri_log_level level = ASAGIRI_LOG_ERROR) {
         asagiri_command_list lists[]{list, list};
         lists[1].data = bytes;
         lists[1].length = length;
@@ -544,7 +547,7 @@ void testSubmissionValidation(TestContext& ctx) {
         expect_true("refusal names opcode and number",
                     text.find(name) != std::string::npos && text.find(code) != std::string::npos);
         std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("one refusal log", state.log_count == 1 && state.last_log_level == ASAGIRI_LOG_ERROR &&
+        expect_true("one refusal log", state.log_count == 1 && state.last_log_level == level &&
                                         state.last_log_message == text);
         state.log_count = 0;
     };
@@ -555,7 +558,7 @@ void testSubmissionValidation(TestContext& ctx) {
     const uint32_t draw[] = {7, 8, 8, 0, 1, 0, 15, 40, 40, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 1};
     rejectSecond(unknown, sizeof(unknown), "UNKNOWN", "999");
     rejectSecond(dispatch, sizeof(dispatch), "DISPATCH", "code 16");
-    rejectSecond(missing_pool, sizeof(missing_pool), "SET_TEXTURE_POOL", "code 1");
+    rejectSecond(missing_pool, sizeof(missing_pool), "SET_TEXTURE_POOL", "code 1", ASAGIRI_LOG_WARNING);
     rejectSecond(viewport, sizeof(viewport), "SET_VIEWPORT", "code 4");
     rejectSecond(draw, sizeof(draw), "DRAW", "code 15");
     rejectSecond(draw, sizeof(draw) - sizeof(uint32_t), "DRAW", "code 15");
@@ -764,7 +767,7 @@ void testPoolValidation(TestContext& ctx) {
     const char* reason = nullptr;
     expect_result("non-zero missing pool is refused",
                   asagiri_submission_submit(instance, &missing_submission, &reason), ASAGIRI_RESULT_UNSUPPORTED);
-    const char* kExpectedMissingReason = "asagiri_submission_submit: texture pool not found";
+    const char* kExpectedMissingReason = "asagiri_submission_submit: list 0: offset 0: SET_TEXTURE_POOL (code 1): texture pool not found";
     expect_true("missing pool sets texture pool reason",
                 reason != nullptr && std::string(reason) == kExpectedMissingReason);
     {
@@ -847,7 +850,9 @@ std::vector<uint8_t> makeStorageDrawList(uint64_t address, uint64_t size) {
     appendU32(list, 2u);
     appendU32(list, 0u);
     appendU32(list, 0u);
-    appendU64(list, address);
+    // Bind a different range from the clear below. A skipped draw must not
+    // report a write to this storage binding, even with a host override.
+    appendU64(list, address + size);
     appendU64(list, size);
     appendU32(list, kDrawCode);
     appendU32(list, kDrawPayloadBytes);
@@ -855,6 +860,17 @@ std::vector<uint8_t> makeStorageDrawList(uint64_t address, uint64_t size) {
     appendU32(list, 0u);
     for (int i = 0; i < 8; ++i) { appendU32(list, 0u); }
     appendU64(list, 0ULL);
+    // The full renderer correctly skips a zero-vertex draw. Issue a real GPU
+    // write so both submissions must report exactly the same storage range.
+    constexpr uint32_t kClearBufferCode = 35;
+    appendU32(list, kClearBufferCode);
+    appendU32(list, 24);
+    appendU32(list, 24);
+    appendU32(list, 0);
+    appendU64(list, address);
+    appendU64(list, size);
+    appendU32(list, 0);
+    appendU32(list, 0);
     return list;
 }
 
@@ -918,8 +934,7 @@ void testHostBufferOverrides(TestContext& ctx) {
         submission.host_buffer_count = host_count;
         submission.host_buffers = hosts;
         const char* reason = nullptr;
-        const auto submit_result = asagiri_submission_submit(instance, &submission, &reason);
-        expect_result(what, submit_result, ASAGIRI_RESULT_OK);
+        expect_result(what, asagiri_submission_submit(instance, &submission, &reason), ASAGIRI_RESULT_OK);
         expect_true("host override submit sets no reason", reason == nullptr);
     };
 

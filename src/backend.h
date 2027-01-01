@@ -728,7 +728,7 @@ public:
     asagiri_result release(const asagiri_target& target, const char*& reason);
     asagiri_vulkan_handle register_target(NamedTargetEntry target);
     asagiri_vulkan_handle target_image(std::string_view name);
-    bool record_target_layout(VkCommandBuffer cb, std::string_view name, uint32_t layout);
+    bool record_target_layout(Batch& batch, VkCommandBuffer cb, std::string_view name, uint32_t layout);
     void apply_target_layout(std::string_view name, uint32_t layout);
     void warn_acquired();
     void import_target_layouts();

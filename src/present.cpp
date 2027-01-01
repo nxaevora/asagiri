@@ -112,11 +112,15 @@ asagiri_vulkan_handle Backend::target_image(std::string_view name) {
     return entry ? entry->image : 0;
 }
 
-bool Backend::record_target_layout(VkCommandBuffer cb, std::string_view name, uint32_t layout) {
+bool Backend::record_target_layout(Batch& batch, VkCommandBuffer cb, std::string_view name, uint32_t layout) {
     std::lock_guard lock(target_mutex_);
     auto* entry = find_target(name);
-    if (!entry || !entry->image) { return true; }
+    if (!entry || !entry->image || entry->acquired || entry->released || layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        return true;
+    }
     if (entry->layout != layout) {
+        // Rebinding or removing the name must not free an in-flight barrier's image.
+        if (entry->owned_image) { batch.pin(entry->owned_image); }
         VkImageMemoryBarrier barrier{};
         barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
         barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -131,8 +135,11 @@ bool Backend::record_target_layout(VkCommandBuffer cb, std::string_view name, ui
         barrier.subresourceRange.layerCount = 1;
         vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                 0, 0, nullptr, 0, nullptr, 1, &barrier);
-        if (entry->owned_image &&
-            !entry->owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(layout))) { return false; }
+        if (entry->owned_image) {
+            if (!entry->owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(layout))) { return false; }
+            ++entry->owned_image->layout_rev;
+            ++record_.image_layout_rev;
+        }
         entry->layout = layout;
     }
     return true;
@@ -176,8 +183,8 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
     entry->image = entry->owned_image ? reinterpret_cast<uintptr_t>(entry->owned_image->image) : 0;
 }
 
-// Binds may precede the draw that first creates the image. Never allocate a
-// texture just to give it a name. Only the recorder reads live layout state.
+// A named target can precede the first draw. Resolve it from the saved
+// descriptor on the recorder thread, which owns the live layout state.
 void Backend::refresh_targets(Batch& batch) {
     std::lock_guard lock(target_mutex_);
     for (auto& entry : target_table_) {
@@ -244,7 +251,9 @@ void Backend::remove_target_texture(asagiri_objects::Identity id) {
 void Backend::apply_target_layout(std::string_view name, uint32_t layout) {
     std::lock_guard lock(target_mutex_);
     auto* entry = find_target(name);
-    if (entry && !entry->acquired && !entry->released) { entry->layout = layout; }
+    if (entry && !entry->acquired && !entry->released && layout != VK_IMAGE_LAYOUT_UNDEFINED) {
+        entry->layout = layout;
+    }
 }
 
 void Backend::import_target_layouts() {

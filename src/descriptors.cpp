@@ -373,7 +373,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto& pass = work.stages.append(batch.stages);
     pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
-    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
+    // Host bytes are submission-local and never part of a persistent descriptor key.
+    const bool overridden = !batch.host_overrides.empty() &&
+        std::any_of(batch.host_overrides.begin(), batch.host_overrides.end(),
+                    [stage](const auto& bind) { return bind.stage == stage; });
+    const bool eligible = !overridden && stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
     if (!eligible && batch.plan.profile) {
         batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
     }
