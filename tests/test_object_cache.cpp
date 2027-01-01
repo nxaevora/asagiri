@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "object_cache.h"
+#include "pin_epoch.h"
+
+#include <string>
+#include <thread>
 
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +69,143 @@ struct Fixture {
         return cache.capture(command, callbacks, this, snapshot) == nullptr;
     }
 };
+
+void test_epoch_replay() {
+    using namespace asagiri_objects;
+    Fixture f;
+    check(f.cache.enable_epochs(), "study allocation");
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    constexpr Identity a{ASAGIRI_OBJECT_SYNC, 0x100, 1}, b{a.kind, 0x200, 1}, c{a.kind, 0x300, 1};
+    asagiri_sync_desc data{};
+    data.serial = 7;
+    for (auto id : {a, b, c}) { f.add(id, data); }
+    Snapshot snapshot;
+    PinDiag d;
+    auto begin = [&] {
+        snapshot.clear();
+        d = {};
+        f.cache.begin_epochs(d);
+    };
+    auto pin = [&](Identity id) {
+        return !f.cache.pin(id, cb, &f, snapshot, nullptr, d.bypass(id.kind));
+    };
+    auto seal = [&](bool accepted = true) {
+        f.cache.seal_epochs(d, snapshot, accepted);
+        check(!d.epochs.mismatch && !d.epochs.lost && !d.kinds[a.kind].study, "pin reconciliation");
+    };
+    begin();
+    check(pin(a) && pin(b) && pin(c), "cold lookup");
+    seal();
+    check(d.epochs.start == 1 && d.epochs.end == 4 && !d.epochs.stable && !d.epochs.trained, "lookup mutation");
+    begin();
+    check(pin(a) && pin(b), "ordinary stable batch");
+    seal();
+    const auto bytes = d.epochs.peak_bytes;
+    check(d.epochs.stable && d.epochs.trained && d.epochs.cold == 2 && bytes, "train verified subset");
+    begin();
+    check(pin(a) && pin(a) && pin(b), "covered repeats");
+    seal();
+    check(d.epochs.full && d.epochs.admitted == 2 && d.epochs.member == 1 && bytes == d.epochs.peak_bytes,
+          "full coverage without duplicate bytes");
+    auto delayed = d;
+    begin();
+    check(pin(a) && pin(c) && pin(b) && pin(a), "fallback sequence");
+    seal();
+    check(d.epochs.available && d.epochs.admitted == 1 && d.epochs.first_sum == 2 && d.epochs.missing &&
+          d.epochs.member == 1 && d.epochs.stopped == 1 && !d.epochs.trained, "first miss stops admission");
+    f.cache.retire_epochs(d, true);
+    begin();
+    check(pin(a) && pin(b), "retrain");
+    seal();
+    check(d.epochs.trained && d.epochs.peak_bytes == bytes * 2, "retained old generation");
+    f.cache.retire_epochs(delayed, true);
+    begin();
+    check(pin(a), "first before notify");
+    data.serial = 8;
+    std::thread notify([&] { f.notify(a); f.notify(b); });
+    notify.join();
+    check(pin(a) && pin(b) && pin(a), "old A and new B");
+    seal();
+    check(d.epochs.member == 2 && d.epochs.stale && d.epochs.first_min == 3 && !d.epochs.stable &&
+          payload<asagiri_sync_desc>(snapshot, a).serial == 7 &&
+          payload<asagiri_sync_desc>(snapshot, b).serial == 8, "membership must survive invalidation");
+    f.cache.retire_epochs(d, false);
+    begin();
+    f.during_find = Fixture::DuringFind::Remove;
+    check(pin(a), "reentrant removal");
+    check(!pin({a.kind, 0, 0}), "invalid identity");
+    seal(false);
+    check(d.kinds[a.kind].publish_reject == 1 && !d.epochs.trained, "rejected publication");
+    f.notify({ASAGIRI_OBJECT_POOL, 0x400, 1});
+    begin();
+    check(pin(c), "stable rejected batch");
+    seal(false);
+    check(d.epochs.stable && !d.epochs.trained, "do not train rejected batches");
+    std::string line;
+    auto log = [](void* user, asagiri_log_level, const char* msg) { *static_cast<std::string*>(user) = msg; };
+    f.cache.flush_mutations(log, &line);
+    check(line.find("notify=4 texture=0 pool=1 program=0 event=0 sync=3 removed=1 published=4 replaced=1 "
+                    "publish_reject=1 abandoned=1") != std::string::npos, "mutation reasons");
+
+    PinWindow w;
+    for (int i = 0; i < 600; ++i) { w.add(d, true); }
+    check(w.epochs && w.epochs->stable == 600 && w.frames == 600, "completion totals");
+    w.flush(nullptr, nullptr);
+    check(!w.epochs && !w.batches && !w.frames, "window reset");
+    PinEpochStudy shadow;
+    shadow.live_epoch.store(UINT64_MAX);
+    shadow.advance();
+    shadow.advance();
+    check(!shadow.live_epoch.load(), "epoch must never wrap to a live value");
+    Snapshot many;
+    auto value = std::make_shared<Payload>();
+    for (uint64_t i = 1; i <= 1025; ++i) { many.emplace(Identity{a.kind, i, 1}, value); }
+    check(!shadow.build(many), "identity cap");
+    many.clear();
+    for (uint64_t i = 1; many.size() < 17; ++i) {
+        const Identity id{a.kind, i, 1};
+        if (shadow.hash(id) == shadow.hash(a)) { many.emplace(id, value); }
+    }
+    check(!shadow.build(many), "bounded collision chain");
+}
+
+// Both callers observe a miss before either publishes. Advancing the study
+// epoch must not reject the second publication through the revision guard.
+void test_epoch_publication() {
+    using namespace asagiri_objects;
+    Cache cache;
+    check(cache.enable_epochs(), "enable publication study");
+    PinDiag diag;
+    cache.begin_epochs(diag);
+    constexpr Identity id{ASAGIRI_OBJECT_SYNC, 0x700, 1};
+    struct Pair {
+        std::atomic<unsigned> ready{};
+        asagiri_sync_desc data{};
+    } pair;
+    pair.data.size = sizeof(pair.data);
+    pair.data.version = ASAGIRI_INTERFACE_VERSION;
+    asagiri_callbacks cb{};
+    cb.object_find = [](void* user, uint64_t, uint64_t, asagiri_object_desc* out) {
+        auto& p = *static_cast<Pair*>(user);
+        ++p.ready;
+        while (p.ready.load() != 2) { std::this_thread::yield(); }
+        *out = {sizeof(*out), ASAGIRI_INTERFACE_VERSION, ASAGIRI_OBJECT_SYNC, &p.data, sizeof(p.data)};
+        return true;
+    };
+    Snapshot a, b;
+    std::thread other([&] { check(!cache.pin(id, cb, &pair, a), "racing lookup"); });
+    check(!cache.pin(id, cb, &pair, b, nullptr, diag.bypass(id.kind)), "observed lookup");
+    other.join();
+    cache.seal_epochs(diag, b, true);
+    check(a.at(id) != b.at(id) && diag.epochs.end == 3 && !diag.epochs.stable && !diag.epochs.trained,
+          "replacement publication did not advance independently");
+    std::string line;
+    cache.flush_mutations([](void* p, asagiri_log_level, const char* msg) {
+        *static_cast<std::string*>(p) = msg;
+    }, &line);
+    check(line.find("published=2 replaced=1 publish_reject=0") != std::string::npos, "publication accounting");
+}
 
 void test_pin_counts() {
     Fixture f;
@@ -324,6 +465,8 @@ void test_bad_lookup() {
 } // namespace
 
 int main() {
+    test_epoch_replay();
+    test_epoch_publication();
     test_pin_counts();
     test_texture_references();
     test_snapshot_lifetime();

@@ -600,6 +600,47 @@ void end_to_end_texture_runs(bool check_split) {
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }
 
+void epoch_submission() {
+    constexpr auto plain = "ASAGIRI_W26_PIN_EPOCH_DIAG";
+    constexpr auto alias = "SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG";
+    static std::string log;
+    auto exercise = [&](const char* a, const char* b, bool enabled) {
+        log.clear();
+        set_test_env(plain, a);
+        set_test_env(alias, b);
+        {
+            Fixture f;
+            CHECK(f.init([](void*, asagiri_log_level, const char* msg) {
+                if (std::string_view(msg).starts_with("asagiri-w26-")) { log += std::string(msg) + "\n"; }
+            }));
+            setup(f);
+            for (unsigned i = 0; i < (enabled ? 3u : 1u); ++i) {
+                CHECK(f.submit(draw(0, kFloat), kTarget) && verify(f, 0));
+                asagiri_test_wait_retired(f.instance);
+            }
+            if (enabled) { CHECK(!f.submit({UINT32_MAX, 0, 0, 0})); }
+        }
+        if (!enabled) { CHECK(log.empty()); return; }
+        CHECK(log.find("asagiri-w26-pin-epoch rejected=0 batches=3 frames=3") != std::string::npos);
+        CHECK(log.find("stable=2 available=1 full=1 trained=1") != std::string::npos);
+        CHECK(log.find("asagiri-w26-pin-epoch rejected=1 batches=1 frames=0") != std::string::npos);
+        CHECK(log.find("asagiri-w26-mutations ") != std::string::npos);
+        CHECK(log.find("mismatches=0 lost=0") != std::string::npos);
+    };
+    set_test_env("ASAGIRI_PROFILE", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
+    const auto* prior = std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST");
+    const std::string saved = prior ? prior : "";
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", nullptr);
+    exercise(nullptr, nullptr, false);
+    exercise("true", nullptr, false);
+    exercise("0", "1", false);
+    exercise(nullptr, "1", true);
+    exercise("1", nullptr, true);
+    set_test_env(plain, nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", saved.empty() ? nullptr : saved.c_str());
+}
+
 void shadow_counters() {
     using C = ShadowCounts;
     constexpr uint64_t base = 0x800000, page = 4096, region = 65536;
@@ -1123,6 +1164,7 @@ int main() {
         CHECK(Profile::strict_switch(sw.plain));
         set_test_env(sw.prefixed, nullptr);
     }
+    epoch_submission();
     stage_counters();
     shadow_counters();
     stamps();

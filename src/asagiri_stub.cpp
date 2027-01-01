@@ -161,7 +161,7 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
-    bool stage_diag = false, wide_pins = false, decode_small = false, stage_fast = false;
+    bool stage_diag = false, wide_pins = false, decode_small = false, stage_fast = false, pin_epochs = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1393,6 +1393,7 @@ void completion_thread_main(asagiri* instance) {
             std::lock_guard lock(instance->record_mutex);
             std::swap(rejected, *instance->rejected_pins);
         }
+        if (instance->pin_epochs) { instance->objects.flush_mutations(instance->callbacks.log, instance->user_data); }
         pins.flush(instance->callbacks.log, instance->user_data);
         rejected.flush(instance->callbacks.log, instance->user_data, true);
     };
@@ -1423,6 +1424,9 @@ void completion_thread_main(asagiri* instance) {
                 asagiri_objects::PinWindow rejected;
                 std::swap(rejected, *instance->rejected_pins);
                 lock.unlock();
+                if (instance->pin_epochs) {
+                    instance->objects.flush_mutations(instance->callbacks.log, instance->user_data);
+                }
                 rejected.flush(instance->callbacks.log, instance->user_data, true);
                 continue;
             }
@@ -1450,6 +1454,9 @@ void completion_thread_main(asagiri* instance) {
             if (window.frames >= 600 || window.batches >= 65536) { flush_decode(); }
         }
         if (snapshot.batch->pin_diag) {
+            if (instance->pin_epochs) {
+                instance->objects.retire_epochs(*snapshot.batch->pin_diag, wait_result == VK_SUCCESS);
+            }
             pins.add(*snapshot.batch->pin_diag, snapshot.is_frame_last == 1);
             if (pins.frames >= 600 || pins.batches >= 65536) { flush_pins(); }
         }
@@ -1752,6 +1759,25 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
                     "ASAGIRI_W26_STAGE_FAST disabled. Require literal 1 without competing probes or other W26 experiments");
             }
         }
+        const auto* epoch = std::getenv("ASAGIRI_W26_PIN_EPOCH_DIAG");
+        const auto* epoch_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG");
+        if ((epoch && std::strcmp(epoch, "0")) || (epoch_alias && std::strcmp(epoch_alias, "0"))) {
+            if (valid(epoch) && valid(epoch_alias) && (!epoch || !epoch_alias || !std::strcmp(epoch, epoch_alias)) &&
+                !instance->stage_fast && !instance->decode_small && !instance->decode && !instance->stage_diag &&
+                !instance->rejected_pins && !instance->wide_pins && !instance->profile &&
+                inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
+                inactive("ASAGIRI_W26_BUFFER_SHADOW") && inactive("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW")) {
+                std::unique_ptr<asagiri_objects::PinWindow> rejected(new (std::nothrow) asagiri_objects::PinWindow);
+                if (rejected && instance->objects.enable_epochs()) {
+                    instance->pin_epochs = true;
+                    instance->rejected_pins = std::move(rejected);
+                }
+            }
+            if (!instance->pin_epochs && instance->callbacks.log) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                    "ASAGIRI_W26_PIN_EPOCH_DIAG disabled. Require standalone literal 1 and diagnostic storage");
+            }
+        }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }
         if (Profile::strict_switch("ASAGIRI_W24_DIAG") && !instance->profile && instance->callbacks.log) {
             instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
@@ -1871,6 +1897,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                 if (rejected.batches == 65536) { instance->record_cv.notify_one(); }
             }
             if (batch.pin_diag) {
+                if (instance->pin_epochs) { instance->objects.seal_epochs(*batch.pin_diag, batch.objects, false); }
                 std::lock_guard lock(instance->record_mutex);
                 instance->rejected_pins->add(*batch.pin_diag, false);
                 if (instance->rejected_pins->batches == 65536) { instance->record_cv.notify_one(); }
@@ -1887,8 +1914,14 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         if (instance->decode && !batch->decode_diag) {
             batch->decode_diag = std::make_unique<asagiri_op::DecodeDiag>();
         }
-        if (instance->rejected_pins && !batch->pin_diag) {
-            batch->pin_diag = std::make_unique<asagiri_objects::PinDiag>();
+        if (instance->rejected_pins) {
+            if (instance->pin_epochs) {
+                if (!batch->pin_diag) { batch->pin_diag.reset(new (std::nothrow) asagiri_objects::PinDiag); }
+                if (batch->pin_diag) { instance->objects.begin_epochs(*batch->pin_diag); }
+                else { instance->objects.lost_epochs(); }
+            } else if (!batch->pin_diag) {
+                batch->pin_diag = std::make_unique<asagiri_objects::PinDiag>();
+            }
         }
         if (instance->wide_pins && !batch->wide_pins) {
             batch->wide_pins = std::make_unique<asagiri_res::PinCache>();
@@ -2014,6 +2047,9 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
                !instance->newest_submitted_serial.compare_exchange_weak(newest, batch->plan.serial,
                                                                         std::memory_order_release,
                                                                         std::memory_order_relaxed)) {}
+        if (instance->pin_epochs && batch->pin_diag) {
+            instance->objects.seal_epochs(*batch->pin_diag, batch->objects, true);
+        }
         // No allocation or refusal is possible after the range table commits.
         {
             std::lock_guard lock(instance->submit_mutex);
