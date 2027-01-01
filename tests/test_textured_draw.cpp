@@ -72,6 +72,10 @@ bool anisotropy_case(const char* name, uint32_t type, uint32_t levels, uint32_t 
         std::fprintf(stderr, "anisotropy %s: init failed\n", name);
         return false;
     }
+    if (!f.ctx.samplerAnisotropy) {
+        std::fprintf(stderr, "anisotropy %s: device lacks samplerAnisotropy\n", name);
+        return false;
+    }
     setup(f);
     patch_texture(f, type, levels, depth);
     patch_sampler(f, aniso_index, mag, min, mip);
@@ -80,6 +84,10 @@ bool anisotropy_case(const char* name, uint32_t type, uint32_t levels, uint32_t 
         layout.entries[1].aux_flags = (view_type << 16) | (shadow ? 1u << 19 : 0u);
         f.shaders[1].binding_layout = &layout;
         f.shaders[1].binding_layout_size = sizeof(layout);
+    }
+    if (view_type == 2) {
+        f.shaders[1].spirv_words = kVolumeFragment;
+        f.shaders[1].spirv_word_count = std::size(kVolumeFragment);
     }
     SamplerProbe probe;
     sampler_probe = &probe;
