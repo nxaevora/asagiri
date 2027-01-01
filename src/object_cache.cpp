@@ -3,6 +3,7 @@
 #include "object_cache.h"
 #include "pin_epoch.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -159,33 +160,27 @@ static const Payload* admit(ViewLease& lease, const ViewState& state, Identity i
         return view.items[slot].payload.get();
     }
     if (lease.poisoned) { ++c.stopped; return nullptr; }
-    if (slot == view.size) { ++c.missing; }
-    else if (state.epoch.load(std::memory_order_acquire) != lease.epoch) { ++c.stale; }
-    else {
-        lease.members[slot] = true;
-        ++c.covered;
-        return view.items[slot].payload.get();
+    if (state.epoch.load(std::memory_order_acquire) != lease.epoch) {
+        ++c.stale;
+        lease.poisoned = true;
+        return nullptr;
     }
-    lease.poisoned = true;
-    return nullptr;
+    // A missing identity cannot alias any member of this immutable view.
+    // All its pins in this batch go through the same sparse snapshot.
+    if (slot == view.size) { ++c.missing; return nullptr; }
+    lease.members[slot] = true;
+    ++c.covered;
+    return view.items[slot].payload.get();
 }
 
-// Only successful submissions reach seal. Never train from a partial view,
-// callback fills (including rejected publications), or a failed target pin.
+// Extend only from verified live pins. A stale lease, a callback fill (even
+// a rejected publication), or a failed target pin rules out training.
 void Cache::seal_view(Snapshot& snapshot) noexcept {
     auto& lease = *snapshot.view;
     auto& c = lease.counts;
     auto& state = *views_;
-    if (lease.owner) {
-        if (lease.poisoned) {
-            std::lock_guard lock(mutex_);
-            // The lease retains the old owner until the batch retires.
-            if (state.published == lease.owner) { state.published.reset(); }
-        }
-        return;
-    }
-    if (!lease.epoch || c.failures || c.lookups || c.locks != snapshot.sparse.size() ||
-        c.cold == 0 || state.epoch.load(std::memory_order_acquire) != lease.epoch) { return; }
+    if ((!c.cold && !c.missing) || lease.poisoned || !lease.epoch || c.failures || c.lookups ||
+        c.locks != snapshot.sparse.size() || state.epoch.load(std::memory_order_acquire) != lease.epoch) { return; }
     {
         std::lock_guard lock(mutex_);
         if (state.cooldown) { --state.cooldown; return; }
@@ -193,13 +188,22 @@ void Cache::seal_view(Snapshot& snapshot) noexcept {
     std::shared_ptr<PinView> next;
     try {
         next = std::make_shared<PinView>();
+        // Preserve even the targets unused this frame. The old lease keeps
+        // its own index and membership until its last reader retires.
+        if (lease.owner) {
+            next->size = lease.owner->size;
+            next->buckets = lease.owner->buckets;
+            std::copy_n(lease.owner->items.begin(), next->size, next->items.begin());
+        }
         for (const auto& [id, payload] : snapshot.sparse) {
             if (PinView::eligible(id.kind) && !next->insert(id, payload)) { ++c.overflow; break; }
         }
     } catch (const std::bad_alloc&) { ++c.overflow; }
     std::lock_guard lock(mutex_);
+    // Another batch may have extended this same epoch while we built.
+    if (state.published != lease.owner || state.epoch.load(std::memory_order_relaxed) != lease.epoch) { return; }
     if (c.overflow) { state.cooldown = 16; return; }
-    if (!next->size || state.published || state.epoch.load(std::memory_order_relaxed) != lease.epoch) { return; }
+    if (!next->size) { return; }
     next->memory = state.memory;
     state.memory->retained.fetch_add(next->bytes(), std::memory_order_relaxed);
     state.published = std::move(next);

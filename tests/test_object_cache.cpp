@@ -124,7 +124,8 @@ void test_pin_view() {
     check(f.capture(old, {op::kNvnOpWaitSync, op::WaitSync{sync.address, sync.generation}}) &&
           f.capture(old, {op::kNvnOpFenceSync, op::FenceSync{sync.address, sync.generation}}), "ordinary sync");
     pin(old, event);
-    check(old.sparse.contains(sync) && old.sparse.contains(event), "sync or event admitted");
+    check(old.sparse.contains(sync) && old.sparse.contains(event) && old.view->counts.ordinary == 3 &&
+          !old.view->counts.missing, "sync or event treated as a view miss");
     const op::Pool pp{pool.address, pool.generation, 1};
     check(f.capture(old, {op::kNvnOpSetTexturePool, pp}) && !f.capture(old, {op::kNvnOpSetSamplerPool, pp}),
           "pool subtype verification");
@@ -160,8 +161,11 @@ void test_pin_view() {
     pin(miss, other);
     pin(miss, b);
     pin(miss, a);
-    check(miss.view->counts.missing == 1 && miss.view->counts.stopped == 1 &&
-          miss.view->counts.repeat == 1 && miss.sparse.contains(b), "first-miss poison");
+    // The missing key was filled by a callback, which invalidates the epoch.
+    check(miss.view->counts.missing == 1 && miss.view->counts.stale == 1 &&
+          miss.view->counts.repeat == 1 && miss.sparse.contains(b), "callback invalidation after miss");
+    pin(miss, pool);
+    check(miss.view->counts.stopped == 1, "stale epoch did not stop admissions");
     f.cache.seal_view(miss);
     train();
     Snapshot race;
@@ -332,6 +336,79 @@ void test_view_retirement() {
     check(retained.expired() && !abandoned.contains(id), "retired view remained pinned");
 }
 
+// Alternate the first target while keeping 802 other bindings fixed. Start
+// with all identities live so a miss needs no callback or epoch change.
+void test_alternating_targets(unsigned targets) {
+    using namespace asagiri_objects;
+    Fixture ref, trial;
+    check(trial.cache.enable_views(), "alternating view");
+    asagiri_callbacks cb{};
+    cb.object_find = Fixture::find;
+    std::array<asagiri_texture_desc, 805> data{};
+    auto id = [](unsigned i) { return Identity{ASAGIRI_OBJECT_TEXTURE, 4096 * (i + 1), 1}; };
+    for (auto* f : {&ref, &trial}) {
+        Snapshot seed;
+        for (unsigned i = 0; i < 802 + targets; ++i) {
+            data[i].width = 1 + i;
+            f->add(id(i), data[i]);
+            check(!f->cache.pin(id(i), cb, f, seed), "alternating seed");
+        }
+    }
+    Snapshot older;
+    ViewWindow window;
+    auto flush = [&] {
+        std::string line;
+        trial.cache.flush_views(window, [](void* p, asagiri_log_level, const char* msg) {
+            *static_cast<std::string*>(p) = msg;
+        }, &line);
+        return line;
+    };
+    for (unsigned frame = 0; frame < targets + 6; ++frame) {
+        Snapshot baseline, out;
+        trial.cache.begin_view(out);
+        const auto target = id(802 + frame % targets);
+        if (frame == 1) {
+            trial.cache.begin_view(older);
+            check(!trial.cache.pin(target, cb, &trial, older), "older extension");
+        }
+        auto pin = [&](Identity key) {
+            const Payload *a{}, *b{};
+            check(!ref.cache.pin(key, cb, &ref, baseline, &a) && !trial.cache.pin(key, cb, &trial, out, &b),
+                  "alternating pin");
+            check(std::get<asagiri_texture_desc>(*a).width == std::get<asagiri_texture_desc>(*b).width &&
+                  b == out.at(key).get() && baseline.size() == out.size(), "alternating result");
+        };
+        pin(target);
+        trial.notify({ASAGIRI_OBJECT_SYNC, target.address, 1});
+        for (unsigned i = 0; i < 802; ++i) { pin(id(i)); }
+        pin(target);
+        trial.cache.seal_view(out);
+        const auto& c = out.view->counts;
+        if (frame == 1) {
+            trial.cache.seal_view(older);
+            check(!older.view->counts.builds && older.contains(target) && !older.contains(id(802)),
+                  "stale extension replaced a newer owner");
+            older.clear();
+        }
+        check(!out.contains(id(802 + (frame + 1) % targets)) && !c.stale && !c.stopped &&
+              ref.lookups == trial.lookups && !c.lookups, "alternating membership");
+        if (frame < targets) {
+            check(c.builds == 1, "one build per new target");
+            if (frame) {
+                check(c.covered == 802 && c.missing == 2 && c.sparse_hits == 1 && c.locks == 1 &&
+                      out.sparse.size() == 1, "missing target stopped unrelated pins");
+            }
+        } else {
+            if (frame == targets) { flush(); } // Discard training retirements.
+            check(c.covered == 803 && c.repeat == 1 && out.sparse.empty(), "alternating coverage");
+        }
+        window.add(c, true);
+    }
+    check(window.full == 6 && !window.warm_locks && !window.total.builds && !window.total.missing &&
+          !window.mismatches, "alternating steady state");
+    check(flush().find(" drops=0 ") != std::string::npos, "warm view churn");
+}
+
 void test_view_bounds() {
     using namespace asagiri_objects;
     Fixture f;
@@ -374,12 +451,24 @@ void test_view_bounds() {
         full.add(s, sync);
         full.add(e, event);
         check(!full.cache.pin(s, cb, &full, seed) && !full.cache.pin(e, cb, &full, seed), "ordinary seed");
+        Snapshot extra_seed;
+        const Identity extra{id.kind, 0x100000, 1};
+        full.add(extra, desc);
+        check(!full.cache.pin(extra, cb, &full, extra_seed), "extra seed");
         full.cache.begin_view(trial);
         for (const auto& [key, owner] : seed.sparse) {
             check(!full.cache.pin(key, cb, &full, trial) && trial.at(key) == owner, "capacity live pin");
         }
         full.cache.seal_view(trial);
         check(trial.view->counts.builds == 1, "sync/event consumed view slots");
+        Snapshot excess, retained;
+        full.cache.begin_view(excess);
+        check(!full.cache.pin(extra, cb, &full, excess), "extra sparse pin");
+        full.cache.seal_view(excess);
+        full.cache.begin_view(retained);
+        check(excess.view->counts.overflow && !excess.view->counts.builds && retained.view->owner == excess.view->owner &&
+              !full.cache.pin(seed.sparse.begin()->first, cb, &full, retained) && retained.view->counts.covered == 1,
+              "overflow replaced the full view");
     }
 
     for (bool collide : {false, true}) {
@@ -798,6 +887,8 @@ void test_bad_lookup() {
 int main() {
     test_pin_view();
     test_view_bounds();
+    test_alternating_targets(2);
+    test_alternating_targets(3);
     test_view_retirement();
     test_view_differential();
     test_view_publication();
