@@ -65,7 +65,7 @@ VkFormat nvn_format_to_vk(uint32_t nvn_format, bool depth_stencil) {
     return depth_stencil ? depth_format_to_vk(nvn_format) : color_format_to_vk(nvn_format);
 }
 
-bool target_image_create(VulkanLoader& loader, VkDevice device, uint32_t memory_type_index, uint32_t width,
+bool target_image_create(const VulkanLoader& loader, VkDevice device, uint32_t memory_type_index, uint32_t width,
                          uint32_t height, VkFormat format, bool depth_stencil, TargetImageHandle& out,
                          TargetImageCreateError& error) {
     out = TargetImageHandle{};
@@ -103,6 +103,13 @@ bool target_image_create(VulkanLoader& loader, VkDevice device, uint32_t memory_
     }
     VkMemoryRequirements requirements{};
     loader.getImageMemoryRequirements(device, out.image, &requirements);
+    if (memory_type_index >= 32 || !(requirements.memoryTypeBits & (1u << memory_type_index))) {
+        target_image_destroy(loader, device, out.image, VK_NULL_HANDLE);
+        out.image = VK_NULL_HANDLE;
+        error.stage = "incompatible target memory type";
+        error.result = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
     VkMemoryAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = requirements.size;
@@ -127,7 +134,7 @@ bool target_image_create(VulkanLoader& loader, VkDevice device, uint32_t memory_
     return true;
 }
 
-void target_image_destroy(VulkanLoader& loader, VkDevice device, VkImage image, VkDeviceMemory memory) {
+void target_image_destroy(const VulkanLoader& loader, VkDevice device, VkImage image, VkDeviceMemory memory) {
     if (image != VK_NULL_HANDLE && loader.destroyImage != nullptr) { loader.destroyImage(device, image, nullptr); }
     if (memory != VK_NULL_HANDLE && loader.freeMemory != nullptr) { loader.freeMemory(device, memory, nullptr); }
 }

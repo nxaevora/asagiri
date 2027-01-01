@@ -96,7 +96,7 @@ struct RecordedStateShadow {
     uint8_t vb_source[16]{};
     VertexScale vb_scale[16]{};
     VkBuffer vertices[17]{}, index{};
-    VkDeviceSize offsets[17]{}, index_offset{};
+    VkDeviceSize offsets[17]{}, sizes[17]{}, index_offset{};
     VkIndexType index_type{};
     PushState push;
 

@@ -190,6 +190,12 @@ void vertex_replay() {
     list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, kVertices, 0, 40, 0});
     list.insert(list.end(), repeat.begin(), repeat.end());
     check(f.submit(list, kTarget) && verify(f, 0) && counts.vertex == 2, "worker rebinds changed VB offset");
+    // A changed range at the same offset must also refresh the Vulkan binding.
+    f.memory[kVertices].resize(48);
+    list.insert(list.end(), {kNvnOpBindBuffer, 32, 32, 0, 2, 0, 0, 0, kVertices, 0, 48, 0});
+    list.insert(list.end(), repeat.begin(), repeat.end());
+    counts = {};
+    check(f.submit(list, kTarget) && verify(f, 0) && counts.vertex == 3, "worker rebinds changed VB size");
     VkRecordState state;
     state.vb_dirty_mask = 0;
     apply_buffer(state, {2, 0, 7, 0, kVertices, 40});

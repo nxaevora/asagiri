@@ -646,8 +646,8 @@ void test_bind_buffer() {
     put_u32(legacy, 4, 1);
     put_u32(legacy, 8, 5);
     put_u32(legacy, 12, 1);
-    put_u64(legacy, 16, static_cast<uint64_t>(0x0102030405060708ULL));
-    put_u64(legacy, 24, static_cast<uint64_t>(0x1000ULL));
+    put_u64(legacy, 16, 0x0102030405060708ULL);
+    put_u64(legacy, 24, 0x1000ULL);
     constexpr uint64_t object = 0x1122334455667788ULL;
     std::vector<uint8_t> native = make_native(24);
     put_u64(native, 8, object);
@@ -694,7 +694,7 @@ void test_bind_buffer_host_override() {
     put_u32(matched, 4, 5);
     put_u32(matched, 8, 3);
     put_u32(matched, 12, 1);
-    put_u64(matched, 16, static_cast<uint64_t>(0x12340000ULL));
+    put_u64(matched, 16, 0x12340000ULL);
     put_u64(matched, 24, pattern.size());
     const op::DecodedOp matched_op = decode_single("bind_buffer override decode", op::kNvnOpBindBuffer, matched);
     Fixture matched_fixture;
@@ -721,8 +721,8 @@ void test_bind_buffer_host_override() {
     put_u32(unmatched, 4, 5);
     put_u32(unmatched, 8, 4);
     put_u32(unmatched, 12, 0);
-    put_u64(unmatched, 16, static_cast<uint64_t>(0x22220000ULL));
-    put_u64(unmatched, 24, static_cast<uint64_t>(0x80ULL));
+    put_u64(unmatched, 16, 0x22220000ULL);
+    put_u64(unmatched, 24, 0x80ULL);
     const op::DecodedOp unmatched_op = decode_single("bind_buffer non-match decode", op::kNvnOpBindBuffer, unmatched);
     Fixture unmatched_fixture;
     unmatched_fixture.context.host_overrides = &overrides;
@@ -743,7 +743,7 @@ void test_bind_buffer_host_override() {
     put_u32(mismatched, 4, 5);
     put_u32(mismatched, 8, 3);
     put_u32(mismatched, 12, 0);
-    put_u64(mismatched, 16, static_cast<uint64_t>(0x33330000ULL));
+    put_u64(mismatched, 16, 0x33330000ULL);
     put_u64(mismatched, 24, 32);
     const op::DecodedOp mismatched_op = decode_single("bind_buffer size mismatch decode", op::kNvnOpBindBuffer,
                                                       mismatched);
@@ -773,7 +773,7 @@ void test_bind_texture() {
     std::vector<uint8_t> legacy(24, 0);
     put_u32(legacy, 0, 3);
     put_u32(legacy, 4, 17);
-    put_u64(legacy, 8, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
+    put_u64(legacy, 8, 0xAABBCCDDEEFF0011ULL);
     put_u32(legacy, 16, 1);
     constexpr uint64_t object = 0x8877665544332211ULL;
     std::vector<uint8_t> native = make_native(24);
@@ -807,34 +807,34 @@ void test_bind_texture() {
 
 void test_set_pool() {
     std::vector<uint8_t> texture(16, 0);
-    put_u64(texture, 0, static_cast<uint64_t>(0x1122334455667788ULL));
+    put_u64(texture, 0, uint64_t{0x1122334455667788});
     put_u32(texture, 8, 7u);
     put_u32(texture, 12, 3u);
     const op::DecodedOp texture_op = decode_single("set_texture_pool decode", op::kNvnOpSetTexturePool, texture);
     Fixture fixture;
     if (!record_decoded("set_texture_pool record", fixture, texture_op)) { return; }
-    expect_value("set_texture_pool handle", fixture.state.bindings.texture_pool.pool, static_cast<uint64_t>(0x1122334455667788ULL));
-    expect_value("set_texture_pool sampler stays 0", fixture.state.bindings.sampler_pool.pool, static_cast<uint64_t>(0ULL));
+    expect_value("set_texture_pool handle", fixture.state.bindings.texture_pool.pool, uint64_t{0x1122334455667788});
+    expect_value("set_texture_pool sampler stays 0", fixture.state.bindings.sampler_pool.pool, uint64_t{0});
 
     std::vector<uint8_t> sampler(16, 0);
-    put_u64(sampler, 0, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
+    put_u64(sampler, 0, uint64_t{0xAABBCCDDEEFF0011});
     put_u32(sampler, 8, 11u);
     put_u32(sampler, 12, 5u);
     const op::DecodedOp sampler_op = decode_single("set_sampler_pool decode", op::kNvnOpSetSamplerPool, sampler);
     if (!record_decoded("set_sampler_pool record", fixture, sampler_op)) { return; }
-    expect_value("set_sampler_pool handle", fixture.state.bindings.sampler_pool.pool, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
-    expect_value("set_sampler_pool texture unchanged", fixture.state.bindings.texture_pool.pool, static_cast<uint64_t>(0x1122334455667788ULL));
+    expect_value("set_sampler_pool handle", fixture.state.bindings.sampler_pool.pool, uint64_t{0xAABBCCDDEEFF0011});
+    expect_value("set_sampler_pool texture unchanged", fixture.state.bindings.texture_pool.pool, uint64_t{0x1122334455667788});
 
     std::vector<uint8_t> clear(16, 0);
     const op::DecodedOp clear_texture = decode_single("clear texture pool decode", op::kNvnOpSetTexturePool, clear);
     if (!record_decoded("clear texture pool record", fixture, clear_texture)) { return; }
-    expect_value("clear texture pool handle", fixture.state.bindings.texture_pool.pool, static_cast<uint64_t>(0ULL));
+    expect_value("clear texture pool handle", fixture.state.bindings.texture_pool.pool, uint64_t{0});
     expect_value("clear texture pool sampler unchanged", fixture.state.bindings.sampler_pool.pool,
-                 static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
+                 uint64_t{0xAABBCCDDEEFF0011});
 
     const op::DecodedOp clear_sampler = decode_single("clear sampler pool decode", op::kNvnOpSetSamplerPool, clear);
     if (!record_decoded("clear sampler pool record", fixture, clear_sampler)) { return; }
-    expect_value("clear sampler pool handle", fixture.state.bindings.sampler_pool.pool, static_cast<uint64_t>(0ULL));
+    expect_value("clear sampler pool handle", fixture.state.bindings.sampler_pool.pool, uint64_t{0});
 }
 
 void test_bind_program() {
@@ -939,7 +939,7 @@ void test_bind_state() {
             case 10:
                 put_u32(native, 12, 3);
                 put_u32(native, 16, 1);
-                put_u64(native, 24, static_cast<uint64_t>(0x0102030405060708ULL));
+                put_u64(native, 24, 0x0102030405060708ULL);
                 break;
             default: break;
         }
@@ -990,7 +990,7 @@ void test_draw() {
         put_u32(legacy, 4, 1);
         put_u32(legacy, 8, 3);
         put_u32(legacy, 12, 1234);
-        put_u64(legacy, 16, static_cast<uint64_t>(0x1122334455667788ULL));
+        put_u64(legacy, 16, 0x1122334455667788ULL);
         put_u32(legacy, 24, 5);
         put_u32(legacy, 28, 7);
         put_u32(legacy, 32, 9);
@@ -1137,7 +1137,7 @@ void test_unsupported_op() {
     expect_true("unknown op log text", last_log.find("999") != std::string::npos);
 
     std::vector<uint8_t> buffer_legacy(32, 0);
-    put_u64(buffer_legacy, 16, static_cast<uint64_t>(0x1000ULL));
+    put_u64(buffer_legacy, 16, 0x1000ULL);
     const op::DecodedOp bind_buffer = decode_single("unsupported list bind_buffer decode", op::kNvnOpBindBuffer,
                                                     buffer_legacy);
     const op::DecodedOp ops[2] = {bind_buffer, unsupported};

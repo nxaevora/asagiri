@@ -45,6 +45,7 @@ inline void observe(asagiri* instance) {
     count<&RecordCounts::update>(vk.updateDescriptorSets);
     if (vk.updateDescriptorSetWithTemplate) { count<&RecordCounts::update>(vk.updateDescriptorSetWithTemplate); }
     count<&RecordCounts::vertex>(vk.cmdBindVertexBuffers);
+    if (vk.cmdBindVertexBuffers2) { count<&RecordCounts::vertex>(vk.cmdBindVertexBuffers2); }
     count<&RecordCounts::index>(vk.cmdBindIndexBuffer);
     static PFN_vkCmdBeginRendering begin;
     static PFN_vkCmdEndRendering end;
