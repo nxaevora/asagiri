@@ -22,12 +22,12 @@ struct TargetImageCreateError {
 };
 
 // Creates a 2D optimal-tiling image, allocates its device memory and binds it. Partial objects are destroyed on failure.
-bool target_image_create(VulkanLoader& loader, VkDevice device, uint32_t memory_type_index, uint32_t width,
+bool target_image_create(const VulkanLoader& loader, VkDevice device, uint32_t memory_type_index, uint32_t width,
                          uint32_t height, VkFormat format, bool depth_stencil, TargetImageHandle& out,
                          TargetImageCreateError& error);
 
 // Destroys the image and then frees its memory. NULL handles are ignored.
-void target_image_destroy(VulkanLoader& loader, VkDevice device, VkImage image, VkDeviceMemory memory);
+void target_image_destroy(const VulkanLoader& loader, VkDevice device, VkImage image, VkDeviceMemory memory);
 
 // Returns the aspect mask of a supported target image format.
 VkImageAspectFlags target_image_aspect_mask(VkFormat format);

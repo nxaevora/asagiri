@@ -5,10 +5,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <iterator>
 #include <string>
 #include <vector>
 
 namespace op = asagiri_op;
+
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+void check_stream(const std::vector<uint8_t>& wire);
+#endif
 
 namespace {
 
@@ -113,7 +119,29 @@ std::vector<uint8_t> make_native(uint32_t size, uint32_t version = op::kNativeVe
 }
 
 op::DecodeResult decode(const std::vector<uint8_t>& list) {
-    return op::decode_command_list(list.data(), list.size());
+    auto result = op::decode_command_list(list.data(), list.size());
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+    // Exercise the same field assertions and malformed payloads through both paths.
+    op::DecodedStream stream;
+    std::string error;
+    const bool ok = op::decode_command_stream_append(list.data(), list.size(), stream, error);
+    expect_value("compact success", ok, result.code == op::DecodeResultCode::Ok);
+    expect_value("compact status", stream.status, result.code);
+    expect_value("compact diagnostic", error, result.error);
+    expect_value("compact count", stream.ops.size(), result.ops.size());
+    if (ok && stream.ops.size() == result.ops.size()) {
+        for (size_t i = 0; i < stream.ops.size(); ++i) {
+            auto& legacy = result.ops[i];
+            op::DecodedOp expanded;
+            stream.ops[i].expand(stream, expanded);
+            expect_value("compact opcode", expanded.code, legacy.code);
+            expect_value("compact offset", expanded.offset, legacy.offset);
+            expect_value("compact type", expanded.value.index(), legacy.value.index());
+            legacy = expanded;
+        }
+    }
+#endif
+    return result;
 }
 
 void put_target(std::vector<uint8_t>& out, size_t offset, uint64_t texture, uint32_t generation, uint32_t has_view,
@@ -155,11 +183,11 @@ void test_draw() {
     put_u32(legacy, 4, 1);
     put_u32(legacy, 8, 3);
     put_u32(legacy, 12, 1234);
-    put_u32(legacy, 16, 5);
-    put_u32(legacy, 20, 7);
-    put_u32(legacy, 24, 9);
-    put_u32(legacy, 28, 2);
-    put_u64(legacy, 32, 0x1122334455667788ULL);
+    put_u64(legacy, 16, 0x1122334455667788ULL);
+    put_u32(legacy, 24, 5);
+    put_u32(legacy, 28, 7);
+    put_u32(legacy, 32, 9);
+    put_u32(legacy, 36, 2);
     std::vector<uint8_t> list;
     append_entry(list, op::kNvnOpDraw, legacy, {});
     const op::DecodeResult result = decode(list);
@@ -176,7 +204,7 @@ void test_draw() {
     expect_value("draw base_vertex", value.base_vertex, 7u);
     expect_value("draw base_instance", value.base_instance, 9u);
     expect_value("draw instances", value.instances, 2u);
-    expect_value("draw address", value.address, 0x1122334455667788ULL);
+    expect_value("draw address", value.address, UINT64_C(0x1122334455667788));
 }
 
 void test_bind_texture() {
@@ -194,8 +222,9 @@ void test_bind_texture() {
     const op::BindTexture& value = std::get<op::BindTexture>(result.ops[0].value);
     expect_value("bind_texture stage", value.stage, 3u);
     expect_value("bind_texture slot", value.slot, 17u);
-    expect_value("bind_texture handle", value.handle, 0xAABBCCDDEEFF0011ULL);
+    expect_value("bind_texture handle", value.handle, UINT64_C(0xAABBCCDDEEFF0011));
     expect_value("bind_texture plural", value.plural, 1u);
+    expect_true("bind_texture legacy only", !value.has_native);
 }
 
 void test_bind_buffer() {
@@ -217,8 +246,56 @@ void test_bind_buffer() {
     expect_value("bind_buffer stage", value.stage, 1u);
     expect_value("bind_buffer slot", value.slot, 5u);
     expect_value("bind_buffer plural", value.plural, 1u);
-    expect_value("bind_buffer addr", value.addr, 0x0102030405060708ULL);
-    expect_value("bind_buffer size", value.size, 0x1000ULL);
+    expect_value("bind_buffer addr", value.addr, UINT64_C(0x0102030405060708));
+    expect_value("bind_buffer size", value.size, UINT64_C(0x1000));
+    expect_true("bind_buffer legacy only", !value.has_native);
+}
+
+void test_native_bindings() {
+    const uint64_t texture = 0x12345678ABCDEF00ULL;
+    const uint64_t buffer = 0xFEDCBA9876543210ULL;
+    for (uint32_t resolved : {0u, 1u}) {
+        std::vector<uint8_t> list;
+        std::vector<uint8_t> native = make_native(24);
+        put_u64(native, 8, texture);
+        put_u32(native, 16, 9);
+        put_u32(native, 20, resolved);
+        append_entry(list, op::kNvnOpBindTexture, std::vector<uint8_t>(24), native);
+        put_u64(native, 8, buffer);
+        put_u32(native, 16, 3);
+        append_entry(list, op::kNvnOpBindBuffer, std::vector<uint8_t>(32), native);
+
+        const op::DecodeResult result = decode(list);
+        expect_ok("native bindings", result);
+        expect_value("native bindings count", result.ops.size(), size_t{2});
+        if (result.ops.size() != 2) { continue; }
+        const auto& tex = std::get<op::BindTexture>(result.ops[0].value);
+        expect_true("bind_texture has_native", tex.has_native);
+        expect_value("bind_texture texture", tex.texture, texture);
+        expect_value("bind_texture generation", tex.generation, 9u);
+        expect_value("bind_texture resolved", tex.resolved, resolved);
+        const auto& buf = std::get<op::BindBuffer>(result.ops[1].value);
+        expect_true("bind_buffer has_native", buf.has_native);
+        expect_value("bind_buffer buffer", buf.buffer, buffer);
+        expect_value("bind_buffer generation", buf.generation, 3u);
+        expect_value("bind_buffer resolved", buf.resolved, resolved);
+    }
+
+    for (uint32_t code : {op::kNvnOpBindTexture, op::kNvnOpBindBuffer}) {
+        std::vector<uint8_t> legacy(code == op::kNvnOpBindTexture ? 24 : 32);
+        for (uint32_t size : {16u, 32u}) {
+            std::vector<uint8_t> list;
+            append_entry(list, code, legacy, make_native(size));
+            expect_error("binding native size", decode(list), op::DecodeResultCode::InvalidNativeBlock);
+        }
+        std::vector<uint8_t> list;
+        append_entry(list, code, legacy, make_native(24, 2));
+        expect_error("binding native version", decode(list), op::DecodeResultCode::InvalidNativeVersion);
+        list.clear();
+        legacy.resize(legacy.size() - 8);
+        append_entry(list, code, legacy, make_native(24));
+        expect_error("short binding payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload);
+    }
 }
 
 void test_bind_vertex_stream() {
@@ -611,7 +688,7 @@ void test_bind_state() {
             case 10:
                 expect_value("bind_state form", state.values.form, 3u);
                 expect_value("bind_state condition", state.values.condition, 1u);
-                expect_value("bind_state sync", state.values.sync, 0x0102030405060708ULL);
+                expect_value("bind_state sync", state.values.sync, UINT64_C(0x0102030405060708));
                 break;
             default: break;
         }
@@ -627,7 +704,8 @@ void test_bind_program() {
     put_u32(legacy, 16, 0x05);
     put_u32(legacy, 20, 0x03);
     put_u32(legacy, 24, 178);
-    for (uint32_t i = 0; i < 178; ++i) { put_u32(legacy, 28 + i * 4, 0x1000 + i); }
+    put_u32(legacy, 28, 0xDEADBEEF); // Reserved word
+    for (uint32_t i = 0; i < 178; ++i) { put_u32(legacy, 32 + i * 4, 0x1000 + i); }
     std::vector<uint8_t> native = make_native(40 + 2 * 112);
     put_u64(native, 8, program);
     put_u32(native, 16, 0xABCDEF01);
@@ -770,7 +848,8 @@ void test_bind_vertex_attrib() {
 void test_set_raster() {
     const uint32_t sizes[6] = {24, 16, 24, 16, 16, 16};
     for (uint32_t which = 0; which <= 5; ++which) {
-        std::vector<uint8_t> legacy(16, 0);
+        // Padding after the known words must not displace the native polygon offset.
+        std::vector<uint8_t> legacy(which == 2 ? 96 : 16, 0);
         put_u32(legacy, 0, which);
         put_u32(legacy, 4, 0x11);
         put_u32(legacy, 8, 0x22);
@@ -785,7 +864,7 @@ void test_set_raster() {
                 break;
             case 1: put_u32(native, 12, 1); break;
             case 2:
-                put_u32(native, 12, 5);
+                put_f32(native, 12, 5.0f);
                 put_f32(native, 16, 2.5f);
                 put_f32(native, 20, 4.0f);
                 break;
@@ -814,7 +893,7 @@ void test_set_raster() {
                 break;
             case 1: expect_value("set_raster discard", raster.values.discard, 1u); break;
             case 2:
-                expect_value("set_raster polygon_offset_factor", raster.values.polygon_offset_factor, 5u);
+                expect_value("set_raster polygon_offset_factor", raster.values.polygon_offset_factor, 5.0f);
                 expect_value("set_raster polygon_offset_units", raster.values.polygon_offset_units, 2.5f);
                 expect_value("set_raster polygon_offset_clamp", raster.values.polygon_offset_clamp, 4.0f);
                 break;
@@ -835,7 +914,7 @@ void test_set_pool() {
     expect_true("set_sampler_pool name", sampler_name != nullptr && std::strcmp(sampler_name, "SET_SAMPLER_POOL") == 0);
 
     std::vector<uint8_t> texture(16, 0);
-    put_u64(texture, 0, 0x1122334455667788ULL);
+    put_u64(texture, 0, uint64_t{0x1122334455667788});
     put_u32(texture, 8, 7u);
     put_u32(texture, 12, 3u);
     std::vector<uint8_t> texture_list;
@@ -845,14 +924,14 @@ void test_set_pool() {
     expect_value("set_texture_pool ops", texture_result.ops.size(), size_t{1});
     if (texture_result.ops.size() == 1) {
         expect_value("set_texture_pool code", texture_result.ops[0].code, op::kNvnOpSetTexturePool);
-        const op::SetPool& value = std::get<op::SetPool>(texture_result.ops[0].value);
-        expect_value("set_texture_pool pool", value.pool, 0x1122334455667788ULL);
+        const op::Pool& value = std::get<op::Pool>(texture_result.ops[0].value);
+        expect_value("set_texture_pool pool", value.pool, uint64_t{0x1122334455667788});
         expect_value("set_texture_pool generation", value.generation, 7u);
         expect_value("set_texture_pool native_epoch", value.native_epoch, 3u);
     }
 
     std::vector<uint8_t> sampler(16, 0);
-    put_u64(sampler, 0, 0xAABBCCDDEEFF0011ULL);
+    put_u64(sampler, 0, uint64_t{0xAABBCCDDEEFF0011});
     put_u32(sampler, 8, 11u);
     put_u32(sampler, 12, 5u);
     std::vector<uint8_t> sampler_list;
@@ -862,8 +941,8 @@ void test_set_pool() {
     expect_value("set_sampler_pool ops", sampler_result.ops.size(), size_t{1});
     if (sampler_result.ops.size() == 1) {
         expect_value("set_sampler_pool code", sampler_result.ops[0].code, op::kNvnOpSetSamplerPool);
-        const op::SetPool& value = std::get<op::SetPool>(sampler_result.ops[0].value);
-        expect_value("set_sampler_pool pool", value.pool, 0xAABBCCDDEEFF0011ULL);
+        const op::Pool& value = std::get<op::Pool>(sampler_result.ops[0].value);
+        expect_value("set_sampler_pool pool", value.pool, uint64_t{0xAABBCCDDEEFF0011});
         expect_value("set_sampler_pool generation", value.generation, 11u);
         expect_value("set_sampler_pool native_epoch", value.native_epoch, 5u);
     }
@@ -874,19 +953,18 @@ void test_set_pool_errors() {
         std::vector<uint8_t> list;
         append_entry(list, op::kNvnOpSetTexturePool, std::vector<uint8_t>(8, 0), {});
         expect_error("set_texture_pool short payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
-                     "header size");
+                     "raw_bytes 8 is not 16");
     }
     {
         std::vector<uint8_t> list;
         append_entry(list, op::kNvnOpSetSamplerPool, std::vector<uint8_t>(16, 0), make_native(8));
-        expect_error("set_sampler_pool with native block", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+        expect_error("set_sampler_pool with native block", decode(list), op::DecodeResultCode::InvalidNativeBlock,
                      "native_bytes");
     }
     {
         std::vector<uint8_t> list;
-        append_header(list, 25, 0, 0, 0);
-        expect_error("still unsupported op", decode(list), op::DecodeResultCode::UnsupportedOp, "REPORT_COUNTER",
-                     "25");
+        append_header(list, 8, 0, 0, 0);
+        expect_error("unexpanded call", decode(list), op::DecodeResultCode::UnsupportedOp, "CALL", "8");
     }
 }
 
@@ -924,9 +1002,8 @@ void test_error_cases() {
     expect_error("unknown op", decode(unknown), op::DecodeResultCode::UnsupportedOp, "UNKNOWN", "999");
 
     std::vector<uint8_t> unsupported;
-    append_header(unsupported, 25, 0, 0, 0);
-    expect_error("unsupported op", decode(unsupported), op::DecodeResultCode::UnsupportedOp, "REPORT_COUNTER",
-                 "25");
+    append_entry(unsupported, 8, std::vector<uint8_t>(8), {});
+    expect_error("unexpanded CALL", decode(unsupported), op::DecodeResultCode::UnsupportedOp, "CALL", "8");
 
     std::vector<uint8_t> bad_align;
     append_header(bad_align, op::kNvnOpDraw, 20, 20, 0);
@@ -993,6 +1070,30 @@ void test_error_cases() {
 }
 
 void test_native_errors() {
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindProgram, std::vector<uint8_t>(736), make_native(40));
+        expect_error("short program", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "less than legacy size 744");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpBindProgram, std::vector<uint8_t>(744), make_native(32));
+        expect_error("short native program", decode(list), op::DecodeResultCode::InvalidNativeBlock,
+                     "truncated native program header");
+    }
+    {
+        std::vector<uint8_t> list;
+        std::vector<uint8_t> legacy(32);
+        put_u32(legacy, 4, 1);
+        append_entry(list, op::kNvnOpBindState, legacy, make_native(8));
+        expect_error("short native state", decode(list), op::DecodeResultCode::InvalidNativeBlock, "native_bytes 8");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpSetRaster, std::vector<uint8_t>(16), make_native(8));
+        expect_error("short native raster", decode(list), op::DecodeResultCode::InvalidNativeBlock, "native_bytes 8");
+    }
     {
         std::vector<uint8_t> legacy(72, 0);
         put_u32(legacy, 0, 1);
@@ -1135,6 +1236,303 @@ void test_native_errors() {
                  op::DecodeResultCode::InvalidNativeBlock, "stage 6");
 }
 
+// NvnOpCode order and padded payload sizes from ScarletNX nvn_cmdlist.h. CALL is expanded by its serializer.
+struct WireEntry {
+    const char* name;
+    std::vector<uint8_t> raw;
+    std::vector<uint8_t> native;
+
+    WireEntry(const char* name, uint32_t bytes, uint32_t side_bytes = 0)
+        : name(name), raw(bytes), native(make_native(side_bytes)) {}
+};
+
+void put_words(std::vector<uint8_t>& raw, size_t offset, std::initializer_list<uint32_t> words) {
+    for (uint32_t word : words) {
+        put_u32(raw, offset, word);
+        offset += 4;
+    }
+}
+
+void expect_wire_error(uint32_t code, const WireEntry& entry, op::DecodeResultCode reason) {
+    std::vector<uint8_t> list;
+    append_entry(list, op::kNvnOpBarrier, std::vector<uint8_t>(8), {});
+    append_entry(list, code, entry.raw, entry.native);
+    expect_error(entry.name, decode(list), reason, "offset 24", entry.name);
+}
+
+void test_wire_errors(uint32_t code, const WireEntry& entry) {
+    using Error = op::DecodeResultCode;
+    WireEntry bad = entry;
+    bad.raw.resize(entry.raw.size() - 8);
+    expect_wire_error(code, bad, Error::InvalidLegacyPayload);
+    bad.raw.resize(entry.raw.size() + 8);
+    expect_wire_error(code, bad, Error::InvalidLegacyPayload);
+    bad = entry;
+    bad.native = make_native(8);
+    expect_wire_error(code, bad, Error::InvalidNativeBlock);
+
+    if (code != op::kNvnOpReportCounter && code != op::kNvnOpResetCounter) { return; }
+    bad = entry;
+    put_u32(bad.native, 0, 2);
+    expect_wire_error(code, bad, Error::InvalidNativeVersion);
+    auto mismatch = [&](size_t offset) {
+        bad = entry;
+        put_u32(bad.native, offset, 0);
+        expect_wire_error(code, bad, Error::InvalidNativeBlock);
+    };
+    mismatch(8);
+    if (code == op::kNvnOpReportCounter) {
+        for (size_t offset : {16, 24, 28, 32}) { mismatch(offset); }
+    } else {
+        mismatch(12);
+    }
+    std::vector<uint8_t> list;
+    append_entry(list, code, entry.raw, {});
+    const auto result = decode(list);
+    expect_ok("counter without side block", result);
+    expect_value("legacy counter count", result.ops.size(), size_t{1});
+    if (result.ops.size() != 1) { return; }
+    const auto& value = result.ops[0].value;
+    const bool native = code == op::kNvnOpReportCounter ? std::get<op::ReportCounter>(value).has_native
+                                                       : std::get<op::ResetCounter>(value).has_native;
+    expect_true("legacy counter", !native);
+}
+
+void test_wire_bounds(const WireEntry* entries) {
+    constexpr auto invalid = op::DecodeResultCode::InvalidLegacyPayload;
+    auto bad_word = [&](uint32_t code, size_t offset, uint32_t word) {
+        auto bad = entries[code];
+        put_u32(bad.raw, offset, word);
+        expect_wire_error(code, bad, invalid);
+    };
+    bad_word(op::kNvnOpClearTexture, 56, 3);
+    bad_word(op::kNvnOpReportCounter, 0, 17);
+    bad_word(op::kNvnOpResetCounter, 0, 17);
+    bad_word(op::kNvnOpBindImage, 0, 6);
+    bad_word(op::kNvnOpBindImage, 4, 113);
+    bad_word(op::kNvnOpBindImage, 4, UINT32_MAX);
+    bad_word(op::kNvnOpBindImage, 8, 0);
+    bad_word(op::kNvnOpBindImage, 8, 17);
+    bad_word(op::kNvnOpTransformFeedback, 0, 4);
+    bad_word(op::kNvnOpCopyBufferTexture, 100, 2);
+    bad_word(op::kNvnOpDownsample, 112, 2);
+
+    for (uint32_t code : {op::kNvnOpCopyBuffer, op::kNvnOpClearBuffer}) {
+        auto bad = entries[code];
+        put_u64(bad.raw, 0, UINT64_MAX - 3);
+        expect_wire_error(code, bad, invalid);
+    }
+    auto copy = entries[op::kNvnOpCopyBuffer];
+    put_u64(copy.raw, 8, UINT64_MAX - 3);
+    expect_wire_error(op::kNvnOpCopyBuffer, copy, invalid);
+
+    auto update = entries[op::kNvnOpUpdateUniform];
+    update.raw.resize(16);
+    expect_wire_error(op::kNvnOpUpdateUniform, update, invalid);
+    for (uint32_t words : {0u, 2u, 186u}) {
+        update.raw.resize(24 + 4 * words);
+        put_words(update.raw, 8, {1024, 0, words});
+        if (words != 0) { put_u32(update.raw, update.raw.size() - 4, 0xdeadbeef); }
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpUpdateUniform, update.raw, {});
+        const auto result = decode(list);
+        expect_ok("valid uniform payload", result);
+        expect_value("uniform op count", result.ops.size(), size_t{1});
+        if (result.ops.size() != 1) { continue; }
+        const auto& value = std::get<op::UpdateUniform>(result.ops[0].value);
+        expect_value("uniform word count", value.words, words);
+        if (words != 0) { expect_value("last uniform word", value.data[words - 1], 0xdeadbeefu); }
+    }
+    put_u32(update.raw, 16, 187);
+    update.raw.resize(776);
+    expect_wire_error(op::kNvnOpUpdateUniform, update, invalid);
+    bad_word(op::kNvnOpUpdateUniform, 16, UINT32_MAX);
+    bad_word(op::kNvnOpUpdateUniform, 16, 2);
+    update.raw.resize(32);
+    put_words(update.raw, 12, {0xfffffffc, 2});
+    expect_wire_error(op::kNvnOpUpdateUniform, update, invalid);
+    put_u32(update.raw, 12, 0);
+    put_u64(update.raw, 0, UINT64_MAX - 3);
+    expect_wire_error(op::kNvnOpUpdateUniform, update, invalid);
+}
+
+constexpr uint64_t kWireSrc = 0x1122334455667700;
+constexpr uint64_t kWireDst = 0x8877665544332200;
+constexpr uint64_t kWireBytes = 0x100000080;
+
+void fill_wire_entries(WireEntry* entries) {
+    for (uint32_t code : {op::kNvnOpSetTexturePool, op::kNvnOpSetSamplerPool}) {
+        put_u64(entries[code].raw, 0, kWireSrc + code);
+        put_words(entries[code].raw, 8, {code + 10, code + 20});
+    }
+    put_u32(entries[op::kNvnOpBindState].raw, 4, 1);
+    put_words(entries[op::kNvnOpDispatch].raw, 0, {2, 3, 4, 5});
+    put_target(entries[op::kNvnOpClearTexture].raw, 0, kWireDst, 7, 1, 10);
+    put_words(entries[op::kNvnOpClearTexture].raw, 56, {2, 15, 1, 2, 3, 4, 5, 6, 10, 11, 12, 13});
+    put_target(entries[op::kNvnOpCopyTexture].raw, 0, kWireDst, 7, 1, 10);
+    put_target(entries[op::kNvnOpCopyTexture].raw, 56, kWireSrc, 8, 1, 20);
+    put_words(entries[op::kNvnOpCopyTexture].raw, 112, {9, 10, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 15, 16});
+    put_words(entries[op::kNvnOpReportCounter].raw, 0, {15, 42});
+    put_u64(entries[op::kNvnOpReportCounter].raw, 8, kWireDst);
+    put_u32(entries[op::kNvnOpReportCounter].native, 8, 15);
+    put_u64(entries[op::kNvnOpReportCounter].native, 16, kWireDst);
+    put_words(entries[op::kNvnOpReportCounter].native, 24, {1, 4, 4});
+    put_words(entries[op::kNvnOpBindImage].raw, 0, {5, 112, 16, 1});
+    for (uint32_t i = 0; i < 16; ++i) { put_u64(entries[op::kNvnOpBindImage].raw, 16 + i * 8, kWireSrc + i); }
+    put_words(entries[op::kNvnOpResetCounter].raw, 0, {6, 7});
+    put_words(entries[op::kNvnOpResetCounter].native, 8, {6, 6});
+    put_words(entries[op::kNvnOpTransformFeedback].raw, 0, {2, 3});
+    put_u64(entries[op::kNvnOpTransformFeedback].raw, 8, kWireDst);
+    put_u64(entries[op::kNvnOpSignalEvent].raw, 0, kWireDst);
+    put_words(entries[op::kNvnOpSignalEvent].raw, 8, {12, 1, 99, 2});
+    put_u64(entries[op::kNvnOpWaitEvent].raw, 0, kWireSrc);
+    put_words(entries[op::kNvnOpWaitEvent].raw, 8, {13, 1, 101, 14});
+    put_words(entries[op::kNvnOpReportValue].raw, 0, {123, 4});
+    put_u64(entries[op::kNvnOpReportValue].raw, 8, kWireDst);
+    put_u64(entries[op::kNvnOpFenceSync].raw, 0, kWireDst);
+    put_words(entries[op::kNvnOpFenceSync].raw, 8, {8, 0, 1});
+    put_u64(entries[op::kNvnOpWaitSync].raw, 0, kWireSrc);
+    put_words(entries[op::kNvnOpWaitSync].raw, 8, {9, 10});
+    put_u64(entries[op::kNvnOpCopyBuffer].raw, 0, kWireSrc);
+    put_u64(entries[op::kNvnOpCopyBuffer].raw, 8, kWireDst);
+    put_u64(entries[op::kNvnOpCopyBuffer].raw, 16, kWireBytes);
+    put_u64(entries[op::kNvnOpClearBuffer].raw, 0, kWireDst);
+    put_u64(entries[op::kNvnOpClearBuffer].raw, 8, kWireBytes);
+    put_words(entries[op::kNvnOpClearBuffer].raw, 16, {0x11223344, 11});
+    put_u64(entries[op::kNvnOpUpdateUniform].raw, 0, kWireDst);
+    put_words(entries[op::kNvnOpUpdateUniform].raw, 8, {512, 64, 3, 90, 91, 92, 93});
+    put_u64(entries[op::kNvnOpCopyBufferTexture].raw, 0, kWireSrc);
+    put_target(entries[op::kNvnOpCopyBufferTexture].raw, 8, kWireDst, 7, 1, 10);
+    put_words(entries[op::kNvnOpCopyBufferTexture].raw, 64, {1, 2, 3, 4, 5, 6, 3, 256, 2048, 1, 55});
+    put_target(entries[op::kNvnOpDownsample].raw, 0, kWireSrc, 8, 1, 20);
+    put_target(entries[op::kNvnOpDownsample].raw, 56, kWireDst, 7, 1, 10);
+    put_words(entries[op::kNvnOpDownsample].raw, 112, {1, 9});
+}
+
+void check_wire_fields(const op::DecodeResult& result) {
+    auto value = [&](uint32_t code) -> const op::DecodedValue& {
+        return result.ops[code < 8 ? code - 1 : code - 2].value;
+    };
+    for (uint32_t code : {op::kNvnOpSetTexturePool, op::kNvnOpSetSamplerPool}) {
+        const auto& pool = std::get<op::Pool>(value(code));
+        expect_true("pool",
+                    pool.pool == kWireSrc + code && pool.generation == code + 10 && pool.native_epoch == code + 20);
+    }
+    const auto& dispatch = std::get<op::Dispatch>(value(op::kNvnOpDispatch));
+    expect_true("dispatch", dispatch.x == 2 && dispatch.y == 3 && dispatch.z == 4 && dispatch.reserved == 5);
+    const auto& clear = std::get<op::ClearTexture>(value(op::kNvnOpClearTexture));
+    expect_target("clear target", clear.target, kWireDst, 7, 1, 10);
+    expect_true("clear kind and mask", clear.kind == 2 && clear.mask == 15);
+    for (uint32_t i = 0; i < 4; ++i) { expect_value("clear color", clear.color[i], i + 10); }
+    const auto& copy = std::get<op::CopyTexture>(value(op::kNvnOpCopyTexture));
+    expect_target("copy destination", copy.dst, kWireDst, 7, 1, 10);
+    expect_target("copy source", copy.src, kWireSrc, 8, 1, 20);
+    expect_true("copy flags", copy.flags == 9 && copy.reserved == 10);
+    const auto& report = std::get<op::ReportCounter>(value(op::kNvnOpReportCounter));
+    expect_true("report counter", report.type == 15 && report.reserved == 42 && report.address == kWireDst &&
+                                      report.has_native && report.query_kind == 1 && report.report_count == 4 &&
+                                      report.stride == 4);
+    const auto& images = std::get<op::BindImage>(value(op::kNvnOpBindImage));
+    expect_true("images", images.stage == 5 && images.first == 112 && images.count == 16 && images.plural == 1);
+    for (uint32_t i = 0; i < 16; ++i) { expect_value("image handle", images.handle[i], kWireSrc + i); }
+    const auto& reset = std::get<op::ResetCounter>(value(op::kNvnOpResetCounter));
+    expect_true("reset counter", reset.type == 6 && reset.reserved == 7 && reset.has_native &&
+                                     reset.reset_word_table_index == 6);
+    const auto& xfb = std::get<op::TransformFeedback>(value(op::kNvnOpTransformFeedback));
+    expect_true("transform feedback", xfb.kind == 2 && xfb.reserved == 3 && xfb.address == kWireDst);
+    const auto& signal = std::get<op::SignalEvent>(value(op::kNvnOpSignalEvent));
+    expect_true("signal event", signal.event == kWireDst && signal.generation == 12 && signal.mode == 1 &&
+                                    signal.value == 99 && signal.location == 2);
+    const auto& wait = std::get<op::WaitEvent>(value(op::kNvnOpWaitEvent));
+    expect_true("wait event", wait.event == kWireSrc && wait.generation == 13 && wait.mode == 1 && wait.value == 101 &&
+                                  wait.reserved == 14);
+    const auto& rv = std::get<op::ReportValue>(value(op::kNvnOpReportValue));
+    expect_true("report value", rv.value == 123 && rv.reserved == 4 && rv.address == kWireDst);
+    const auto& fence = std::get<op::FenceSync>(value(op::kNvnOpFenceSync));
+    expect_true("fence sync",
+                fence.sync == kWireDst && fence.generation == 8 && fence.condition == 0 && fence.flags == 1);
+    const auto& sync = std::get<op::WaitSync>(value(op::kNvnOpWaitSync));
+    expect_true("wait sync", sync.sync == kWireSrc && sync.generation == 9 && sync.reserved == 10);
+    const auto& buffer = std::get<op::CopyBuffer>(value(op::kNvnOpCopyBuffer));
+    expect_true("copy buffer", buffer.src == kWireSrc && buffer.dst == kWireDst && buffer.size == kWireBytes);
+    const auto& fill = std::get<op::ClearBuffer>(value(op::kNvnOpClearBuffer));
+    expect_true("clear buffer",
+                fill.dst == kWireDst && fill.size == kWireBytes && fill.value == 0x11223344 && fill.reserved == 11);
+    const auto& update = std::get<op::UpdateUniform>(value(op::kNvnOpUpdateUniform));
+    expect_true("update uniform", update.address == kWireDst && update.size256 == 512 && update.offset == 64 &&
+                                      update.words == 3 && update.reserved == 90);
+    for (uint32_t i = 0; i < 3; ++i) { expect_value("uniform data", update.data[i], i + 91); }
+    const auto& transfer = std::get<op::CopyBufferTexture>(value(op::kNvnOpCopyBufferTexture));
+    expect_target("transfer target", transfer.target, kWireDst, 7, 1, 10);
+    expect_true("transfer", transfer.buffer == kWireSrc && transfer.flags == 3 && transfer.row_stride == 256 &&
+                                transfer.image_stride == 2048 && transfer.to_texture == 1 && transfer.reserved == 55);
+    for (uint32_t i = 0; i < 6; ++i) {
+        expect_value("clear region", clear.region[i], i + 1);
+        expect_value("copy destination region", copy.dst_region[i], i + 1);
+        expect_value("copy source region", copy.src_region[i], i + 11);
+        expect_value("transfer region", transfer.region[i], i + 1);
+    }
+    const auto& down = std::get<op::Downsample>(value(op::kNvnOpDownsample));
+    expect_target("downsample source", down.src, kWireSrc, 8, 1, 20);
+    expect_target("downsample destination", down.dst, kWireDst, 7, 1, 10);
+    expect_true("downsample", down.tiled == 1 && down.reserved == 9);
+}
+
+void test_all_wire_ops() {
+    WireEntry entries[] = {
+        {"NONE", 0},                      {"SET_TEXTURE_POOL", 16},         {"SET_SAMPLER_POOL", 16},
+        {"SET_RENDER_TARGETS", 512},      {"SET_VIEWPORT", 24},             {"SET_SCISSOR", 24},
+        {"CLEAR_COLOR", 24},              {"BARRIER", 8},                   {"CALL", 8},
+        {"SET_STENCIL", 16},              {"SET_BLEND_COLOR", 16},          {"SET_ALPHA_REF", 8},
+        {"BIND_TEXTURE", 24, 24},         {"BIND_BUFFER", 32, 24},          {"BIND_STATE", 32, 56},
+        {"DRAW", 40},                     {"DISPATCH", 16},                 {"BIND_PROGRAM", 744, 40},
+        {"SET_RASTER", 16, 24},           {"BIND_VERTEX_ATTRIB", 72, 8},    {"BIND_VERTEX_STREAM", 136},
+        {"SET_DEPTH_RANGE", 16},          {"CLEAR_DEPTH_STENCIL", 16},      {"CLEAR_TEXTURE", 104},
+        {"COPY_TEXTURE", 168},            {"REPORT_COUNTER", 16, 40},       {"BIND_IMAGE", 144},
+        {"RESET_COUNTER", 8, 16},         {"TRANSFORM_FEEDBACK", 16},       {"SIGNAL_EVENT", 24},
+        {"WAIT_EVENT", 24},               {"REPORT_VALUE", 16},             {"FENCE_SYNC", 24},
+        {"WAIT_SYNC", 16},                {"COPY_BUFFER", 24},              {"CLEAR_BUFFER", 24},
+        {"UPDATE_UNIFORM", 40},           {"COPY_BUFFER_TEXTURE", 112},     {"DOWNSAMPLE", 120},
+    };
+    static_assert(std::size(entries) == 39);
+    fill_wire_entries(entries);
+    test_wire_bounds(entries);
+
+    std::vector<uint8_t> list;
+    size_t offsets[std::size(entries)]{};
+    for (uint32_t code = 1; code < std::size(entries); ++code) {
+        if (code == 8) { continue; }
+        const auto& entry = entries[code];
+        const char* name = op::op_code_name(code);
+        expect_true(entry.name, name != nullptr && std::strcmp(name, entry.name) == 0);
+        if (code <= 2 || code == 16 || code >= 23) { test_wire_errors(code, entry); }
+        offsets[code] = list.size();
+        append_entry(list, code, entry.raw, entry.native);
+    }
+    const auto result = decode(list);
+    expect_ok("all wire ops", result);
+    expect_value("all wire ops count", result.ops.size(), size_t{37});
+    if (result.ops.size() != 37) { return; }
+    for (size_t i = 0; i < result.ops.size(); ++i) {
+        const uint32_t code = static_cast<uint32_t>(i < 7 ? i + 1 : i + 2);
+        expect_value(entries[code].name, result.ops[i].code, code);
+        expect_value("wire offset", result.ops[i].offset, offsets[code]);
+    }
+    check_wire_fields(result);
+#ifdef ASAGIRI_TEST_COMPACT_STREAM
+    auto& program = entries[op::kNvnOpBindProgram];
+    program.native = make_native(40 + 2 * op::kProgramStageRecordBytes);
+    put_u32(program.native, 36, 2);
+    put_words(program.native, 40 + 56, {1, 3, 32, 9});
+    put_u32(program.native, 40 + op::kProgramStageRecordBytes, 1);
+    list.clear();
+    for (uint32_t code = 1; code < std::size(entries); ++code) {
+        if (code != op::kNvnOpCall) { append_entry(list, code, entries[code].raw, entries[code].native); }
+    }
+    check_stream(list);
+#endif
+}
+
 void test_multiple_ops() {
     std::vector<uint8_t> list;
     std::vector<uint8_t> draw(40, 0);
@@ -1185,6 +1583,32 @@ std::vector<uint8_t> make_bind_target_name_payload(const char* target_name, uint
     return payload;
 }
 
+void test_name_limits() {
+    for (auto code : {op::kNvnOpEffectPoint, op::kNvnOpBindTargetName}) {
+        for (unsigned n : {1u, 128u, 129u}) {
+            std::string name(n, 'x');
+            const bool bind = code == op::kNvnOpBindTargetName;
+            std::vector<uint8_t> list;
+            append_entry(list, code, bind ? make_bind_target_name_payload(name.c_str(), 1, 2, n)
+                                          : make_effect_point_payload(name.c_str(), n), {});
+            auto result = decode(list);
+            if (n > 128) {
+                expect_error("overlong synthetic name", result, op::DecodeResultCode::InvalidLegacyPayload);
+                continue;
+            }
+            op::DecodedStream stream;
+            std::string error;
+            expect_true("compact name", op::decode_command_stream_append(list.data(), list.size(), stream, error));
+            if (stream.ops.empty()) { continue; }
+            expect_value("packed name bytes", stream.ops[0].arena.bytes, (bind ? 16u : 4u) + n);
+            op::DecodedOp expanded;
+            stream.ops[0].expand(stream, expanded);
+            expect_true("expanded name", (bind ? std::get<op::BindTargetName>(expanded.value).view()
+                                               : std::get<op::EffectPoint>(expanded.value).view()) == name);
+        }
+    }
+}
+
 void test_effect_point() {
     expect_value("effect_point op code", op::kNvnOpEffectPoint, 0x100u);
     const std::vector<uint8_t> payload = make_effect_point_payload("post_lit_ao", 11);
@@ -1196,7 +1620,7 @@ void test_effect_point() {
     if (result.ops.size() != 1) { return; }
     expect_value("effect_point code", result.ops[0].code, 0x100u);
     const op::EffectPoint& value = std::get<op::EffectPoint>(result.ops[0].value);
-    expect_value("effect_point name", value.point_name, std::string("post_lit_ao"));
+    expect_value("effect_point name", value.view(), std::string_view("post_lit_ao"));
 }
 
 void test_effect_point_errors() {
@@ -1241,9 +1665,9 @@ void test_bind_target_name() {
     if (result.ops.size() != 1) { return; }
     expect_value("bind_target_name code", result.ops[0].code, 0x101u);
     const op::BindTargetName& value = std::get<op::BindTargetName>(result.ops[0].value);
-    expect_value("bind_target_name texture", value.texture, 0x1122334455667788ULL);
+    expect_value("bind_target_name texture", value.texture, uint64_t{0x1122334455667788ULL});
     expect_value("bind_target_name generation", value.generation, 7u);
-    expect_value("bind_target_name name", value.name, std::string("scene_color"));
+    expect_value("bind_target_name name", value.view(), std::string_view("scene_color"));
 }
 
 void test_bind_target_name_errors() {
@@ -1284,6 +1708,7 @@ int main() {
     test_draw();
     test_bind_texture();
     test_bind_buffer();
+    test_native_bindings();
     test_bind_vertex_stream();
     test_viewport();
     test_scissor();
@@ -1305,6 +1730,8 @@ int main() {
     test_error_cases();
     test_native_errors();
     test_multiple_ops();
+    test_all_wire_ops();
+    test_name_limits();
     test_effect_point();
     test_effect_point_errors();
     test_bind_target_name();

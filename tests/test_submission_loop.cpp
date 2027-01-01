@@ -1,20 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef VK_NO_PROTOTYPES
-#define VK_NO_PROTOTYPES
-#endif
-
-#include <windows.h>
-
-#include <vulkan/vulkan.h>
+#include "object_cache.h"
+#include "vulkan_fixture.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -25,11 +13,16 @@
 #include <string>
 #include <vector>
 
+asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance);
+
 namespace {
 
+using namespace render_test;
+
 constexpr int kCallbackTimeoutSeconds = 30;
-constexpr uint32_t kNoQueueFamily = 0xFFFFFFFFu;
-constexpr uint32_t kListByteCount = 4;
+// A full memory barrier with an eight-byte raw payload and no side block.
+constexpr uint32_t kBarrierList[] = {asagiri_op::kNvnOpBarrier, 8, 8, 0, 1, 0};
+constexpr uint32_t kObjectEventCycles = 10000;
 
 int failures = 0;
 
@@ -44,210 +37,6 @@ void expect_true(const char* what, bool value) {
     if (!value) {
         std::fprintf(stderr, "%s: condition is false\n", what);
         failures++;
-    }
-}
-
-template <typename Handle> asagiri_vulkan_handle handle_to_u64(Handle value) {
-    return static_cast<asagiri_vulkan_handle>(reinterpret_cast<uintptr_t>(value));
-}
-
-template <typename Handle> Handle u64_to_handle(asagiri_vulkan_handle value) {
-    return reinterpret_cast<Handle>(static_cast<uintptr_t>(value));
-}
-
-struct TestVulkan {
-    HMODULE module = nullptr;
-    PFN_vkGetInstanceProcAddr getInstanceProcAddr = nullptr;
-    PFN_vkGetDeviceProcAddr getDeviceProcAddr = nullptr;
-    PFN_vkCreateInstance createInstance = nullptr;
-    PFN_vkDestroyInstance destroyInstance = nullptr;
-    PFN_vkEnumeratePhysicalDevices enumeratePhysicalDevices = nullptr;
-    PFN_vkGetPhysicalDeviceQueueFamilyProperties getPhysicalDeviceQueueFamilyProperties = nullptr;
-    PFN_vkCreateDevice createDevice = nullptr;
-    PFN_vkDestroyDevice destroyDevice = nullptr;
-    PFN_vkGetDeviceQueue getDeviceQueue = nullptr;
-    PFN_vkCreateSemaphore createSemaphore = nullptr;
-    PFN_vkDestroySemaphore destroySemaphore = nullptr;
-    PFN_vkCreateFence createFence = nullptr;
-    PFN_vkDestroyFence destroyFence = nullptr;
-    PFN_vkWaitForFences waitForFences = nullptr;
-    PFN_vkQueueSubmit queueSubmit = nullptr;
-    PFN_vkDeviceWaitIdle deviceWaitIdle = nullptr;
-
-    ~TestVulkan() {
-        if (module != nullptr) { FreeLibrary(module); }
-    }
-};
-
-template <typename Function>
-bool loadInstanceProc(PFN_vkGetInstanceProcAddr getProc, VkInstance instance, const char* name, Function& out,
-                      std::string& error) {
-    out = reinterpret_cast<Function>(getProc(instance, name));
-    if (out == nullptr) {
-        error = std::string("missing Vulkan function ") + name;
-        return false;
-    }
-    return true;
-}
-
-template <typename Function>
-bool loadDeviceProc(PFN_vkGetDeviceProcAddr getProc, VkDevice device, const char* name, Function& out,
-                    std::string& error) {
-    out = reinterpret_cast<Function>(getProc(device, name));
-    if (out == nullptr) {
-        error = std::string("missing Vulkan function ") + name;
-        return false;
-    }
-    return true;
-}
-
-bool loadVulkanLibrary(TestVulkan& vk, std::string& error) {
-    vk.module = LoadLibraryW(L"vulkan-1.dll");
-    if (vk.module == nullptr) {
-        error = "LoadLibraryW(vulkan-1.dll) failed";
-        return false;
-    }
-    vk.getInstanceProcAddr =
-        reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(vk.module, "vkGetInstanceProcAddr"));
-    if (vk.getInstanceProcAddr == nullptr) {
-        error = "GetProcAddress(vkGetInstanceProcAddr) failed";
-        return false;
-    }
-    return loadInstanceProc(vk.getInstanceProcAddr, nullptr, "vkCreateInstance", vk.createInstance, error);
-}
-
-bool loadInstanceFunctions(TestVulkan& vk, VkInstance instance, std::string& error) {
-    bool ok = true;
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkDestroyInstance", vk.destroyInstance, error);
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkEnumeratePhysicalDevices",
-                                vk.enumeratePhysicalDevices, error);
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetPhysicalDeviceQueueFamilyProperties",
-                                vk.getPhysicalDeviceQueueFamilyProperties, error);
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkCreateDevice", vk.createDevice, error);
-    ok = ok && loadInstanceProc(vk.getInstanceProcAddr, instance, "vkGetDeviceProcAddr", vk.getDeviceProcAddr, error);
-    return ok;
-}
-
-bool loadDeviceFunctions(TestVulkan& vk, VkDevice device, std::string& error) {
-    const PFN_vkGetDeviceProcAddr getProc = vk.getDeviceProcAddr;
-    bool ok = true;
-    ok = ok && loadDeviceProc(getProc, device, "vkDestroyDevice", vk.destroyDevice, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkGetDeviceQueue", vk.getDeviceQueue, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkCreateSemaphore", vk.createSemaphore, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkDestroySemaphore", vk.destroySemaphore, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkCreateFence", vk.createFence, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkDestroyFence", vk.destroyFence, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkWaitForFences", vk.waitForFences, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkQueueSubmit", vk.queueSubmit, error);
-    ok = ok && loadDeviceProc(getProc, device, "vkDeviceWaitIdle", vk.deviceWaitIdle, error);
-    return ok;
-}
-
-struct TestContext {
-    TestVulkan vk;
-    VkInstance instance = VK_NULL_HANDLE;
-    VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
-    VkDevice device = VK_NULL_HANDLE;
-    VkQueue queue = VK_NULL_HANDLE;
-    uint32_t queueFamily = 0;
-};
-
-bool createTestContext(TestContext& ctx, std::string& error) {
-    if (!loadVulkanLibrary(ctx.vk, error)) { return false; }
-
-    VkApplicationInfo application{};
-    application.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    application.pApplicationName = "asagiri-test-submission-loop";
-    application.applicationVersion = 1;
-    application.pEngineName = "none";
-    application.engineVersion = 0;
-    application.apiVersion = VK_API_VERSION_1_1;
-    VkInstanceCreateInfo instanceInfo{};
-    instanceInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    instanceInfo.pApplicationInfo = &application;
-    VkResult result = ctx.vk.createInstance(&instanceInfo, nullptr, &ctx.instance);
-    if (result != VK_SUCCESS) {
-        error = "vkCreateInstance failed";
-        return false;
-    }
-    if (!loadInstanceFunctions(ctx.vk, ctx.instance, error)) { return false; }
-
-    uint32_t deviceCount = 0;
-    result = ctx.vk.enumeratePhysicalDevices(ctx.instance, &deviceCount, nullptr);
-    if (result != VK_SUCCESS || deviceCount == 0) {
-        error = "no Vulkan physical device";
-        return false;
-    }
-    std::vector<VkPhysicalDevice> devices(deviceCount);
-    result = ctx.vk.enumeratePhysicalDevices(ctx.instance, &deviceCount, devices.data());
-    if (result != VK_SUCCESS) {
-        error = "vkEnumeratePhysicalDevices failed";
-        return false;
-    }
-    ctx.physicalDevice = devices[0];
-
-    uint32_t familyCount = 0;
-    ctx.vk.getPhysicalDeviceQueueFamilyProperties(ctx.physicalDevice, &familyCount, nullptr);
-    if (familyCount == 0) {
-        error = "no Vulkan queue family";
-        return false;
-    }
-    std::vector<VkQueueFamilyProperties> families(familyCount);
-    ctx.vk.getPhysicalDeviceQueueFamilyProperties(ctx.physicalDevice, &familyCount, families.data());
-    uint32_t selected = kNoQueueFamily;
-    for (uint32_t i = 0; i < familyCount; ++i) {
-        if ((families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) {
-            selected = i;
-            break;
-        }
-    }
-    if (selected == kNoQueueFamily) {
-        for (uint32_t i = 0; i < familyCount; ++i) {
-            if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0) {
-                selected = i;
-                break;
-            }
-        }
-    }
-    if (selected == kNoQueueFamily) {
-        error = "no graphics or compute queue family";
-        return false;
-    }
-    ctx.queueFamily = selected;
-
-    const float queuePriority = 1.0f;
-    VkDeviceQueueCreateInfo queueInfo{};
-    queueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    queueInfo.queueFamilyIndex = ctx.queueFamily;
-    queueInfo.queueCount = 1;
-    queueInfo.pQueuePriorities = &queuePriority;
-    VkDeviceCreateInfo deviceInfo{};
-    deviceInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    deviceInfo.queueCreateInfoCount = 1;
-    deviceInfo.pQueueCreateInfos = &queueInfo;
-    result = ctx.vk.createDevice(ctx.physicalDevice, &deviceInfo, nullptr, &ctx.device);
-    if (result != VK_SUCCESS) {
-        error = "vkCreateDevice failed";
-        return false;
-    }
-    if (!loadDeviceFunctions(ctx.vk, ctx.device, error)) { return false; }
-    ctx.vk.getDeviceQueue(ctx.device, ctx.queueFamily, 0, &ctx.queue);
-    if (ctx.queue == VK_NULL_HANDLE) {
-        error = "vkGetDeviceQueue returned a null queue";
-        return false;
-    }
-    return true;
-}
-
-void destroyTestContext(TestContext& ctx) {
-    if (ctx.device != VK_NULL_HANDLE) {
-        if (ctx.vk.deviceWaitIdle != nullptr) { ctx.vk.deviceWaitIdle(ctx.device); }
-        if (ctx.vk.destroyDevice != nullptr) { ctx.vk.destroyDevice(ctx.device, nullptr); }
-        ctx.device = VK_NULL_HANDLE;
-    }
-    if (ctx.instance != VK_NULL_HANDLE) {
-        if (ctx.vk.destroyInstance != nullptr) { ctx.vk.destroyInstance(ctx.instance, nullptr); }
-        ctx.instance = VK_NULL_HANDLE;
     }
 }
 
@@ -486,31 +275,40 @@ void testUnsupportedCalls(TestContext& ctx) {
         return;
     }
 
-    auto expectUnsupported = [&state](const char* what, asagiri_result result) {
-        expect_result(what, result, ASAGIRI_RESULT_UNSUPPORTED);
-        std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("unsupported call logs once", state.log_count == 1);
-        expect_true("unsupported call logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
-        state.log_count = 0;
-        state.last_log_level = ASAGIRI_LOG_INFO;
-    };
-
     asagiri_object_event object{};
     object.size = sizeof(object);
     object.version = ASAGIRI_INTERFACE_VERSION;
     object.kind = ASAGIRI_OBJECT_TEXTURE;
-    expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("object_changed logs once", state.log_count == 1);
-        expect_true("object_changed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
-        state.log_count = 0;
+    object.address = 0x1000;
+    expect_result("add texture", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    object.generation++;
+    expect_result("replace texture generation", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_true("generation update replaces one entry", asagiri_test_object_cache(instance).size() == 1);
+    object.kind = ASAGIRI_OBJECT_POOL;
+    expect_result("add pool at same address", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_true("object kind distinguishes entries", asagiri_test_object_cache(instance).size() == 2);
+    expect_result("remove pool", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+    object.kind = ASAGIRI_OBJECT_TEXTURE;
+    for (uint32_t i = 0; i < kObjectEventCycles; ++i) {
+        object.generation = i + 1;
+        expect_result("object_changed", asagiri_object_changed(instance, &object), ASAGIRI_RESULT_OK);
+        expect_true("one live object", asagiri_test_object_cache(instance).size() == 1);
+        expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+        expect_true("no live objects after removal", asagiri_test_object_cache(instance).size() == 0);
+        object.address++;
     }
-    expect_result("object_removed", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
+    expect_result("remove unknown object", asagiri_object_removed(instance, &object), ASAGIRI_RESULT_OK);
     {
         std::lock_guard<std::mutex> lock(state.mutex);
-        expect_true("object_removed logs once", state.log_count == 1);
-        expect_true("object_removed logs info", state.last_log_level == ASAGIRI_LOG_INFO);
+        expect_true("valid object events do not log", state.log_count == 0);
+    }
+
+    expect_result("object_changed(NULL object)", asagiri_object_changed(instance, nullptr),
+                  ASAGIRI_RESULT_INVALID_ARGUMENT);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("invalid object event logs once", state.log_count == 1);
+        expect_true("invalid object event logs error", state.last_log_level == ASAGIRI_LOG_ERROR);
         state.log_count = 0;
     }
 
@@ -569,12 +367,11 @@ void testSubmissionValidation(TestContext& ctx) {
     expect_true("create validation semaphore",
                 ctx.vk.createSemaphore(ctx.device, &semaphoreInfo, nullptr, &semaphore) == VK_SUCCESS);
 
-    uint8_t listBytes[kListByteCount] = {1, 2, 3, 4};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = sizeof(listBytes);
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     asagiri_submission_target target{};
     target.size = sizeof(target);
     target.version = ASAGIRI_INTERFACE_VERSION;
@@ -645,7 +442,7 @@ void testSubmissionValidation(TestContext& ctx) {
 
     badList = list;
     badList.data = nullptr;
-    badList.length = kListByteCount;
+    badList.length = sizeof(kBarrierList);
     submission = base;
     submission.command_lists = &badList;
     submitAndCheck("submission_submit(command list data NULL)", &submission);
@@ -715,6 +512,8 @@ void testSubmissionValidation(TestContext& ctx) {
     submission.host_buffers = &badHost;
     submission.host_buffer_count = 1;
     submitAndCheck("submission_submit(host buffer size 0)", &submission);
+    badHost.size = UINT64_MAX;
+    submitAndCheck("submission_submit(host buffer size overflow)", &submission);
 
     submission = base;
     submission.completion_fence = 0;
@@ -730,7 +529,42 @@ void testSubmissionValidation(TestContext& ctx) {
         state.last_log_message.clear();
     }
 
+    // A valid first list and a valid prefix of list 1 must both be discarded on refusal.
+    auto rejectSecond = [&](const uint32_t* bytes, size_t length, const char* name, const char* code,
+                            asagiri_log_level level = ASAGIRI_LOG_ERROR) {
+        asagiri_command_list lists[]{list, list};
+        lists[1].data = bytes;
+        lists[1].length = length;
+        submission = base;
+        submission.command_lists = lists;
+        submission.command_list_count = 2;
+        const char* reason = nullptr;
+        expect_result("bad second list", asagiri_submission_submit(instance, &submission, &reason),
+                      ASAGIRI_RESULT_UNSUPPORTED);
+        const std::string text = reason ? reason : "";
+        expect_true("refusal identifies list and byte offset",
+                    text.find("list 1") != std::string::npos && text.find("offset 24") != std::string::npos);
+        expect_true("refusal names opcode and number",
+                    text.find(name) != std::string::npos && text.find(code) != std::string::npos);
+        std::lock_guard<std::mutex> lock(state.mutex);
+        expect_true("one refusal log", state.log_count == 1 && state.last_log_level == level &&
+                                        state.last_log_message == text);
+        state.log_count = 0;
+    };
+    const uint32_t unknown[] = {7, 8, 8, 0, 1, 0, 999, 0, 0, 0};
+    const uint32_t dispatch[] = {7, 8, 8, 0, 1, 0, 16, 16, 16, 0, 1, 1, 1, 0};
+    const uint32_t missing_pool[] = {7, 8, 8, 0, 1, 0, 1, 16, 16, 0, 0x1234, 0, 7, 8};
+    const uint32_t viewport[] = {7, 8, 8, 0, 1, 0, 4, 24, 24, 0, 16, 0, 0, 0, 0, 0};
+    const uint32_t draw[] = {7, 8, 8, 0, 1, 0, 15, 40, 40, 0, 0, 1, 0, 3, 0, 0, 0, 0, 0, 1};
+    rejectSecond(unknown, sizeof(unknown), "UNKNOWN", "999");
+    rejectSecond(dispatch, sizeof(dispatch), "DISPATCH", "code 16");
+    rejectSecond(missing_pool, sizeof(missing_pool), "SET_TEXTURE_POOL", "code 1", ASAGIRI_LOG_WARNING);
+    rejectSecond(viewport, sizeof(viewport), "SET_VIEWPORT", "code 4");
+    rejectSecond(draw, sizeof(draw), "DRAW", "code 15");
+    rejectSecond(draw, sizeof(draw) - sizeof(uint32_t), "DRAW", "code 15");
+
     expect_result("destroy(instance)", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("refused submissions produce no ready or completion callbacks", state.events.empty());
     if (semaphore != VK_NULL_HANDLE) { ctx.vk.destroySemaphore(ctx.device, semaphore, nullptr); }
     if (fence != VK_NULL_HANDLE) { ctx.vk.destroyFence(ctx.device, fence, nullptr); }
 }
@@ -775,12 +609,11 @@ void testSubmissionLoop(TestContext& ctx) {
         }
     }
 
-    uint8_t listBytes[kListByteCount] = {1, 2, 3, 4};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = 0;
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     for (int i = 0; i < 3; ++i) {
         const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphores[i]);
         asagiri_vulkan_handle waitHandle = 0;
@@ -934,7 +767,7 @@ void testPoolValidation(TestContext& ctx) {
     const char* reason = nullptr;
     expect_result("non-zero missing pool is refused",
                   asagiri_submission_submit(instance, &missing_submission, &reason), ASAGIRI_RESULT_UNSUPPORTED);
-    const char* kExpectedMissingReason = "asagiri_submission_submit: texture pool not found";
+    const char* kExpectedMissingReason = "asagiri_submission_submit: list 0: offset 0: SET_TEXTURE_POOL (code 1): texture pool not found";
     expect_true("missing pool sets texture pool reason",
                 reason != nullptr && std::string(reason) == kExpectedMissingReason);
     {
@@ -1025,6 +858,17 @@ std::vector<uint8_t> makeStorageDrawList(uint64_t address, uint64_t size) {
     appendU32(list, 0u);
     for (int i = 0; i < 8; ++i) { appendU32(list, 0u); }
     appendU64(list, 0ULL);
+    // The full renderer correctly skips a zero-vertex draw. Issue a real GPU
+    // write so both submissions must report exactly the same storage range.
+    constexpr uint32_t kClearBufferCode = 35;
+    appendU32(list, kClearBufferCode);
+    appendU32(list, 24);
+    appendU32(list, 24);
+    appendU32(list, 0);
+    appendU64(list, address);
+    appendU64(list, size);
+    appendU32(list, 0);
+    appendU32(list, 0);
     return list;
 }
 
@@ -1164,12 +1008,11 @@ void testDestroyDrains(TestContext& ctx) {
         state->submissions.push_back(record);
     }
 
-    uint8_t listBytes[kListByteCount] = {5, 6, 7, 8};
     asagiri_command_list list{};
     list.size = sizeof(list);
     list.version = ASAGIRI_INTERFACE_VERSION;
-    list.data = listBytes;
-    list.length = 0;
+    list.data = kBarrierList;
+    list.length = sizeof(kBarrierList);
     const asagiri_vulkan_handle signalHandle = handle_to_u64(semaphore);
     asagiri_submission submission{};
     submission.size = sizeof(submission);

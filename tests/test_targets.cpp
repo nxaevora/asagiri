@@ -794,7 +794,15 @@ void test_skipped_list_does_not_shift_target_bindings() {
     expect_true("skipped list submission done arrives", state.wait_for_done(61));
     g_fail_begin_command_buffer.store(0);
 
-    expect_true("skipped list yields one ready buffer", state.ready_handle_count_copy() == 1);
+    // All lists share one primary. A begin failure rejects the entire recording.
+    expect_true("failed begin has no ready buffer", state.ready_handle_count_copy() == 0);
+    expect_true("failed begin has no effects", state.effects_copy().empty());
+    expect_result("destroy failed recorder", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    instance = create_instance(state);
+    if (!instance) { return; }
+    expect_result("record surviving list", submit_command_list(instance, list1, 62, 0x55550062), ASAGIRI_RESULT_OK);
+    expect_true("surviving list retires", state.wait_for_done(62));
+    expect_true("surviving list yields one ready buffer", state.ready_handle_count_copy() == 1);
     const std::vector<EffectRecord> effects = state.effects_copy();
     expect_true("skipped list does not fire its effect point", effects.size() == 1);
     if (effects.size() == 1) {
@@ -807,6 +815,16 @@ void test_skipped_list_does_not_shift_target_bindings() {
             expect_true("second list applies own target height", effect.heights[0] == 360u);
         }
     }
+    // Two valid lists share one active primary, preserving the binding at each point.
+    submission.sync_token = 63;
+    submission.completion_fence = 0x55550063;
+    expect_result("submit both lists", asagiri_submission_submit(instance, &submission, &reason), ASAGIRI_RESULT_OK);
+    expect_true("both lists retired", state.wait_for_done(63));
+    const auto both = state.effects_copy();
+    expect_true("one command buffer retains both effect points", state.ready_handle_count_copy() == 1 &&
+                both.size() == 3 && both[1].point_name == "skipped_point" && both[2].point_name == "kept_point" &&
+                both[1].command_buffer == both[2].command_buffer && both[1].target_count == 2 &&
+                both[1].widths[1] == 100 && both[2].widths[0] == 640);
     expect_result("destroy", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
@@ -1341,6 +1359,10 @@ VulkanLoader::~VulkanLoader() {}
 bool VulkanLoader::loadLibrary(std::string&) { return true; }
 
 bool VulkanLoader::loadDevice(VkDevice, std::string&) {
+    resetCommandPool = [](VkDevice, VkCommandPool, VkCommandPoolResetFlags) { return VK_SUCCESS; };
+    cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags, VkDependencyFlags,
+                            uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+                            uint32_t, const VkImageMemoryBarrier*) {};
     createCommandPool = fake_create_command_pool;
     destroyCommandPool = fake_destroy_command_pool;
     allocateCommandBuffers = fake_allocate_command_buffers;

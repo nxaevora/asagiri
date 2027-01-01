@@ -2,23 +2,27 @@
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
 
-#include "host_buffer.h"
-#include "op_decode.h"
+#include "backend.h"
+#include "object_cache.h"
 #include "range_table.h"
-#include "target_image.h"
+#include "vk_record.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
+#include <charconv>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <deque>
+#include <array>
+#include <bit>
+#include <type_traits>
 #include <mutex>
 #include <new>
+#include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <utility>
@@ -26,132 +30,124 @@
 
 struct TargetSnapshot {
     std::string name;
+    asagiri_objects::Identity texture{};
     uint32_t entry_layout = 0;
     uint32_t exit_layout = 0;
 };
 
-struct TargetBindingSnapshot {
-    std::string name;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint64_t texture_address = 0;
-    uint32_t texture_generation = 0;
-    uint32_t nvn_format = 0;
-    bool depth_stencil = false;
-    uint32_t levels = 0;
-    uint32_t samples = 0;
-    uint64_t object_address = 0;
-    uint32_t object_generation = 0;
-    bool resolved = false;
-};
-
-struct CommandListSnapshot {
-    std::vector<uint8_t> bytes;
-    std::vector<TargetBindingSnapshot> target_bindings;
-};
+constexpr size_t kSnapshotQueueBound = 16;
+constexpr unsigned kSubmissionSlotCount = 24;
+constexpr unsigned kNoSlot = kSubmissionSlotCount;
+static_assert(kSubmissionSlotCount <= 32);
 
 struct Snapshot {
     uint64_t sync_token = 0;
     uint64_t frame_number = 0;
     uint32_t is_frame_last = 0;
     asagiri_vulkan_handle completion_fence = 0;
-    std::vector<CommandListSnapshot> command_lists;
+    asagiri_op::DecodedStream stream;
+    std::shared_ptr<asagiri_res::Batch> batch;
     std::vector<asagiri_vulkan_handle> wait_semaphores;
     std::vector<asagiri_vulkan_handle> signal_semaphores;
     std::vector<TargetSnapshot> targets;
-    std::vector<asagiri_vulkan_handle> command_buffers;
-    std::vector<HostBufferOverride> host_overrides;
+    std::vector<RangeWrite> writes;
+    unsigned slot_id = kNoSlot;
+    asagiri_vulkan_handle command_buffer = 0;
 };
 
-struct TargetEntry {
-    std::string name;
-    asagiri_vulkan_handle image = 0;
-    asagiri_vulkan_handle semaphore = 0;
-    uint32_t layout = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    bool acquired = false;
-    asagiri_vulkan_handle acquired_image = 0;
-};
+static_assert(std::is_nothrow_move_assignable_v<Snapshot>);
 
-struct ImageCacheEntry {
-    uint64_t texture_address = 0;
-    uint32_t texture_generation = 0;
-    uint64_t object_address = 0;
-    uint32_t object_generation = 0;
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
-};
-
-struct RetiredImage {
-    VkImage image = VK_NULL_HANDLE;
-    VkDeviceMemory memory = VK_NULL_HANDLE;
-    uint64_t retire_after_token = 0;
-};
-
-struct StoredObjectEvent {
-    asagiri_object_event event{};
-    bool removed = false;
-};
-
-constexpr size_t kSnapshotQueueBound = 16;
-
-// Fixed-capacity snapshot queue. Push and pop do not allocate.
-class SnapshotQueue {
+template<class T, size_t N>
+class FixedRing {
+    std::array<T, N> slots_;
+    size_t head_ = 0, count_ = 0;
 public:
+    size_t size() const { return count_; }
     bool empty() const { return count_ == 0; }
-    bool full() const { return count_ == kSnapshotQueueBound; }
-    void push(Snapshot&& snapshot) {
-        slots_[(head_ + count_) % kSnapshotQueueBound] = std::move(snapshot);
+    T& front() { return slots_[head_]; }
+    void pop_front() { head_ = (head_ + 1) % N; --count_; }
+    void push_back_noexcept(T&& item) noexcept {
+        if (count_ == N) { std::terminate(); }
+        slots_[(head_ + count_) % N] = std::move(item);
         ++count_;
     }
-    Snapshot pop() {
-        Snapshot snapshot = std::move(slots_[head_]);
-        head_ = (head_ + 1) % kSnapshotQueueBound;
-        --count_;
-        return snapshot;
-    }
-
-private:
-    std::array<Snapshot, kSnapshotQueueBound> slots_{};
-    size_t head_ = 0;
-    size_t count_ = 0;
 };
 
+struct SubmissionPoolSlot {
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer primary = VK_NULL_HANDLE;
+    asagiri_res::DescriptorPoolArena descriptors;
+    asagiri_res::SlotStageSetCache stage_sets;
+    asagiri_res::DeviceScratchRing scratch;
+    std::shared_ptr<asagiri_res::Batch> abandoned;
+};
+
+using asagiri_res::Profile;
+using asagiri_res::ProfileTimer;
+
 struct asagiri {
+    std::unique_ptr<Profile> profile;
+    std::mutex stream_pool_mutex;
+    asagiri_op::DecodedStream stream_pool[kSnapshotQueueBound];
+    size_t pooled = 0;
+    std::mutex batch_pool_mutex;
+    std::array<std::shared_ptr<asagiri_res::Batch>, kSnapshotQueueBound> batch_pool{};
+    size_t pooled_batches = 0, pooled_bytes = 0;
+
+    std::shared_ptr<asagiri_res::Batch> take_batch() {
+        std::lock_guard lock(batch_pool_mutex);
+        if (!pooled_batches) { return std::make_shared<asagiri_res::Batch>(); }
+        auto batch = std::move(batch_pool[--pooled_batches]);
+        pooled_bytes -= batch->arena_bytes();
+        return batch;
+    }
+
+    // Completion can beat the last range_gpu_written callback. Both owners
+    // drop their references here so only the second can clear the arenas.
+    void release_batch(std::shared_ptr<asagiri_res::Batch> batch) {
+        {
+            std::lock_guard lock(batch_pool_mutex);
+            if (batch.use_count() != 1) {
+                batch.reset();
+                return;
+            }
+        }
+        batch->reset();
+        std::lock_guard lock(batch_pool_mutex);
+        const auto bytes = batch->arena_bytes();
+        if (pooled_batches < batch_pool.size() && bytes <= 32 * 1024 * 1024 - pooled_bytes) {
+            pooled_bytes += bytes;
+            batch_pool[pooled_batches++] = std::move(batch);
+        }
+    }
     asagiri_callbacks callbacks{};
     void* user_data = nullptr;
     VkDevice device = VK_NULL_HANDLE;
     VulkanLoader loader;
-    VkCommandPool command_pool = VK_NULL_HANDLE;
+    asagiri_res::Backend backend;
+    // The single submitter prepares changes away from the published queue.
+    asagiri_res::QueueState queue_candidate;
+    std::array<SubmissionPoolSlot, kSubmissionSlotCount> slots;
+    uint32_t free_slots = (1u << kSubmissionSlotCount) - 1;
+    uint32_t abandoned_slots = 0;
     uint32_t queue_family_index = 0;
     uint32_t host_memory_type_index = 0;
-    uint32_t device_memory_type_index = 0;
     bool host_memory_coherent = false;
     std::mutex retire_mutex;
-    std::vector<VkCommandBuffer> retire_queue;
+    uint32_t retire_slots = 0;
 
-    std::mutex object_event_mutex;
-    std::vector<StoredObjectEvent> object_events;
+    asagiri_objects::Cache objects;
 
     std::mutex range_mutex;
     RangeTable range_table;
-
-    std::mutex target_mutex;
-    std::vector<TargetEntry> target_table;
-    std::vector<ImageCacheEntry> image_cache;
-    std::vector<RetiredImage> retired_images;
-    std::atomic<uint64_t> newest_submitted_token{0};
-
-    std::mutex completion_mutex;
-    std::condition_variable completion_cv;
-    std::vector<uint64_t> in_flight_tokens;
-    std::vector<uint64_t> failed_tokens;
-    std::vector<uint64_t> completed_tokens;
+    std::condition_variable record_done_cv;
+    uint64_t recorded_serial = 0;
+    uint32_t readers = 0;
+    std::atomic<uint32_t> mapping_readers{0};
+    std::atomic<bool> sticky_device_error{false};
+    std::atomic<bool> closing{false};
+    uint32_t range_fence_waiters = 0;
+    std::condition_variable range_fence_cv;
 
     std::mutex readback_mutex;
     VkCommandPool readback_pool = VK_NULL_HANDLE;
@@ -164,13 +160,13 @@ struct asagiri {
 
     std::mutex submit_mutex;
     std::condition_variable submit_cv;
-    SnapshotQueue submit_queue;
+    FixedRing<Snapshot, kSnapshotQueueBound> submit_ring;
     uint64_t in_flight = 0;
     std::atomic<bool> stop{false};
 
     std::mutex record_mutex;
     std::condition_variable record_cv;
-    std::deque<Snapshot> record_queue;
+    FixedRing<Snapshot, kSubmissionSlotCount> record_ring;
 
     std::thread asagiri_thread;
     std::thread completion_thread;
@@ -178,11 +174,6 @@ struct asagiri {
 
 namespace {
 
-constexpr size_t kTextureDescSize = sizeof(asagiri_texture_desc);
-constexpr size_t kPoolDescSize = sizeof(asagiri_pool_desc);
-constexpr size_t kProgramDescSize = sizeof(asagiri_program_desc);
-constexpr size_t kEventDescSize = sizeof(asagiri_event_desc);
-constexpr size_t kSyncDescSize = sizeof(asagiri_sync_desc);
 constexpr size_t kBindingLayoutHeaderSize = sizeof(asagiri_binding_layout);
 constexpr size_t kBindingEntrySize = sizeof(asagiri_binding_entry);
 
@@ -192,12 +183,6 @@ constexpr const char* kObjectEventNull = "object is NULL";
 constexpr const char* kObjectEventHeader = "invalid object header";
 constexpr const char* kObjectEventKind = "invalid object kind";
 constexpr const char* kObjectEventOutOfMemory = "out of memory";
-constexpr const char* kObjectDescNull = "object desc is NULL";
-constexpr const char* kObjectDescHeader = "invalid object desc header";
-constexpr const char* kObjectDescKind = "invalid object desc kind";
-constexpr const char* kObjectDescDataNull = "object data is NULL";
-constexpr const char* kObjectDescDataSize = "object data_size mismatch";
-constexpr const char* kObjectDescPayloadHeader = "invalid object payload header";
 constexpr const char* kBindingLayoutNull = "binding_layout is NULL";
 constexpr const char* kBindingLayoutSmall = "binding_layout_size is too small";
 constexpr const char* kBindingLayoutHeader = "invalid binding_layout header";
@@ -211,17 +196,16 @@ constexpr const char* kRangeHeader = "invalid range header";
 constexpr const char* kRangeLengthZero = "range length is 0";
 constexpr const char* kRangeOverflow = "range address + length overflow";
 constexpr const char* kRangeOutOfMemory = "out of memory";
-constexpr const char* kRangeRunNull = "memory_find_run returned NULL";
-constexpr const char* kRangeWaitFailed = "sync token wait failed";
-constexpr const char* kCompletionRecordError = "completion thread: failed sync token record out of memory";
+constexpr const char* kRangeHostNull = "invalid memory_find_run result";
 constexpr size_t kRangeLogSize = 192;
-constexpr uint64_t kRangePageBytes = 4096;
 constexpr VkDeviceSize kReadbackChunkBytes = 16u * 1024u * 1024u;
 constexpr const char* kReadbackCreatePoolError = "asagiri_range_need_read: vkCreateCommandPool failed";
 constexpr const char* kReadbackAllocateBuffersError = "asagiri_range_need_read: vkAllocateCommandBuffers failed";
 constexpr const char* kReadbackCreateFenceError = "asagiri_range_need_read: vkCreateFence failed";
 constexpr const char* kReadbackCreateBufferError = "asagiri_range_need_read: vkCreateBuffer failed";
 constexpr const char* kReadbackAllocateMemoryError = "asagiri_range_need_read: vkAllocateMemory failed";
+constexpr const char* kReadbackMemoryTypeError = "asagiri_range_need_read: incompatible host memory type";
+constexpr const char* kReadbackInvalidateError = "asagiri_range_need_read: vkInvalidateMappedMemoryRanges failed";
 constexpr const char* kReadbackBindMemoryError = "asagiri_range_need_read: vkBindBufferMemory failed";
 constexpr const char* kReadbackMapMemoryError = "asagiri_range_need_read: vkMapMemory failed";
 constexpr const char* kReadbackResetPoolError = "asagiri_range_need_read: vkResetCommandPool failed";
@@ -230,24 +214,6 @@ constexpr const char* kReadbackEndError = "asagiri_range_need_read: vkEndCommand
 constexpr const char* kReadbackResetFenceError = "asagiri_range_need_read: vkResetFences failed";
 constexpr const char* kReadbackSubmitError = "asagiri_range_need_read: submit_readback failed";
 constexpr const char* kReadbackWaitError = "asagiri_range_need_read: readback vkWaitForFences failed";
-constexpr const char* kTargetAcquireCall = "asagiri_target_acquire";
-constexpr const char* kTargetReleaseCall = "asagiri_target_release";
-constexpr const char* kTargetRegisterCall = "asagiri_test_target_register";
-constexpr const char* kTargetNull = "target is NULL";
-constexpr const char* kTargetHeader = "invalid target header";
-constexpr const char* kTargetNameNull = "target name is NULL";
-constexpr const char* kTargetNameUnknown = "unknown target name";
-constexpr const char* kTargetImageMissing = "target image is 0";
-constexpr const char* kTargetAlreadyAcquired = "target is already acquired";
-constexpr const char* kTargetNotAcquired = "target is not acquired";
-constexpr const char* kTargetImageMismatch = "target image does not match";
-constexpr const char* kTargetOutOfMemory = "out of memory";
-constexpr const char* kDestroyTargetAcquired = "asagiri_destroy: target is still acquired";
-constexpr const char* kTargetImageCreateFailed = "asagiri thread: target image creation failed";
-constexpr const char* kSubmissionTargetFormatUnsupported =
-    "asagiri_submission_submit: render target format unsupported";
-constexpr VkAccessFlags kLayoutBarrierAccess = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-constexpr size_t kTargetLogSize = 256;
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
 constexpr const char* kCreateOutOfMemory = "asagiri_create: out of memory";
 constexpr const char* kCreateThreadFailed = "asagiri_create: thread start failed";
@@ -259,31 +225,15 @@ constexpr const char* kSubmissionCommandListHeader = "asagiri_submission_submit:
 constexpr const char* kSubmissionCommandListDataNull = "asagiri_submission_submit: command list data is NULL";
 constexpr const char* kSubmissionWaitSemaphoresNull = "asagiri_submission_submit: wait_semaphores is NULL";
 constexpr const char* kSubmissionSignalSemaphoresNull = "asagiri_submission_submit: signal_semaphores is NULL";
-constexpr const char* kSubmissionTargetsNull = "asagiri_submission_submit: targets is NULL";
-constexpr const char* kSubmissionTargetHeader = "asagiri_submission_submit: invalid target header";
-constexpr const char* kSubmissionTargetNameNull = "asagiri_submission_submit: target name is NULL";
 constexpr const char* kSubmissionHostBuffersNull = "asagiri_submission_submit: host_buffers is NULL";
 constexpr const char* kSubmissionHostBufferDataNull = "asagiri_submission_submit: host buffer data is NULL";
 constexpr const char* kSubmissionHostBufferSizeZero = "asagiri_submission_submit: host buffer size is 0";
+constexpr const char* kSubmissionTargetsNull = "asagiri_submission_submit: targets is NULL";
+constexpr const char* kSubmissionTargetHeader = "asagiri_submission_submit: invalid target header";
+constexpr const char* kSubmissionTargetNameNull = "asagiri_submission_submit: target name is NULL";
 constexpr const char* kSubmissionCompletionFenceZero = "asagiri_submission_submit: completion_fence is 0";
 constexpr const char* kSubmissionFrameLastInvalid = "asagiri_submission_submit: is_frame_last is greater than 1";
 constexpr const char* kSubmissionOutOfMemory = "asagiri_submission_submit: out of memory";
-constexpr const char* kSubmissionDecodeUnsupported = "asagiri_submission_submit: unsupported command list op";
-constexpr const char* kSubmissionDecodeInvalid = "asagiri_submission_submit: invalid command list bytes";
-constexpr const char* kSubmissionDecodeOutOfMemory = "asagiri_submission_submit: command list decode out of memory";
-constexpr const char* kRecordDecodeFailed = "asagiri thread: command list decode failed";
-constexpr const char* kRecordOutOfMemory = "asagiri thread: out of memory";
-constexpr const char* kSubmissionTargetTextureMissing = "asagiri_submission_submit: render target texture not found";
-constexpr const char* kSubmissionTargetPoolMissing = "asagiri_submission_submit: render target pool not found";
-constexpr const char* kSubmissionTargetDescInvalid = "asagiri_submission_submit: render target descriptor invalid";
-constexpr const char* kSubmissionTargetPoolZero = "asagiri_submission_submit: render target pool gpu_address is 0";
-constexpr const char* kSubmissionTargetOverflow = "asagiri_submission_submit: render target range overflow";
-constexpr const char* kSubmissionTexturePoolMissing = "asagiri_submission_submit: texture pool not found";
-constexpr const char* kSubmissionSamplerPoolMissing = "asagiri_submission_submit: sampler pool not found";
-constexpr const char* kSubmissionPoolDescInvalid = "asagiri_submission_submit: pool descriptor invalid";
-constexpr size_t kSubmissionLogSize = 256;
-// NVN_BIND_STORAGE is 1 in NvnBindKind (nvn_params.h).
-constexpr uint32_t kBindKindStorage = 1;
 
 bool header_ok(uint32_t size, uint32_t version, size_t expected_size) {
     return size == expected_size && version == ASAGIRI_INTERFACE_VERSION;
@@ -291,6 +241,14 @@ bool header_ok(uint32_t size, uint32_t version, size_t expected_size) {
 
 void log_refusal(const asagiri_callbacks* callbacks, void* user_data, bool callbacks_ok, const char* reason) {
     if (callbacks_ok && callbacks->log != nullptr) { callbacks->log(user_data, ASAGIRI_LOG_ERROR, reason); }
+}
+
+asagiri_result refuse(asagiri* instance, const char* reason, const char** out_reason) {
+    if (out_reason != nullptr) { *out_reason = reason; }
+    if (instance != nullptr && instance->callbacks.log != nullptr) {
+        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, reason);
+    }
+    return ASAGIRI_RESULT_UNSUPPORTED;
 }
 
 asagiri_result reject_submission(asagiri* instance, const char* reason, const char** out_reason,
@@ -314,40 +272,6 @@ const char* validate_object_event(const asagiri_object_event* object) {
         return nullptr;
     }
     return kObjectEventKind;
-}
-
-const char* validate_object_desc(const asagiri_object_desc* desc) {
-    if (desc == nullptr) { return kObjectDescNull; }
-    if (!header_ok(desc->size, desc->version, sizeof(*desc))) { return kObjectDescHeader; }
-    size_t expected_size = 0;
-    switch (desc->kind) {
-    case ASAGIRI_OBJECT_TEXTURE:
-        expected_size = kTextureDescSize;
-        break;
-    case ASAGIRI_OBJECT_POOL:
-        expected_size = kPoolDescSize;
-        break;
-    case ASAGIRI_OBJECT_PROGRAM:
-        expected_size = kProgramDescSize;
-        break;
-    case ASAGIRI_OBJECT_EVENT:
-        expected_size = kEventDescSize;
-        break;
-    case ASAGIRI_OBJECT_SYNC:
-        expected_size = kSyncDescSize;
-        break;
-    default:
-        return kObjectDescKind;
-    }
-    if (desc->data == nullptr) { return kObjectDescDataNull; }
-    if (desc->data_size != expected_size) { return kObjectDescDataSize; }
-    uint32_t inner_size = 0;
-    uint32_t inner_version = 0;
-    const uint8_t* bytes = static_cast<const uint8_t*>(desc->data);
-    std::memcpy(&inner_size, bytes, sizeof(inner_size));
-    std::memcpy(&inner_version, bytes + sizeof(inner_size), sizeof(inner_version));
-    if (!header_ok(inner_size, inner_version, expected_size)) { return kObjectDescPayloadHeader; }
-    return nullptr;
 }
 
 const char* validate_range(const asagiri_range* range) {
@@ -398,20 +322,10 @@ asagiri_result accept_object_event(asagiri* instance, const asagiri_object_event
         return reject_object_event(instance, call_name, reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
     try {
-        std::lock_guard<std::mutex> lock(instance->object_event_mutex);
-        StoredObjectEvent stored;
-        stored.event = copy;
-        stored.removed = removed;
-        instance->object_events.push_back(stored);
+        instance->objects.notify(copy, removed);
+        instance->backend.notify(copy);
     } catch (const std::bad_alloc&) {
         return reject_object_event(instance, call_name, kObjectEventOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
-    }
-    if (instance->callbacks.log != nullptr) {
-        char message[160];
-        std::snprintf(message, sizeof(message), "%s: accepted kind %u address %llu generation %llu", call_name,
-                      static_cast<unsigned>(copy.kind), static_cast<unsigned long long>(copy.address),
-                      static_cast<unsigned long long>(copy.generation));
-        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_INFO, message);
     }
     return ASAGIRI_RESULT_OK;
 }
@@ -544,6 +458,12 @@ ReadbackError grow_staging_buffer(asagiri* instance, VkDeviceSize required) {
     }
     VkMemoryRequirements requirements{};
     instance->loader.getBufferMemoryRequirements(instance->device, buffer, &requirements);
+    if ((requirements.memoryTypeBits & (1u << instance->host_memory_type_index)) == 0) {
+        destroy_staging_resources(instance, buffer, VK_NULL_HANDLE, nullptr);
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackMemoryTypeError,
+                           ASAGIRI_RESULT_UNSUPPORTED);
+        return error;
+    }
     VkMemoryAllocateInfo alloc_info{};
     alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     alloc_info.allocationSize = requirements.size;
@@ -577,91 +497,371 @@ ReadbackError grow_staging_buffer(asagiri* instance, VkDeviceSize required) {
     return error;
 }
 
-ReadbackError copy_entry_to_host(asagiri* instance, const RangeEntry& entry, void* host) {
-    ReadbackError error;
+using asagiri_res::PendingDigest;
+using asagiri_mem::kGuestPageBytes;
+
+struct ReadbackSlice {
+    uint64_t gva, token, serial;
+    asagiri_vulkan_handle source;
+    VkBufferCopy region;
+    uint8_t* host;
+};
+
+ReadbackError copy_readback_chunk(asagiri* instance, std::span<const ReadbackSlice> slices, VkDeviceSize chunk,
+                                  std::vector<const ReadbackSlice*>& order, std::vector<VkBufferCopy>& regions,
+                                  std::vector<PendingDigest>& seeds) {
+    // Group device commands without changing the order of potentially aliased host writes.
+    order.clear();
+    for (const auto& slice : slices) { order.push_back(&slice); }
+    std::sort(order.begin(), order.end(), [](const auto* a, const auto* b) { return a->source < b->source; });
+
     const VkDevice device = instance->device;
-    const uint64_t total = entry.end - entry.start;
-    std::lock_guard<std::mutex> lock(instance->readback_mutex);
-    error = ensure_readback_objects(instance);
+    std::lock_guard lock(instance->readback_mutex);
+    auto error = ensure_readback_objects(instance);
     if (error.result != ASAGIRI_RESULT_OK) { return error; }
-    uint64_t offset = 0;
-    while (offset < total) {
-        const uint64_t remaining = total - offset;
-        const VkDeviceSize chunk =
-            remaining < kReadbackChunkBytes ? static_cast<VkDeviceSize>(remaining) : kReadbackChunkBytes;
-        error = grow_staging_buffer(instance, chunk);
-        if (error.result != ASAGIRI_RESULT_OK) { return error; }
-        VkResult result = instance->loader.resetCommandPool(device, instance->readback_pool, 0);
+    error = grow_staging_buffer(instance, chunk);
+    if (error.result != ASAGIRI_RESULT_OK) { return error; }
+    VkResult result = instance->loader.resetCommandPool(device, instance->readback_pool, 0);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetPoolError, result);
+        return error;
+    }
+    VkCommandBufferBeginInfo begin_info{};
+    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    result = instance->loader.beginCommandBuffer(instance->readback_cb, &begin_info);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackBeginError, result);
+        return error;
+    }
+    VkMemoryBarrier to_transfer{};
+    to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_transfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
+    for (size_t first = 0; first < order.size();) {
+        const auto source = order[first]->source;
+        regions.clear();
+        do {
+            regions.push_back(order[first++]->region);
+        } while (first < order.size() && order[first]->source == source);
+        instance->loader.cmdCopyBuffer(instance->readback_cb, to_vulkan_handle<VkBuffer>(source),
+                                       instance->staging_buf, uint32_t(regions.size()), regions.data());
+    }
+    VkMemoryBarrier to_host{};
+    to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
+    result = instance->loader.endCommandBuffer(instance->readback_cb);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackEndError, result);
+        return error;
+    }
+    result = instance->loader.resetFences(device, 1, &instance->readback_fence);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetFenceError, result);
+        return error;
+    }
+    const asagiri_result submit_result = instance->callbacks.submit_readback(
+        instance->user_data, from_vulkan_handle(instance->readback_cb),
+        from_vulkan_handle(instance->readback_fence));
+    if (submit_result != ASAGIRI_RESULT_OK) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackSubmitError,
+                           static_cast<int>(submit_result));
+        return error;
+    }
+    result = instance->loader.waitForFences(device, 1, &instance->readback_fence, VK_TRUE, UINT64_MAX);
+    if (result != VK_SUCCESS) {
+        set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackWaitError, result);
+        return error;
+    }
+    if (!instance->host_memory_coherent) {
+        VkMappedMemoryRange invalidate{};
+        invalidate.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        invalidate.memory = instance->staging_mem;
+        invalidate.offset = 0;
+        invalidate.size = VK_WHOLE_SIZE;
+        result = instance->loader.invalidateMappedMemoryRanges(device, 1, &invalidate);
         if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetPoolError, result);
+            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackInvalidateError, result);
             return error;
         }
-        VkCommandBufferBeginInfo begin_info{};
-        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        result = instance->loader.beginCommandBuffer(instance->readback_cb, &begin_info);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackBeginError, result);
-            return error;
+    }
+    if (instance->staging_ptr == nullptr) {
+        set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError,
+                           VK_ERROR_MEMORY_MAP_FAILED);
+        return error;
+    }
+    for (const auto& slice : slices) {
+        const auto* bytes = static_cast<const uint8_t*>(instance->staging_ptr) + slice.region.dstOffset;
+        std::memcpy(slice.host, bytes, size_t(slice.region.size));
+        // Guest bytes can change immediately. Only fingerprint complete pages in this immutable slice.
+        for (auto off = -slice.gva & asagiri_mem::kGuestPageMask; off + kGuestPageBytes <= slice.region.size;
+             off += kGuestPageBytes) {
+            seeds.push_back({slice.gva + off, slice.token, slice.serial,
+                             asagiri_mem::hash_bytes_128(bytes + off, kGuestPageBytes)});
         }
-        VkMemoryBarrier to_transfer{};
-        to_transfer.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        to_transfer.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        to_transfer.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_transfer, 0, nullptr, 0, nullptr);
-        VkBufferCopy region{};
-        region.srcOffset = entry.device_offset + offset;
-        region.dstOffset = 0;
-        region.size = chunk;
-        instance->loader.cmdCopyBuffer(instance->readback_cb, to_vulkan_handle<VkBuffer>(entry.device_buffer),
-                                       instance->staging_buf, 1, &region);
-        VkMemoryBarrier to_host{};
-        to_host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-        instance->loader.cmdPipelineBarrier(instance->readback_cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                            VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host, 0, nullptr, 0, nullptr);
-        result = instance->loader.endCommandBuffer(instance->readback_cb);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackEndError, result);
-            return error;
-        }
-        result = instance->loader.resetFences(device, 1, &instance->readback_fence);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackResetFenceError, result);
-            return error;
-        }
-        const asagiri_result submit_result = instance->callbacks.submit_readback(
-            instance->user_data, from_vulkan_handle(instance->readback_cb),
-            from_vulkan_handle(instance->readback_fence));
-        if (submit_result != ASAGIRI_RESULT_OK) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, false, kReadbackSubmitError,
-                               static_cast<int>(submit_result));
-            return error;
-        }
-        result = instance->loader.waitForFences(device, 1, &instance->readback_fence, VK_TRUE, UINT64_MAX);
-        if (result != VK_SUCCESS) {
-            set_readback_error(error, ASAGIRI_RESULT_UNSUPPORTED, true, kReadbackWaitError, result);
-            return error;
-        }
-        if (!instance->host_memory_coherent) {
-            VkMappedMemoryRange invalidate{};
-            invalidate.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            invalidate.memory = instance->staging_mem;
-            invalidate.offset = 0;
-            invalidate.size = VK_WHOLE_SIZE;
-            instance->loader.invalidateMappedMemoryRanges(device, 1, &invalidate);
-        }
-        if (instance->staging_ptr == nullptr) {
-            set_readback_error(error, ASAGIRI_RESULT_OUT_OF_MEMORY, true, kReadbackMapMemoryError,
-                               VK_ERROR_MEMORY_MAP_FAILED);
-            return error;
-        }
-        std::memcpy(static_cast<uint8_t*>(host) + offset, instance->staging_ptr, static_cast<size_t>(chunk));
-        offset += chunk;
     }
     return error;
+}
+
+constexpr size_t kLocalReads = 8;
+struct ReadSnapshot {
+    std::array<RangeEntry, kLocalReads> local;
+    std::vector<RangeEntry> overflow;
+    std::span<const RangeEntry> entries;
+
+    void clear() {
+        for (auto& entry : local) { entry.owner.reset(); }
+        overflow.clear();
+        entries = {};
+    }
+};
+
+ReadbackError copy_entries_to_host(asagiri* instance, ReadSnapshot& snapshot, size_t& completed,
+                                   std::vector<PendingDigest>& seeds) {
+    ProfileTimer timer(instance->profile.get(), &Profile::rb_copy);
+    // Resolve every mapping on the caller thread before taking the staging lock.
+    auto& written = snapshot.entries;
+    uint8_t* local[kLocalReads];
+    std::vector<uint8_t*> extra;
+    size_t count = 0;
+    if (written.size() > kLocalReads) { extra.reserve(written.size()); }
+    // A split or hole needs a separate completion list so only mapped bytes land.
+    std::vector<RangeEntry> mapped;
+    bool split = false, warned = false;
+    for (size_t i = 0; i < written.size(); ++i) {
+        const auto& entry = written[i];
+        for (auto addr = entry.start; addr < entry.end;) {
+            const auto remaining = entry.end - addr;
+            uint64_t run = 0;
+            auto* host = instance->callbacks.memory_find_run(instance->user_data, addr, remaining, &run);
+            if (!split && (!host || run != remaining)) {
+                mapped.assign(written.begin(), written.begin() + i);
+                split = true;
+            }
+            if (!host || !run || run > remaining) {
+                if (!warned) { log_range_warning(instance, kRangeReadCall, kRangeHostNull, addr, remaining); }
+                warned = true;
+                addr += std::min<uint64_t>(remaining, kGuestPageBytes - (addr & asagiri_mem::kGuestPageMask));
+                continue;
+            }
+            if (split) {
+                auto& piece = mapped.emplace_back(entry);
+                piece.start = addr;
+                piece.end = addr + run;
+                if (piece.device_buffer) { piece.device_offset += addr - entry.start; }
+                if (entry.inline_len) {
+                    piece.inline_len = uint8_t(run);
+                    std::memcpy(piece.inline_data.data(), entry.inline_data.data() + (addr - entry.start), run);
+                }
+            }
+            if (count < kLocalReads) {
+                local[count] = static_cast<uint8_t*>(host);
+            } else {
+                if (count == kLocalReads) { extra.assign(local, local + count); }
+                extra.push_back(static_cast<uint8_t*>(host));
+            }
+            ++count;
+            addr += run;
+        }
+    }
+    auto* hosts = count > kLocalReads ? extra.data() : local;
+    if (split) {
+        snapshot.overflow.swap(mapped);
+        written = snapshot.overflow;
+    }
+    if (written.empty()) { return {}; }
+
+    auto is_inline = [](const RangeEntry& entry) {
+        return entry.inline_len && entry.inline_len == entry.end - entry.start;
+    };
+    auto copy_inline = [&](size_t first, size_t last) {
+        uint64_t entries = 0, bytes = 0;
+        for (size_t i = first; i < last; ++i) {
+            const auto& entry = written[i];
+            if (!is_inline(entry)) { continue; }
+            std::memcpy(hosts[i], entry.inline_data.data(), entry.inline_len);
+            ++entries;
+            bytes += entry.inline_len;
+        }
+        if (entries && instance->profile) {
+            instance->profile->rb_entries.fetch_add(entries, std::memory_order_relaxed);
+            instance->profile->rb_bytes.fetch_add(bytes, std::memory_order_relaxed);
+        }
+    };
+    const bool any_device = std::any_of(written.begin(), written.end(), [&](const auto& entry) {
+        return entry.device_buffer && !is_inline(entry);
+    });
+    if (!any_device) {
+        copy_inline(0, written.size());
+        if (instance->profile) { instance->profile->rb_inline.fetch_add(1, std::memory_order_relaxed); }
+        completed = written.size();
+        return {};
+    }
+
+    // A chunk contains at most one slice per entry. Allocate all scratch before
+    // recording so a later chunk cannot fail to allocate after an earlier copy.
+    std::vector<ReadbackSlice> slices;
+    std::vector<const ReadbackSlice*> order;
+    std::vector<VkBufferCopy> regions;
+    size_t pages = 0;
+    for (const auto& entry : written) {
+        if (entry.device_buffer) { pages += (entry.end - entry.start) / kGuestPageBytes; }
+    }
+    seeds.reserve(pages);
+    slices.reserve(written.size());
+    order.reserve(written.size());
+    regions.reserve(written.size());
+    size_t next = 0;
+    uint64_t offset = 0;
+    while (next < written.size()) {
+        const size_t chunk_start = next;
+        slices.clear();
+        VkDeviceSize used = 0;
+        while (next < written.size() && used < kReadbackChunkBytes) {
+            const auto& entry = written[next];
+            if (!entry.device_buffer || (!offset && is_inline(entry))) { ++next; continue; }
+            const auto length = entry.end - entry.start;
+            const auto bytes = std::min<VkDeviceSize>(length - offset, kReadbackChunkBytes - used);
+            slices.push_back({entry.start + offset, entry.writer_sync_token, entry.writer_serial, entry.device_buffer,
+                              {entry.device_offset + offset, used, bytes}, hosts[next] + offset});
+            used += bytes;
+            offset += bytes;
+            if (offset == length) { ++next; offset = 0; }
+        }
+        if (used) {
+            auto error = copy_readback_chunk(instance, slices, used, order, regions, seeds);
+            if (error.result != ASAGIRI_RESULT_OK) { return error; }
+            if (auto* profile = instance->profile.get()) {
+                // Count a split entry only in the chunk that finishes it.
+                profile->rb_entries.fetch_add(slices.size() - (offset != 0), std::memory_order_relaxed);
+                profile->rb_bytes.fetch_add(used, std::memory_order_relaxed);
+            }
+        }
+        // Publish host-known bytes only after the device copies in this chunk succeeded.
+        copy_inline(chunk_start, next);
+        // A range crossing a chunk boundary remains GPU-owned until its final slice lands.
+        completed = next;
+    }
+    return {};
+}
+
+struct ReadbackWaitResult {
+    asagiri_result result = ASAGIRI_RESULT_OK;
+    VkResult vk = VK_SUCCESS;
+};
+
+bool is_inline_immediate(const RangeEntry& entry) {
+    return entry.inline_immediate && entry.inline_len && entry.inline_len == entry.end - entry.start;
+}
+
+// A small read maps before taking range_mutex. Pin the instance through the
+// callback and the snapshot's destruction, without taking a second lock on
+// the immediate path. Only shutdown needs a locked wakeup from the last pin.
+constexpr uint32_t kMappingsClosed = 1u << 31;
+struct ReaderGuard {
+    asagiri* instance;
+    bool active = false;
+    bool mapping = false;
+
+    bool begin_mapping() {
+        auto count = instance->mapping_readers.load(std::memory_order_relaxed);
+        while (count < kMappingsClosed - 1) {
+            if (instance->mapping_readers.compare_exchange_weak(count, count + 1, std::memory_order_acquire)) {
+                mapping = true;
+                return true;
+            }
+        }
+        return false;
+    }
+    void unpin_locked() {
+        if (instance->mapping_readers.fetch_sub(1, std::memory_order_release) == kMappingsClosed + 1) {
+            instance->range_fence_cv.notify_all();
+        }
+        mapping = false;
+    }
+    void leave_locked() {
+        if (--instance->readers == 0) { instance->range_fence_cv.notify_all(); }
+        active = false;
+    }
+    ~ReaderGuard() {
+        if (mapping) {
+            auto count = instance->mapping_readers.load(std::memory_order_relaxed);
+            while (!(count & kMappingsClosed)) {
+                if (instance->mapping_readers.compare_exchange_weak(count, count - 1, std::memory_order_release)) {
+                    return;
+                }
+            }
+            std::lock_guard lock(instance->range_mutex);
+            unpin_locked();
+            return;
+        }
+        if (!active) { return; }
+        std::lock_guard lock(instance->range_mutex);
+        leave_locked();
+    }
+};
+
+ReadbackWaitResult wait_for_range_writers(asagiri* instance, const asagiri_range& range,
+                                          ReadSnapshot& snapshot, ReaderGuard& reader) {
+    asagiri_vulkan_handle local[kLocalReads];
+    std::vector<asagiri_vulkan_handle> extra;
+    std::span<asagiri_vulkan_handle> fences;
+    auto& written = snapshot.entries;
+    std::unique_lock lock(instance->range_mutex);
+    ++instance->readers;
+    reader.active = true;
+    auto* profile = instance->profile.get();
+    if (reader.mapping) { reader.unpin_locked(); }
+    else if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
+    ProfileTimer timer(profile, &Profile::rb_wait);
+    {
+        for (;;) {
+            if (instance->stop.load(std::memory_order_acquire) ||
+                instance->sticky_device_error.load(std::memory_order_acquire)) { return {ASAGIRI_RESULT_UNSUPPORTED}; }
+            written = instance->range_table.query_gpu_written(range.address, range.length, snapshot.local,
+                                                               snapshot.overflow);
+            if (std::none_of(written.begin(), written.end(), [&](const auto& entry) {
+                    return !is_inline_immediate(entry) && entry.writer_fence &&
+                           entry.writer_serial > instance->recorded_serial;
+                })) { break; }
+            instance->record_done_cv.wait(lock);
+        }
+        if (written.size() > kLocalReads) { extra.resize(written.size()); }
+        auto* storage = extra.empty() ? local : extra.data();
+        fences = {storage, size_t(0)};
+        for (const RangeEntry& entry : written) {
+            if (is_inline_immediate(entry)) { continue; }
+            if (entry.writer_serial && !entry.device_buffer) { return {ASAGIRI_RESULT_UNSUPPORTED}; }
+            const auto fence = entry.writer_fence;
+            if (fence != 0 && std::find(fences.begin(), fences.end(), fence) == fences.end()) {
+                storage[fences.size()] = fence;
+                fences = {storage, fences.size() + 1};
+            }
+        }
+        if (fences.empty()) { return {}; }
+        // Pin the snapshot after all allocations succeed, before completion can retire a fence.
+        ++instance->range_fence_waiters;
+        lock.unlock();
+    }
+    // Release the pin before any engine callback or readback submission, even on a failed wait.
+    struct WaiterGuard {
+        asagiri* instance;
+        ~WaiterGuard() {
+            std::lock_guard<std::mutex> lock(instance->range_mutex);
+            if (--instance->range_fence_waiters == 0) { instance->range_fence_cv.notify_all(); }
+        }
+    } guard{instance};
+    for (asagiri_vulkan_handle handle : fences) {
+        const VkFence fence = to_vulkan_handle<VkFence>(handle);
+        const VkResult result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
+        if (result != VK_SUCCESS) { return {ASAGIRI_RESULT_UNSUPPORTED, result}; }
+    }
+    return {};
 }
 
 const char* validate_submission(const asagiri_submission* submission) {
@@ -681,12 +881,6 @@ const char* validate_submission(const asagiri_submission* submission) {
     if (submission->signal_semaphore_count != 0 && submission->signal_semaphores == nullptr) {
         return kSubmissionSignalSemaphoresNull;
     }
-    if (submission->target_count != 0 && submission->targets == nullptr) { return kSubmissionTargetsNull; }
-    for (uint32_t i = 0; i < submission->target_count; ++i) {
-        const asagiri_submission_target& target = submission->targets[i];
-        if (!header_ok(target.size, target.version, sizeof(target))) { return kSubmissionTargetHeader; }
-        if (target.name == nullptr) { return kSubmissionTargetNameNull; }
-    }
     if (submission->host_buffer_count != 0 && submission->host_buffers == nullptr) {
         return kSubmissionHostBuffersNull;
     }
@@ -694,28 +888,109 @@ const char* validate_submission(const asagiri_submission* submission) {
         const asagiri_host_buffer_bind& host = submission->host_buffers[i];
         if (host.data == nullptr) { return kSubmissionHostBufferDataNull; }
         if (host.size == 0) { return kSubmissionHostBufferSizeZero; }
+        if (host.size > PTRDIFF_MAX) { return "asagiri_submission_submit: host buffer size exceeds address range"; }
+    }
+    if (submission->target_count != 0 && submission->targets == nullptr) { return kSubmissionTargetsNull; }
+    for (uint32_t i = 0; i < submission->target_count; ++i) {
+        const asagiri_submission_target& target = submission->targets[i];
+        if (!header_ok(target.size, target.version, sizeof(target))) { return kSubmissionTargetHeader; }
+        if (target.name == nullptr) { return kSubmissionTargetNameNull; }
     }
     if (submission->completion_fence == 0) { return kSubmissionCompletionFenceZero; }
     if (submission->is_frame_last > 1) { return kSubmissionFrameLastInvalid; }
     return nullptr;
 }
 
-Snapshot copy_submission(const asagiri_submission& submission) {
-    Snapshot snapshot;
+asagiri_result reject_list(asagiri* instance, uint32_t index, const std::string& detail, const char** out_reason) {
+    // Keep the C string alive after the temporary decode result and snapshot have been destroyed.
+    thread_local std::string reason;
+    reason = "asagiri_submission_submit: list " + std::to_string(index) + ": " + detail;
+    return reject_submission(instance, reason.c_str(), out_reason, ASAGIRI_RESULT_UNSUPPORTED);
+}
+
+constexpr std::string_view kPresentPrefix = "present:";
+
+bool parse_present_name(std::string_view name, asagiri_objects::Identity& texture) {
+    constexpr size_t kAddressDigits = 16;
+    constexpr size_t kGenerationDigits = 8;
+    name.remove_prefix(kPresentPrefix.size());
+    if (name.size() != kAddressDigits + 1 + kGenerationDigits || name[kAddressDigits] != ':') { return false; }
+    auto parse = [](std::string_view digits, uint64_t& value) {
+        if (digits.find_first_not_of("0123456789abcdef") != std::string_view::npos) { return false; }
+        return std::from_chars(digits.data(), digits.data() + digits.size(), value, 16).ec == std::errc{} && value;
+    };
+    texture.kind = ASAGIRI_OBJECT_TEXTURE;
+    return parse(name.substr(0, kAddressDigits), texture.address) &&
+           parse(name.substr(kAddressDigits + 1), texture.generation);
+}
+
+const char* capture_present(asagiri* instance, Snapshot& snapshot, TargetSnapshot& target) {
+    if (target.name == ASAGIRI_TARGET_PRESENT) { target.texture = snapshot.batch->bound_present_id; }
+    else if (!parse_present_name(target.name, target.texture)) { return "invalid present texture identity"; }
+    if (!snapshot.is_frame_last || snapshot.signal_semaphores.empty() || !snapshot.signal_semaphores.front() ||
+        target.exit_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+        return "present requires a final submission, signal semaphore and transfer source layout";
+    }
+    // A target-only present may reference an image written by an earlier flush.
+    const asagiri_objects::Payload* payload = nullptr;
+    if (const char* reason = instance->objects.pin(target.texture, instance->callbacks, instance->user_data,
+                                                    snapshot.batch->objects, &payload)) { return reason; }
+    snapshot.batch->mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
+    return nullptr;
+}
+
+asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& submission, Snapshot& snapshot,
+                                  asagiri_res::QueueState& candidate, const char** out_reason) {
+    ProfileTimer timer_total(instance->profile.get(), &Profile::prep_total);
+    instance->backend.begin_prepare(*snapshot.batch);
+    candidate.counters.batch_now_ns = 0;
     snapshot.sync_token = submission.sync_token;
     snapshot.frame_number = submission.frame_number;
     snapshot.is_frame_last = submission.is_frame_last;
     snapshot.completion_fence = submission.completion_fence;
 
-    snapshot.command_lists.reserve(submission.command_list_count);
+    auto& stream = snapshot.stream;
+    {
+        std::lock_guard lock(instance->stream_pool_mutex);
+        if (instance->pooled) { stream = std::move(instance->stream_pool[--instance->pooled]); }
+    }
+    stream.lists.reserve(submission.command_list_count);
+    size_t total_bytes = 0;
+    for (uint32_t i = 0; i < submission.command_list_count; ++i) {
+        total_bytes += std::min(submission.command_lists[i].length, SIZE_MAX - total_bytes);
+    }
+    auto* reallocs = instance->profile ? &snapshot.batch->prof_decode_reallocs : nullptr;
+    stream.reserve_bytes(total_bytes, reallocs);
+    std::string error;
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
-        CommandListSnapshot copy;
-        if (source.length != 0) {
-            const uint8_t* begin = static_cast<const uint8_t*>(source.data);
-            copy.bytes.assign(begin, begin + source.length);
+        {
+            asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
+            if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
+                                                           stream, error, reallocs,
+                                                           asagiri_op::ProgramDecode::Submission)) {
+                if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
+                    return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
+                }
+                return reject_list(instance, i, error, out_reason);
+            }
         }
-        snapshot.command_lists.push_back(std::move(copy));
+        if (const auto* op = instance->backend.prepare_stream(*snapshot.batch, candidate, stream,
+                                                              stream.lists.back(), error)) {
+            const std::string location = "offset " + std::to_string(op->offset) + ": " +
+                                         asagiri_op::op_code_name(op->code) + " (code " +
+                                         std::to_string(op->code) + "): ";
+            if ((op->code == asagiri_op::kNvnOpSetTexturePool || op->code == asagiri_op::kNvnOpSetSamplerPool) &&
+                error == "object_find failed") {
+                thread_local std::string reason;
+                reason = "asagiri_submission_submit: list " + std::to_string(i) + ": " + location +
+                         (op->code == asagiri_op::kNvnOpSetTexturePool ? "texture pool not found" : "sampler pool not found");
+                if (out_reason) { *out_reason = reason.c_str(); }
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, reason.c_str());
+                return ASAGIRI_RESULT_UNSUPPORTED;
+            }
+            return reject_list(instance, i, location + error, out_reason);
+        }
     }
     if (submission.wait_semaphore_count != 0) {
         snapshot.wait_semaphores.assign(submission.wait_semaphores,
@@ -732,722 +1007,121 @@ Snapshot copy_submission(const asagiri_submission& submission) {
         copy.name = source.name;
         copy.entry_layout = source.entry_layout;
         copy.exit_layout = source.exit_layout;
+        if (copy.name.starts_with(kPresentPrefix) ||
+            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.batch->bound_present_id.address &&
+             (snapshot.is_frame_last || !snapshot.signal_semaphores.empty()))) {
+            if (!snapshot.batch->present.empty() ||
+                (copy.name.starts_with(kPresentPrefix) && submission.target_count != 1)) {
+                return reject_submission(instance, "present must be the only target", out_reason,
+                                         ASAGIRI_RESULT_UNSUPPORTED);
+            }
+            if (const char* error = capture_present(instance, snapshot, copy)) {
+                return reject_submission(instance, error, out_reason, ASAGIRI_RESULT_UNSUPPORTED);
+            }
+            error.clear();
+            if (!instance->backend.prepare_upload(*snapshot.batch, copy.texture, snapshot.batch->display_upload, error) ||
+                !instance->backend.validate_present(*snapshot.batch, copy.texture, error)) {
+                return reject_list(instance, submission.command_list_count, "present: " + error, out_reason);
+            }
+            snapshot.batch->present.push_back({copy.name, snapshot.signal_semaphores.front(), copy.texture, {}});
+            if (snapshot.stream.lists.empty()) {
+                snapshot.stream.lists.emplace_back();
+            }
+        }
         snapshot.targets.push_back(std::move(copy));
     }
-    copy_host_overrides(submission, snapshot.host_overrides);
-    return snapshot;
-}
-
-struct WriteRange {
-    uint64_t address = 0;
-    uint64_t length = 0;
-};
-
-void add_write_range(std::vector<WriteRange>& ranges, uint64_t address, uint64_t length) {
-    if (length == 0 || address > UINT64_MAX - length) { return; }
-    for (const WriteRange& existing : ranges) {
-        if (existing.address == address && existing.length == length) { return; }
-    }
-    WriteRange range;
-    range.address = address;
-    range.length = length;
-    ranges.push_back(range);
-}
-
-asagiri_result reject_decode(asagiri* instance, const asagiri_op::DecodeResult& decoded, const char** out_reason) {
-    asagiri_result result = ASAGIRI_RESULT_INVALID_ARGUMENT;
-    const char* reason = kSubmissionDecodeInvalid;
-    if (decoded.code == asagiri_op::DecodeResultCode::UnsupportedOp) {
-        result = ASAGIRI_RESULT_UNSUPPORTED;
-        reason = kSubmissionDecodeUnsupported;
-    } else if (decoded.code == asagiri_op::DecodeResultCode::OutOfMemory) {
-        result = ASAGIRI_RESULT_OUT_OF_MEMORY;
-        reason = kSubmissionDecodeOutOfMemory;
-    }
-    if (out_reason != nullptr) { *out_reason = reason; }
-    if (instance->callbacks.log != nullptr) {
-        char message[kSubmissionLogSize];
-        std::snprintf(message, sizeof(message), "%s: %s", reason, decoded.error.c_str());
-        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, message);
-    }
-    return result;
-}
-
-asagiri_result reject_object_miss(asagiri* instance, const char* reason, const char** out_reason,
-                                  uint64_t address) {
-    if (out_reason != nullptr) { *out_reason = reason; }
-    if (instance->callbacks.log != nullptr) {
-        char message[kSubmissionLogSize];
-        std::snprintf(message, sizeof(message), "%s: object address %llu", reason,
-                      static_cast<unsigned long long>(address));
-        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, message);
-    }
-    return ASAGIRI_RESULT_UNSUPPORTED;
-}
-
-bool object_payload_ok(const asagiri_object_desc& desc, asagiri_object_kind kind, size_t payload_size) {
-    if (validate_object_desc(&desc) != nullptr) { return false; }
-    return desc.kind == kind && desc.data_size == payload_size;
-}
-
-asagiri_result collect_target_ranges(asagiri* instance, const asagiri_op::Target& target,
-                                     std::vector<WriteRange>& ranges, const char** out_reason) {
-    if (target.texture == 0) { return ASAGIRI_RESULT_OK; }
-    asagiri_object_desc texture_desc{};
-    if (!instance->callbacks.object_find(instance->user_data, target.texture, target.generation, &texture_desc)) {
-        return reject_object_miss(instance, kSubmissionTargetTextureMissing, out_reason, target.texture);
-    }
-    if (!object_payload_ok(texture_desc, ASAGIRI_OBJECT_TEXTURE, sizeof(asagiri_texture_desc))) {
-        return reject_object_miss(instance, kSubmissionTargetDescInvalid, out_reason, target.texture);
-    }
-    asagiri_texture_desc texture{};
-    std::memcpy(&texture, texture_desc.data, sizeof(texture));
-    asagiri_object_desc pool_desc{};
-    if (!instance->callbacks.object_find(instance->user_data, texture.pool, texture.pool_generation, &pool_desc)) {
-        return reject_object_miss(instance, kSubmissionTargetPoolMissing, out_reason, texture.pool);
-    }
-    if (!object_payload_ok(pool_desc, ASAGIRI_OBJECT_POOL, sizeof(asagiri_pool_desc))) {
-        return reject_object_miss(instance, kSubmissionTargetDescInvalid, out_reason, texture.pool);
-    }
-    asagiri_pool_desc pool{};
-    std::memcpy(&pool, pool_desc.data, sizeof(pool));
-    if (pool.gpu_address == 0) {
-        return reject_object_miss(instance, kSubmissionTargetPoolZero, out_reason, texture.pool);
-    }
-    if (texture.pool_offset > UINT64_MAX - pool.gpu_address) {
-        return reject_object_miss(instance, kSubmissionTargetOverflow, out_reason, target.texture);
-    }
-    const uint64_t start = pool.gpu_address + texture.pool_offset;
-    if (texture.storage_size > UINT64_MAX - start) {
-        return reject_object_miss(instance, kSubmissionTargetOverflow, out_reason, target.texture);
-    }
-    add_write_range(ranges, start, texture.storage_size);
-    return ASAGIRI_RESULT_OK;
-}
-
-asagiri_result collect_pool_descriptor(asagiri* instance, const asagiri_op::SetPool& op, const char* missing_reason,
-                                       const char** out_reason) {
-    if (op.pool == 0) { return ASAGIRI_RESULT_OK; }
-    asagiri_object_desc pool_desc{};
-    if (!instance->callbacks.object_find(instance->user_data, op.pool, op.generation, &pool_desc)) {
-        return reject_object_miss(instance, missing_reason, out_reason, op.pool);
-    }
-    if (!object_payload_ok(pool_desc, ASAGIRI_OBJECT_POOL, sizeof(asagiri_pool_desc))) {
-        return reject_object_miss(instance, kSubmissionPoolDescInvalid, out_reason, op.pool);
+    auto& batch = *snapshot.batch;
+    if (!instance->backend.buffers.finalize_stage(batch.plan, batch.error)) {
+        return reject_list(instance, submission.command_list_count, batch.error, out_reason);
     }
     return ASAGIRI_RESULT_OK;
 }
 
-asagiri_result collect_render_target_ranges(asagiri* instance, const asagiri_op::RenderTargets& targets,
-                                            bool has_targets, std::vector<WriteRange>& ranges,
-                                            const char** out_reason) {
-    if (!has_targets) { return ASAGIRI_RESULT_OK; }
-    for (uint32_t i = 0; i < targets.count; ++i) {
-        const asagiri_result result = collect_target_ranges(instance, targets.color[i], ranges, out_reason);
-        if (result != ASAGIRI_RESULT_OK) { return result; }
-    }
-    return collect_target_ranges(instance, targets.depth, ranges, out_reason);
-}
-
-void update_storage_binding(std::vector<asagiri_op::BindBuffer>& bindings, const asagiri_op::BindBuffer& op) {
-    if (op.kind != kBindKindStorage) { return; }
-    for (asagiri_op::BindBuffer& existing : bindings) {
-        if (existing.stage == op.stage && existing.slot == op.slot) {
-            existing = op;
-            return;
-        }
-    }
-    bindings.push_back(op);
-}
-
-void collect_storage_ranges(const std::vector<asagiri_op::BindBuffer>& bindings,
-                            std::vector<WriteRange>& ranges) {
-    for (const asagiri_op::BindBuffer& binding : bindings) {
-        add_write_range(ranges, binding.addr, binding.size);
-    }
-}
-
-void resolve_target_binding(asagiri* instance, const asagiri_op::BindTargetName& op,
-                            TargetBindingSnapshot& binding) {
-    binding.name = op.name;
-    binding.resolved = false;
-    asagiri_object_desc texture_desc{};
-    if (!instance->callbacks.object_find(instance->user_data, op.texture, op.generation, &texture_desc)) {
-        reject_object_miss(instance, kSubmissionTargetTextureMissing, nullptr, op.texture);
-        return;
-    }
-    if (!object_payload_ok(texture_desc, ASAGIRI_OBJECT_TEXTURE, sizeof(asagiri_texture_desc))) {
-        reject_object_miss(instance, kSubmissionTargetDescInvalid, nullptr, op.texture);
-        return;
-    }
-    asagiri_texture_desc texture{};
-    std::memcpy(&texture, texture_desc.data, sizeof(texture));
-    binding.width = texture.width;
-    binding.height = texture.height;
-    binding.texture_address = texture.address;
-    binding.texture_generation = texture.pool_generation;
-    binding.nvn_format = texture.format;
-    binding.depth_stencil = texture.depth_stencil != 0;
-    binding.levels = texture.levels;
-    binding.samples = texture.samples;
-    binding.object_address = op.texture;
-    binding.object_generation = op.generation;
-    if (nvn_format_to_vk(texture.format, texture.depth_stencil != 0) == VK_FORMAT_UNDEFINED) {
-        if (instance->callbacks.log != nullptr) {
-            char message[kSubmissionLogSize];
-            std::snprintf(message, sizeof(message), "%s: format %u target %s",
-                          kSubmissionTargetFormatUnsupported, texture.format, op.name.c_str());
-            instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, message);
-        }
-        return;
-    }
-    binding.resolved = true;
-}
-
-asagiri_result collect_submission_writes(asagiri* instance, const asagiri_submission& submission,
-                                         std::vector<WriteRange>& ranges,
-                                         std::vector<std::vector<TargetBindingSnapshot>>& target_bindings,
-                                         const char** out_reason) {
-    asagiri_op::RenderTargets targets{};
-    bool has_targets = false;
-    std::vector<asagiri_op::BindBuffer> bindings;
-    target_bindings.resize(submission.command_list_count);
-    for (uint32_t i = 0; i < submission.command_list_count; ++i) {
-        const asagiri_command_list& list = submission.command_lists[i];
-        const uint8_t* data = list.length == 0 ? nullptr : static_cast<const uint8_t*>(list.data);
-        const asagiri_op::DecodeResult decoded = asagiri_op::decode_command_list(data, list.length);
-        if (decoded.code != asagiri_op::DecodeResultCode::Ok) {
-            return reject_decode(instance, decoded, out_reason);
-        }
-        std::vector<TargetBindingSnapshot>& list_bindings = target_bindings[i];
-        for (const asagiri_op::DecodedOp& op : decoded.ops) {
-            switch (op.code) {
-                case asagiri_op::kNvnOpSetRenderTargets:
-                    targets = std::get<asagiri_op::RenderTargets>(op.value);
-                    has_targets = true;
-                    break;
-                case asagiri_op::kNvnOpBindBuffer:
-                    update_storage_binding(bindings, std::get<asagiri_op::BindBuffer>(op.value));
-                    break;
-                case asagiri_op::kNvnOpSetTexturePool: {
-                    const asagiri_result result =
-                        collect_pool_descriptor(instance, std::get<asagiri_op::SetPool>(op.value),
-                                                kSubmissionTexturePoolMissing, out_reason);
-                    if (result != ASAGIRI_RESULT_OK) { return result; }
-                    break;
-                }
-                case asagiri_op::kNvnOpSetSamplerPool: {
-                    const asagiri_result result =
-                        collect_pool_descriptor(instance, std::get<asagiri_op::SetPool>(op.value),
-                                                kSubmissionSamplerPoolMissing, out_reason);
-                    if (result != ASAGIRI_RESULT_OK) { return result; }
-                    break;
-                }
-                case asagiri_op::kNvnOpBindTargetName: {
-                    TargetBindingSnapshot binding;
-                    resolve_target_binding(instance, std::get<asagiri_op::BindTargetName>(op.value), binding);
-                    list_bindings.push_back(std::move(binding));
-                    break;
-                }
-                case asagiri_op::kNvnOpClearColor:
-                case asagiri_op::kNvnOpClearDepthStencil:
-                case asagiri_op::kNvnOpDraw: {
-                    const asagiri_result result =
-                        collect_render_target_ranges(instance, targets, has_targets, ranges, out_reason);
-                    if (result != ASAGIRI_RESULT_OK) { return result; }
-                    collect_storage_ranges(bindings, ranges);
-                    break;
-                }
-                default:
-                    break;
-            }
-        }
-    }
-    return ASAGIRI_RESULT_OK;
-}
-
-void log_record_error(asagiri* instance, const char* message);
-void apply_target_binding(asagiri* instance, const TargetBindingSnapshot& binding);
-void apply_target_layouts(asagiri* instance, const Snapshot& snapshot, VkCommandBuffer buffer);
-void fire_effect_point(asagiri* instance, const std::string& point_name, VkCommandBuffer buffer);
-
-void process_recorded_op(asagiri* instance, const std::vector<TargetBindingSnapshot>& target_bindings,
-                         const asagiri_op::DecodedOp& op, VkCommandBuffer buffer, size_t& binding_index) {
-    if (op.code == asagiri_op::kNvnOpBindTargetName) {
-        if (binding_index >= target_bindings.size()) { return; }
-        const TargetBindingSnapshot& binding = target_bindings[binding_index++];
-        if (!binding.resolved) { return; }
-        try {
-            apply_target_binding(instance, binding);
-        } catch (const std::bad_alloc&) {
-            log_record_error(instance, kRecordOutOfMemory);
-        }
-        return;
-    }
-    if (op.code == asagiri_op::kNvnOpEffectPoint) {
-        const asagiri_op::EffectPoint& point = std::get<asagiri_op::EffectPoint>(op.value);
-        // This library records no render passes, so no render pass is active on buffer.
-        try {
-            fire_effect_point(instance, point.point_name, buffer);
-        } catch (const std::bad_alloc&) {
-            log_record_error(instance, kRecordOutOfMemory);
-        }
-    }
-}
-
-void record_snapshot(asagiri* instance, Snapshot& snapshot) {
-    const uint32_t count = static_cast<uint32_t>(snapshot.command_lists.size());
-    if (count == 0) { return; }
-    std::vector<VkCommandBuffer> buffers(count, VK_NULL_HANDLE);
-    VkCommandBufferAllocateInfo allocate_info{};
-    allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocate_info.commandPool = instance->command_pool;
-    allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocate_info.commandBufferCount = count;
-    const VkResult allocate_result =
-        instance->loader.allocateCommandBuffers(instance->device, &allocate_info, buffers.data());
-    if (allocate_result != VK_SUCCESS) {
-        log_vulkan_error(instance, "asagiri thread: vkAllocateCommandBuffers failed", allocate_result);
-        return;
-    }
-    VkCommandBuffer open_buffer = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < count; ++i) {
-        VkCommandBuffer buffer = buffers[i];
-        VkCommandBufferBeginInfo begin_info{};
-        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        VkResult result = instance->loader.beginCommandBuffer(buffer, &begin_info);
-        if (result != VK_SUCCESS) {
-            log_vulkan_error(instance, "asagiri thread: vkBeginCommandBuffer failed", result);
-            continue;
-        }
-        if (open_buffer != VK_NULL_HANDLE) {
-            result = instance->loader.endCommandBuffer(open_buffer);
-            if (result != VK_SUCCESS) {
-                log_vulkan_error(instance, "asagiri thread: vkEndCommandBuffer failed", result);
-            } else {
-                snapshot.command_buffers.push_back(from_vulkan_handle(open_buffer));
-            }
-        }
-        open_buffer = buffer;
-        const CommandListSnapshot& list = snapshot.command_lists[i];
-        const uint8_t* data = list.bytes.empty() ? nullptr : list.bytes.data();
-        const asagiri_op::DecodeResult decoded = asagiri_op::decode_command_list(data, list.bytes.size());
-        if (decoded.code != asagiri_op::DecodeResultCode::Ok) {
-            char message[kSubmissionLogSize];
-            std::snprintf(message, sizeof(message), "%s: %s", kRecordDecodeFailed, decoded.error.c_str());
-            log_record_error(instance, message);
-        } else {
-            size_t binding_index = 0;
-            for (const asagiri_op::DecodedOp& op : decoded.ops) {
-                process_recorded_op(instance, list.target_bindings, op, open_buffer, binding_index);
-            }
-        }
-    }
-    if (open_buffer != VK_NULL_HANDLE) {
-        apply_target_layouts(instance, snapshot, open_buffer);
-        const VkResult result = instance->loader.endCommandBuffer(open_buffer);
-        if (result != VK_SUCCESS) {
-            log_vulkan_error(instance, "asagiri thread: vkEndCommandBuffer failed", result);
-        } else {
-            snapshot.command_buffers.push_back(from_vulkan_handle(open_buffer));
-        }
-    }
-}
-
-void free_retired_command_buffers(asagiri* instance) {
-    std::vector<VkCommandBuffer> retired;
+// Only the recorder touches the pools. Completion hands back a bit after the
+// fence and submission_done, before releasing the corresponding capacity.
+bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
+    auto& batch = *snapshot.batch;
+    auto& backend = instance->backend;
+    backend.import_target_layouts();
+    backend.apply_invalidations(batch);
+    if (snapshot.stream.lists.empty() && batch.present.empty()) { return true; }
     {
-        std::lock_guard<std::mutex> lock(instance->retire_mutex);
-        retired.swap(instance->retire_queue);
+        std::lock_guard lock(instance->retire_mutex);
+        instance->free_slots |= std::exchange(instance->retire_slots, 0u);
     }
-    if (retired.empty()) { return; }
-    instance->loader.freeCommandBuffers(instance->device, instance->command_pool,
-                                        static_cast<uint32_t>(retired.size()), retired.data());
-}
-
-TargetEntry* find_target_entry(std::vector<TargetEntry>& table, const char* name) {
-    for (TargetEntry& entry : table) {
-        if (std::strcmp(entry.name.c_str(), name) == 0) { return &entry; }
-    }
-    return nullptr;
-}
-
-void log_record_error(asagiri* instance, const char* message) {
-    if (instance->callbacks.log != nullptr) {
-        instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, message);
-    }
-}
-
-ImageCacheEntry* find_image_cache_locked(asagiri* instance, const TargetBindingSnapshot& binding, VkFormat format) {
-    for (ImageCacheEntry& entry : instance->image_cache) {
-        if (entry.texture_address == binding.texture_address &&
-            entry.texture_generation == binding.texture_generation &&
-            entry.object_address == binding.object_address &&
-            entry.object_generation == binding.object_generation && entry.format == format &&
-            entry.width == binding.width && entry.height == binding.height) {
-            return &entry;
-        }
-    }
-    return nullptr;
-}
-
-ImageCacheEntry* find_image_cache_by_image_locked(asagiri* instance, VkImage image) {
-    for (ImageCacheEntry& entry : instance->image_cache) {
-        if (entry.image == image) { return &entry; }
-    }
-    return nullptr;
-}
-
-void push_retired_image_locked(asagiri* instance, VkImage image, VkDeviceMemory memory) {
-    if (image == VK_NULL_HANDLE) { return; }
-    RetiredImage retired;
-    retired.image = image;
-    retired.memory = memory;
-    retired.retire_after_token = instance->newest_submitted_token.load(std::memory_order_acquire);
-    instance->retired_images.push_back(retired);
-}
-
-void retire_entry_image_locked(asagiri* instance, TargetEntry* entry) {
-    if (entry->image == 0) { return; }
-    const asagiri_vulkan_handle old_handle = entry->image;
-    const VkImage old_image = to_vulkan_handle<VkImage>(old_handle);
-    for (auto it = instance->image_cache.begin(); it != instance->image_cache.end(); ++it) {
-        if (it->image != old_image) { continue; }
-        bool shared = false;
-        for (const TargetEntry& other : instance->target_table) {
-            if (&other != entry && other.image == old_handle) {
-                shared = true;
-                break;
-            }
-        }
-        if (!shared) {
-            push_retired_image_locked(instance, it->image, it->memory);
-            instance->image_cache.erase(it);
-        }
-        break;
-    }
-    entry->image = 0;
-    entry->semaphore = 0;
-    entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-}
-
-void apply_target_binding(asagiri* instance, const TargetBindingSnapshot& binding) {
-    const VkFormat format = nvn_format_to_vk(binding.nvn_format, binding.depth_stencil);
-    TargetImageCreateError create_error;
-    bool create_failed = false;
-    {
-        std::lock_guard<std::mutex> lock(instance->target_mutex);
-        TargetEntry* entry = find_target_entry(instance->target_table, binding.name.c_str());
-        if (entry == nullptr) {
-            TargetEntry created;
-            created.name = binding.name;
-            instance->target_table.push_back(std::move(created));
-            entry = &instance->target_table.back();
-        }
-        ImageCacheEntry* cached = find_image_cache_locked(instance, binding, format);
-        if (cached != nullptr) {
-            const asagiri_vulkan_handle cached_handle = from_vulkan_handle(cached->image);
-            if (entry->image != cached_handle) {
-                retire_entry_image_locked(instance, entry);
-                entry->image = cached_handle;
-                entry->layout = static_cast<uint32_t>(cached->layout);
-            }
-            entry->semaphore = 0;
-            entry->width = binding.width;
-            entry->height = binding.height;
-        } else {
-            TargetImageHandle handle;
-            if (!target_image_create(instance->loader, instance->device, instance->device_memory_type_index,
-                                     binding.width, binding.height, format, binding.depth_stencil, handle,
-                                     create_error)) {
-                retire_entry_image_locked(instance, entry);
-                entry->width = binding.width;
-                entry->height = binding.height;
-                create_failed = true;
-            } else {
-                retire_entry_image_locked(instance, entry);
-                ImageCacheEntry cache_entry;
-                cache_entry.texture_address = binding.texture_address;
-                cache_entry.texture_generation = binding.texture_generation;
-                cache_entry.object_address = binding.object_address;
-                cache_entry.object_generation = binding.object_generation;
-                cache_entry.image = handle.image;
-                cache_entry.memory = handle.memory;
-                cache_entry.format = format;
-                cache_entry.width = binding.width;
-                cache_entry.height = binding.height;
-                cache_entry.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                try {
-                    instance->image_cache.push_back(cache_entry);
-                } catch (...) {
-                    target_image_destroy(instance->loader, instance->device, handle.image, handle.memory);
-                    throw;
-                }
-                entry->image = from_vulkan_handle(handle.image);
-                entry->semaphore = 0;
-                entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                entry->width = binding.width;
-                entry->height = binding.height;
-            }
-        }
-    }
-    if (create_failed && instance->callbacks.log != nullptr) {
-        char message[kSubmissionLogSize];
-        std::snprintf(message, sizeof(message), "%s: %s", kTargetImageCreateFailed, create_error.stage);
-        log_vulkan_error(instance, message, create_error.result);
-    }
-}
-
-void fire_effect_point(asagiri* instance, const std::string& point_name, VkCommandBuffer buffer) {
-    std::vector<std::string> names;
-    std::vector<asagiri_target> targets;
-    {
-        std::lock_guard<std::mutex> lock(instance->target_mutex);
-        names.reserve(instance->target_table.size());
-        targets.reserve(instance->target_table.size());
-        for (const TargetEntry& entry : instance->target_table) {
-            names.push_back(entry.name);
-            asagiri_target target{};
-            target.size = sizeof(target);
-            target.version = ASAGIRI_INTERFACE_VERSION;
-            target.image = entry.image;
-            target.semaphore = entry.semaphore;
-            target.layout = entry.layout;
-            target.width = entry.width;
-            target.height = entry.height;
-            targets.push_back(target);
-        }
-    }
-    for (size_t i = 0; i < targets.size(); ++i) { targets[i].name = names[i].c_str(); }
-    instance->callbacks.effect_point(instance->user_data, point_name.c_str(), from_vulkan_handle(buffer),
-                                     targets.empty() ? nullptr : targets.data(),
-                                     static_cast<uint32_t>(targets.size()));
-}
-
-void log_target_error(asagiri* instance, const char* call, const char* reason, const char* name,
-                      asagiri_log_level level) {
-    if (instance == nullptr || instance->callbacks.log == nullptr) { return; }
-    char message[kTargetLogSize];
-    if (name == nullptr) {
-        std::snprintf(message, sizeof(message), "%s: %s", call, reason);
+    const unsigned id = std::countr_zero(instance->free_slots);
+    if (id >= kSubmissionSlotCount) { std::terminate(); }
+    auto& slot = instance->slots[id];
+    auto& vk = instance->loader;
+    const auto device = instance->device;
+    auto check = [&](VkResult result, const char* name) {
+        if (result == VK_SUCCESS) { return true; }
+        log_vulkan_error(instance, name, result);
+        return false;
+    };
+    if (!slot.pool) {
+        VkCommandPoolCreateInfo pool{};
+        pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pool.queueFamilyIndex = instance->queue_family_index;
+        if (!check(vk.createCommandPool(device, &pool, nullptr, &slot.pool),
+                   "asagiri thread: vkCreateCommandPool failed")) { return false; }
+        VkCommandBufferAllocateInfo alloc{};
+        alloc.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        alloc.commandPool = slot.pool;
+        alloc.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        alloc.commandBufferCount = 1;
+        if (!check(vk.allocateCommandBuffers(device, &alloc, &slot.primary),
+                   "asagiri thread: vkAllocateCommandBuffers failed")) { return false; }
     } else {
-        std::snprintf(message, sizeof(message), "%s: %s: %s", call, reason, name);
-    }
-    instance->callbacks.log(instance->user_data, level, message);
-}
-
-asagiri_result validate_target_call(asagiri* instance, const asagiri_target* target, const char* call) {
-    if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
-    if (target == nullptr) {
-        log_target_error(instance, call, kTargetNull, nullptr, ASAGIRI_LOG_ERROR);
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    if (!header_ok(target->size, target->version, sizeof(*target))) {
-        log_target_error(instance, call, kTargetHeader, nullptr, ASAGIRI_LOG_ERROR);
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    if (target->name == nullptr) {
-        log_target_error(instance, call, kTargetNameNull, nullptr, ASAGIRI_LOG_ERROR);
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    return ASAGIRI_RESULT_OK;
-}
-
-asagiri_result acquire_target_entry(asagiri* instance, asagiri_target* target, const char*& reason) {
-    std::lock_guard<std::mutex> lock(instance->target_mutex);
-    TargetEntry* entry = find_target_entry(instance->target_table, target->name);
-    if (entry == nullptr) {
-        reason = kTargetNameUnknown;
-        return ASAGIRI_RESULT_UNSUPPORTED;
-    }
-    if (entry->image == 0) {
-        reason = kTargetImageMissing;
-        return ASAGIRI_RESULT_UNSUPPORTED;
-    }
-    if (entry->acquired) {
-        reason = kTargetAlreadyAcquired;
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    entry->acquired = true;
-    entry->acquired_image = entry->image;
-    target->image = entry->image;
-    target->semaphore = entry->semaphore;
-    target->layout = entry->layout;
-    target->width = entry->width;
-    target->height = entry->height;
-    reason = nullptr;
-    return ASAGIRI_RESULT_OK;
-}
-
-asagiri_result release_target_entry(asagiri* instance, const asagiri_target* target, const char*& reason) {
-    std::lock_guard<std::mutex> lock(instance->target_mutex);
-    TargetEntry* entry = find_target_entry(instance->target_table, target->name);
-    if (entry == nullptr) {
-        reason = kTargetNameUnknown;
-        return ASAGIRI_RESULT_UNSUPPORTED;
-    }
-    if (!entry->acquired) {
-        reason = kTargetNotAcquired;
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    if (entry->acquired_image != target->image) {
-        reason = kTargetImageMismatch;
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    if (entry->image == entry->acquired_image) {
-        entry->layout = target->layout;
-        ImageCacheEntry* cached = find_image_cache_by_image_locked(instance, to_vulkan_handle<VkImage>(entry->image));
-        if (cached != nullptr) { cached->layout = static_cast<VkImageLayout>(target->layout); }
-    }
-    entry->acquired = false;
-    entry->acquired_image = 0;
-    reason = nullptr;
-    return ASAGIRI_RESULT_OK;
-}
-
-struct LayoutBarrierRecord {
-    std::string name;
-    asagiri_vulkan_handle image = 0;
-    VkImageMemoryBarrier barrier{};
-};
-
-void apply_target_layouts(asagiri* instance, const Snapshot& snapshot, VkCommandBuffer buffer) {
-    if (snapshot.targets.empty() || buffer == VK_NULL_HANDLE) { return; }
-    std::vector<LayoutBarrierRecord> records;
-    {
-        std::lock_guard<std::mutex> lock(instance->target_mutex);
-        for (const TargetSnapshot& target : snapshot.targets) {
-            TargetEntry* entry = find_target_entry(instance->target_table, target.name.c_str());
-            if (entry == nullptr || entry->image == 0) { continue; }
-            const VkImage image = to_vulkan_handle<VkImage>(entry->image);
-            ImageCacheEntry* cached = find_image_cache_by_image_locked(instance, image);
-            LayoutBarrierRecord record;
-            record.name = target.name;
-            record.image = entry->image;
-            record.barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-            record.barrier.srcAccessMask = kLayoutBarrierAccess;
-            record.barrier.dstAccessMask = kLayoutBarrierAccess;
-            record.barrier.oldLayout = static_cast<VkImageLayout>(entry->layout);
-            record.barrier.newLayout = static_cast<VkImageLayout>(target.exit_layout);
-            record.barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            record.barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            record.barrier.image = image;
-            record.barrier.subresourceRange.aspectMask =
-                cached != nullptr ? target_image_aspect_mask(cached->format) : VK_IMAGE_ASPECT_COLOR_BIT;
-            record.barrier.subresourceRange.baseMipLevel = 0;
-            record.barrier.subresourceRange.levelCount = 1;
-            record.barrier.subresourceRange.baseArrayLayer = 0;
-            record.barrier.subresourceRange.layerCount = 1;
-            records.push_back(record);
+        if (!check(vk.resetCommandPool(device, slot.pool, 0), "asagiri thread: vkResetCommandPool failed")) {
+            return false;
         }
-    }
-    if (records.empty()) { return; }
-    std::vector<VkImageMemoryBarrier> barriers;
-    barriers.reserve(records.size());
-    for (const LayoutBarrierRecord& record : records) { barriers.push_back(record.barrier); }
-    instance->loader.cmdPipelineBarrier(buffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                        0, 0, nullptr, 0, nullptr, static_cast<uint32_t>(barriers.size()),
-                                        barriers.data());
-    std::lock_guard<std::mutex> lock(instance->target_mutex);
-    for (const LayoutBarrierRecord& record : records) {
-        TargetEntry* entry = find_target_entry(instance->target_table, record.name.c_str());
-        if (entry == nullptr || entry->image != record.image) { continue; }
-        entry->layout = static_cast<uint32_t>(record.barrier.newLayout);
-        ImageCacheEntry* cached = find_image_cache_by_image_locked(instance, record.barrier.image);
-        if (cached != nullptr) { cached->layout = record.barrier.newLayout; }
-    }
-}
-
-bool token_completed(asagiri* instance, uint64_t token) {
-    std::lock_guard<std::mutex> lock(instance->completion_mutex);
-    return std::find(instance->completed_tokens.begin(), instance->completed_tokens.end(), token) !=
-           instance->completed_tokens.end();
-}
-
-bool image_is_acquired_locked(asagiri* instance, VkImage image) {
-    const asagiri_vulkan_handle handle = from_vulkan_handle(image);
-    for (const TargetEntry& entry : instance->target_table) {
-        if (entry.acquired && entry.acquired_image == handle) { return true; }
-    }
-    return false;
-}
-
-void prune_completed_tokens_locked(asagiri* instance) {
-    const uint64_t newest = instance->newest_submitted_token.load(std::memory_order_acquire);
-    std::lock_guard<std::mutex> lock(instance->completion_mutex);
-    std::vector<uint64_t>& tokens = instance->completed_tokens;
-    tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [instance, newest](uint64_t token) {
-                     if (token == newest) { return false; }
-                     for (const RetiredImage& retired : instance->retired_images) {
-                         if (retired.retire_after_token == token) { return false; }
-                     }
-                     return true;
-                 }),
-                 tokens.end());
-}
-
-void free_retired_images(asagiri* instance) {
-    std::vector<RetiredImage> to_destroy;
-    {
-        std::lock_guard<std::mutex> lock(instance->target_mutex);
-        std::vector<RetiredImage>& retired = instance->retired_images;
-        for (size_t i = 0; i < retired.size();) {
-            const RetiredImage& candidate = retired[i];
-            const bool done = candidate.retire_after_token == 0 ||
-                              token_completed(instance, candidate.retire_after_token);
-            if (!done || image_is_acquired_locked(instance, candidate.image)) {
-                ++i;
-                continue;
-            }
-            const asagiri_vulkan_handle handle = from_vulkan_handle(candidate.image);
-            for (TargetEntry& entry : instance->target_table) {
-                const bool acquired_this_image = entry.acquired && entry.acquired_image == handle;
-                if (entry.image == handle && !acquired_this_image) {
-                    entry.image = 0;
-                    entry.semaphore = 0;
-                    entry.layout = VK_IMAGE_LAYOUT_UNDEFINED;
-                }
-            }
-            try {
-                to_destroy.push_back(candidate);
-            } catch (const std::bad_alloc&) {
-                ++i;
-                continue;
-            }
-            retired.erase(retired.begin() + static_cast<std::vector<RetiredImage>::difference_type>(i));
+        bool invalidated;
+        if (!slot.descriptors.reset(vk, device, instance->backend.resource_destroy_gen(), &invalidated)) {
+            batch.error = "vkResetDescriptorPool failed";
+            return false;
         }
-        prune_completed_tokens_locked(instance);
+        // A state-only submission can skip Backend::begin. Keep the invalidation pending.
+        slot.stage_sets.pending_reset |= invalidated;
     }
-    for (const RetiredImage& retired : to_destroy) {
-        target_image_destroy(instance->loader, instance->device, retired.image, retired.memory);
+    snapshot.slot_id = id;
+    slot.stage_sets.slot_bit = 1u << id;
+    batch.slot_stage_sets = &slot.stage_sets;
+    batch.arena = &slot.descriptors;
+    slot.scratch.reset();
+    batch.scratch = &slot.scratch;
+    const auto cb = slot.primary;
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (!check(vk.beginCommandBuffer(cb, &begin), "asagiri thread: vkBeginCommandBuffer failed")) { return false; }
+    if (batch.resources() && !backend.begin(batch, cb, batch.error)) { return false; }
+    const asagiri_op::DecodedListRange all{0, uint32_t(snapshot.stream.ops.size())};
+    if (!backend.record(batch, cb, batch.initial, snapshot.stream, all, batch.error) ||
+        !backend.preserve_feedback(batch, cb, batch.error) ||
+        (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
+    for (const auto& target : snapshot.targets) {
+        if (!target.texture.address) { backend.transition_target(batch, cb, target.name, target.exit_layout); }
     }
-}
-
-void retire_removed_texture(asagiri* instance, uint64_t address, uint64_t generation) {
-    std::lock_guard<std::mutex> lock(instance->target_mutex);
-    std::vector<ImageCacheEntry>& cache = instance->image_cache;
-    for (size_t i = 0; i < cache.size();) {
-        ImageCacheEntry& entry = cache[i];
-        const bool match =
-            (entry.object_address == address && entry.object_generation == static_cast<uint32_t>(generation)) ||
-            (entry.texture_address == address && entry.texture_generation == static_cast<uint32_t>(generation));
-        if (!match) {
-            ++i;
-            continue;
-        }
-        push_retired_image_locked(instance, entry.image, entry.memory);
-        const asagiri_vulkan_handle handle = from_vulkan_handle(entry.image);
-        for (TargetEntry& target : instance->target_table) {
-            const bool acquired_this_image = target.acquired && target.acquired_image == handle;
-            if (target.image == handle && !acquired_this_image) {
-                target.image = 0;
-                target.semaphore = 0;
-                target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!check(vk.endCommandBuffer(cb), "asagiri thread: vkEndCommandBuffer failed")) { return false; }
+    if (!snapshot.writes.empty()) {
+        asagiri_res::Buffer last_owner;
+        for (auto& w : snapshot.writes) {
+            if (!last_owner || w.address < last_owner->start || w.address + w.length > last_owner->end) {
+                last_owner = backend.buffers.resolve({w.address, w.length});
+                if (!last_owner) { batch.error = "missing output buffer"; return false; }
             }
+            w.device_buffer = from_vulkan_handle(last_owner->buffer);
+            w.device_offset = w.address - last_owner->start;
+            w.owner = last_owner;
         }
-        cache.erase(cache.begin() + static_cast<std::vector<ImageCacheEntry>::difference_type>(i));
+        std::lock_guard lock(instance->range_mutex);
+        for (const auto& w : snapshot.writes) { instance->range_table.patch_device_binding(w); }
     }
+    instance->free_slots &= ~(1u << id);
+    snapshot.command_buffer = from_vulkan_handle(cb);
+    return true;
 }
 
 void asagiri_thread_main(asagiri* instance) {
@@ -1456,34 +1130,69 @@ void asagiri_thread_main(asagiri* instance) {
         {
             std::unique_lock<std::mutex> lock(instance->submit_mutex);
             instance->submit_cv.wait(lock, [instance] {
-                return instance->stop.load(std::memory_order_acquire) || !instance->submit_queue.empty();
+                return instance->closing.load(std::memory_order_acquire) || !instance->submit_ring.empty();
             });
-            if (instance->submit_queue.empty()) { return; }
-            snapshot = instance->submit_queue.pop();
+            if (instance->submit_ring.empty()) { return; }
+            snapshot = std::move(instance->submit_ring.front());
+            instance->submit_ring.pop_front();
         }
         instance->submit_cv.notify_all();
-        free_retired_command_buffers(instance);
-        free_retired_images(instance);
-        record_snapshot(instance, snapshot);
-        const asagiri_vulkan_handle* handles =
-            snapshot.command_buffers.empty() ? nullptr : snapshot.command_buffers.data();
-        instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token, handles,
-                                                  static_cast<uint32_t>(snapshot.command_buffers.size()));
+        auto& batch = *snapshot.batch;
+        bool recorded = false;
+        if (!instance->sticky_device_error.load(std::memory_order_acquire)) {
+            try {
+                ProfileTimer timer(instance->profile.get(), &Profile::record);
+                recorded = record_snapshot(instance, snapshot);
+            } catch (const std::bad_alloc&) {
+                log_vulkan_error(instance, "asagiri thread: recording failed", VK_ERROR_OUT_OF_HOST_MEMORY);
+            }
+            if (batch.resources()) { instance->backend.finish(batch, recorded); }
+            if (!recorded && snapshot.slot_id != kNoSlot) {
+                // The failed recording never reached the GPU. Discard it here.
+                auto& slot = instance->slots[snapshot.slot_id];
+                instance->loader.resetCommandPool(instance->device, slot.pool, 0);
+                slot.descriptors.reset(instance->loader, instance->device, instance->backend.resource_destroy_gen());
+                slot.stage_sets.reset(0, 0, 0);
+                snapshot.slot_id = kNoSlot;
+            }
+            if (!recorded && !batch.error.empty()) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, batch.error.c_str());
+            }
+        }
+        auto& stream = snapshot.stream;
+        const auto bytes = stream.ops.capacity() * sizeof(asagiri_op::CompactOp) +
+                           stream.binds.capacity() * sizeof(asagiri_op::CompactBufferBind) +
+                           stream.arena.capacity() * sizeof(uint64_t) +
+                           stream.lists.capacity() * sizeof(asagiri_op::DecodedListRange);
+        stream.clear();
+        if (bytes <= 16 * 1024 * 1024) {
+            std::lock_guard lock(instance->stream_pool_mutex);
+            if (instance->pooled < kSnapshotQueueBound) {
+                instance->stream_pool[instance->pooled++] = std::move(stream);
+            }
+        }
+        if (recorded) {
+            instance->backend.refresh_targets(batch);
+            for (const auto& target : snapshot.targets) {
+                if (!target.texture.address) { instance->backend.apply_target_layout(target.name, target.exit_layout); }
+            }
+            if (snapshot.command_buffer) { instance->backend.publish(batch); }
+        }
+        // An empty handoff still signals the engine fence on a recording failure.
+        instance->callbacks.command_buffers_ready(instance->user_data, snapshot.sync_token,
+            snapshot.command_buffer ? &snapshot.command_buffer : nullptr, snapshot.command_buffer ? 1 : 0);
         {
-            std::lock_guard<std::mutex> lock(instance->record_mutex);
-            instance->record_queue.push_back(std::move(snapshot));
+            std::lock_guard lock(instance->range_mutex);
+            if (!recorded) { instance->sticky_device_error.store(true, std::memory_order_release); }
+            instance->recorded_serial = batch.plan.serial;
+            instance->record_done_cv.notify_all();
+        }
+        {
+            std::lock_guard lock(instance->record_mutex);
+            instance->record_ring.push_back_noexcept(std::move(snapshot));
         }
         instance->record_cv.notify_one();
     }
-}
-
-bool token_present(const std::vector<uint64_t>& tokens, uint64_t token) {
-    return std::find(tokens.begin(), tokens.end(), token) != tokens.end();
-}
-
-void erase_token(std::vector<uint64_t>& tokens, uint64_t token) {
-    const auto it = std::find(tokens.begin(), tokens.end(), token);
-    if (it != tokens.end()) { tokens.erase(it); }
 }
 
 void completion_thread_main(asagiri* instance) {
@@ -1492,52 +1201,46 @@ void completion_thread_main(asagiri* instance) {
         {
             std::unique_lock<std::mutex> lock(instance->record_mutex);
             instance->record_cv.wait(lock, [instance] {
-                return instance->stop.load(std::memory_order_acquire) || !instance->record_queue.empty();
+                return instance->closing.load(std::memory_order_acquire) || !instance->record_ring.empty();
             });
-            if (instance->record_queue.empty()) { return; }
-            snapshot = std::move(instance->record_queue.front());
-            instance->record_queue.pop_front();
+            if (instance->record_ring.empty()) { return; }
+            snapshot = std::move(instance->record_ring.front());
+            instance->record_ring.pop_front();
         }
         const VkFence fence = to_vulkan_handle<VkFence>(snapshot.completion_fence);
         const VkResult wait_result = instance->loader.waitForFences(instance->device, 1, &fence, VK_TRUE, UINT64_MAX);
-        const bool wait_failed = wait_result != VK_SUCCESS;
-        if (wait_failed) {
+        if (wait_result != VK_SUCCESS) {
             log_vulkan_error(instance, "completion thread: vkWaitForFences failed", wait_result);
         }
-        bool failed_recorded = !wait_failed;
         {
-            std::lock_guard<std::mutex> lock(instance->completion_mutex);
-            if (wait_failed) {
-                try {
-                    instance->failed_tokens.push_back(snapshot.sync_token);
-                    failed_recorded = true;
-                } catch (const std::bad_alloc&) {
-                    failed_recorded = false;
-                }
-            }
-            erase_token(instance->in_flight_tokens, snapshot.sync_token);
+            // submission_done lets the engine immediately reset or destroy this fence.
+            std::unique_lock<std::mutex> lock(instance->range_mutex);
+            instance->range_table.clear_writer_fence(snapshot.sync_token, snapshot.batch->plan.serial);
+            instance->range_fence_cv.wait(lock, [instance] { return instance->range_fence_waiters == 0; });
         }
-        if (!failed_recorded && instance->callbacks.log != nullptr) {
-            instance->callbacks.log(instance->user_data, ASAGIRI_LOG_ERROR, kCompletionRecordError);
-        }
-        instance->completion_cv.notify_all();
+        instance->backend.staging.reclaim(snapshot.batch->plan.serial, wait_result == VK_SUCCESS);
         instance->callbacks.submission_done(instance->user_data, snapshot.sync_token);
-        {
-            std::lock_guard<std::mutex> lock(instance->completion_mutex);
-            try {
-                instance->completed_tokens.push_back(snapshot.sync_token);
-            } catch (const std::bad_alloc&) {
-            }
+        const bool pooled = snapshot.slot_id != kNoSlot;
+        // An unconfirmed command buffer must keep every resource it references.
+        if (pooled && wait_result != VK_SUCCESS) {
+            instance->slots[snapshot.slot_id].abandoned = std::move(snapshot.batch);
+        }
+        if (wait_result == VK_SUCCESS) { instance->release_batch(std::move(snapshot.batch)); }
+        else { snapshot.batch.reset(); }
+        if (pooled && wait_result == VK_SUCCESS) {
+            std::lock_guard lock(instance->retire_mutex);
+            instance->retire_slots |= 1u << snapshot.slot_id;
+        }
+        // A frame callback can release the next producer immediately. Make the
+        // completed slot visible first, even if the callback wakes another core.
+        if (instance->profile) {
+            instance->profile->complete(snapshot.is_frame_last == 1, Profile::Clock::now(),
+                                        instance->callbacks.log, instance->user_data);
         }
         if (snapshot.is_frame_last == 1) { instance->callbacks.frame_done(instance->user_data, snapshot.frame_number); }
-        if (!snapshot.command_buffers.empty()) {
-            std::lock_guard<std::mutex> lock(instance->retire_mutex);
-            for (asagiri_vulkan_handle handle : snapshot.command_buffers) {
-                instance->retire_queue.push_back(to_vulkan_handle<VkCommandBuffer>(handle));
-            }
-        }
         {
-            std::lock_guard<std::mutex> lock(instance->submit_mutex);
+            std::lock_guard lock(instance->submit_mutex);
+            if (pooled && wait_result != VK_SUCCESS) { ++instance->abandoned_slots; }
             --instance->in_flight;
         }
         instance->submit_cv.notify_all();
@@ -1546,13 +1249,9 @@ void completion_thread_main(asagiri* instance) {
 
 } // namespace
 
-// Internal validation entry points used by the host tests until submission_submit decodes objects.
+// Internal validation and cache access for host tests.
 extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object) {
     return validate_object_event(object);
-}
-
-extern "C" const char* asagiri_validate_object_desc(const asagiri_object_desc* desc) {
-    return validate_object_desc(desc);
 }
 
 extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_t layout_size) {
@@ -1561,48 +1260,58 @@ extern "C" const char* asagiri_validate_binding_layout(const void* layout, size_
 
 extern "C" const char* asagiri_validate_range(const asagiri_range* range) { return validate_range(range); }
 
-extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const char* name,
-                                                       asagiri_vulkan_handle image,
-                                                       asagiri_vulkan_handle semaphore, uint32_t layout,
-                                                       uint32_t width, uint32_t height) {
-    if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
-    if (name == nullptr) {
-        log_target_error(instance, kTargetRegisterCall, kTargetNameNull, nullptr, ASAGIRI_LOG_ERROR);
-        return ASAGIRI_RESULT_INVALID_ARGUMENT;
-    }
-    try {
-        std::lock_guard<std::mutex> lock(instance->target_mutex);
-        TargetEntry* entry = find_target_entry(instance->target_table, name);
-        if (entry == nullptr) {
-            TargetEntry created;
-            created.name = name;
-            instance->target_table.push_back(std::move(created));
-            entry = &instance->target_table.back();
-        }
-        entry->image = image;
-        entry->semaphore = semaphore;
-        entry->layout = layout;
-        entry->width = width;
-        entry->height = height;
-        entry->acquired = false;
-        entry->acquired_image = 0;
-    } catch (const std::bad_alloc&) {
-        log_target_error(instance, kTargetRegisterCall, kTargetOutOfMemory, name, ASAGIRI_LOG_ERROR);
-        return ASAGIRI_RESULT_OUT_OF_MEMORY;
-    }
-    return ASAGIRI_RESULT_OK;
+#ifdef ASAGIRI_TEST_PUBLICATION
+// submission_done precedes slot retirement. Tests that count warm allocations need the latter.
+void asagiri_test_wait_retired(asagiri* instance) {
+    std::unique_lock lock(instance->submit_mutex);
+    instance->submit_cv.wait(lock, [instance] { return instance->in_flight == 0; });
 }
 
-// Internal range table entry points used by host tests until submission_submit marks GPU-written ranges.
+const void* asagiri_test_pooled_batch(asagiri* instance) {
+    std::lock_guard lock(instance->batch_pool_mutex);
+    if (instance->pooled_batches != 1) { return nullptr; }
+    const auto& batch = instance->batch_pool[0];
+    if (batch->plan.serial || !batch->images.empty() || !batch->samplers.empty() ||
+        !batch->work.empty() || batch->prep_cache.fb_valid || batch->arena) { return nullptr; }
+    return batch.get();
+}
+
+const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return instance->profile.get(); }
+
+const asagiri_res::Backend& asagiri_test_backend(asagiri* instance) { return instance->backend; }
+
+const asagiri_res::SlotStageSetCache& asagiri_test_stage_sets(asagiri* instance, unsigned id) {
+    return instance->slots.at(id).stage_sets;
+}
+
+asagiri_res::BufferCache& asagiri_test_buffers(asagiri* instance) { return instance->backend.buffers; }
+
+bool asagiri_test_has_reader(asagiri* instance) {
+    std::lock_guard lock(instance->range_mutex);
+    return instance->readers != 0 || (instance->mapping_readers.load() & ~kMappingsClosed);
+}
+#endif
+
+VulkanLoader& asagiri_test_loader(asagiri* instance) { return instance->loader; }
+
+VkViewport asagiri_test_viewport(asagiri* instance) {
+    return asagiri_vk::upper_left_viewport(instance->backend.queue.state.viewports[0]);
+}
+
+asagiri_objects::Cache& asagiri_test_object_cache(asagiri* instance) { return instance->objects; }
+
+// Internal range table entry points used by host tests.
 extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance, uint64_t address, uint64_t length,
                                                              uint64_t writer_sync_token,
+                                                             asagiri_vulkan_handle writer_fence,
                                                              asagiri_vulkan_handle device_buffer,
                                                              uint64_t device_offset) {
     if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     if (length == 0 || address > UINT64_MAX - length) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     try {
         std::lock_guard<std::mutex> lock(instance->range_mutex);
-        instance->range_table.mark_gpu_written(address, length, writer_sync_token, device_buffer, device_offset);
+        instance->range_table.mark_gpu_written(address, length, writer_sync_token, writer_fence, device_buffer,
+                                               device_offset);
     } catch (const std::bad_alloc&) {
         return ASAGIRI_RESULT_OUT_OF_MEMORY;
     }
@@ -1612,23 +1321,30 @@ extern "C" asagiri_result asagiri_test_range_mark_gpu_written(asagiri* instance,
 extern "C" size_t asagiri_test_range_count(asagiri* instance) {
     if (instance == nullptr) { return 0; }
     std::lock_guard<std::mutex> lock(instance->range_mutex);
-    return instance->range_table.entries().size();
+    try { return instance->range_table.entries().size(); }
+    catch (const std::bad_alloc&) { return 0; }
 }
 
 extern "C" bool asagiri_test_range_get(asagiri* instance, size_t index, uint64_t* start, uint64_t* end,
                                        uint32_t* state, uint64_t* writer_sync_token,
-                                       asagiri_vulkan_handle* device_buffer, uint64_t* device_offset) {
+                                       asagiri_vulkan_handle* writer_fence, asagiri_vulkan_handle* device_buffer,
+                                       uint64_t* device_offset) {
     if (instance == nullptr || start == nullptr || end == nullptr || state == nullptr ||
-        writer_sync_token == nullptr || device_buffer == nullptr || device_offset == nullptr) {
+        writer_sync_token == nullptr || writer_fence == nullptr || device_buffer == nullptr ||
+        device_offset == nullptr) {
         return false;
     }
     std::lock_guard<std::mutex> lock(instance->range_mutex);
-    if (index >= instance->range_table.entries().size()) { return false; }
-    const RangeEntry& entry = instance->range_table.entries()[index];
+    std::span<const RangeEntry> entries;
+    try { entries = instance->range_table.entries(); }
+    catch (const std::bad_alloc&) { return false; }
+    if (index >= entries.size()) { return false; }
+    const auto& entry = entries[index];
     *start = entry.start;
     *end = entry.end;
     *state = static_cast<uint32_t>(entry.state);
     *writer_sync_token = entry.writer_sync_token;
+    *writer_fence = entry.writer_fence;
     *device_buffer = entry.device_buffer;
     *device_offset = entry.device_offset;
     return true;
@@ -1643,8 +1359,8 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (!callbacks_ok || info->callbacks.memory_find == nullptr ||
-        info->callbacks.memory_find_run == nullptr || info->callbacks.object_find == nullptr ||
+    if (!callbacks_ok || info->callbacks.memory_find == nullptr || !info->callbacks.memory_find_run ||
+        info->callbacks.object_find == nullptr ||
         info->callbacks.shader_get == nullptr || info->callbacks.submission_done == nullptr ||
         info->callbacks.frame_done == nullptr || info->callbacks.effect_point == nullptr ||
         info->callbacks.log == nullptr || info->callbacks.command_buffers_ready == nullptr ||
@@ -1652,7 +1368,7 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         log_refusal(&info->callbacks, info->user_data, callbacks_ok, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
-    if (info->host_memory_coherent > 1u) {
+    if (info->host_memory_type_index >= VK_MAX_MEMORY_TYPES || info->host_memory_coherent > 1u) {
         log_refusal(&info->callbacks, info->user_data, true, kCreateInvalidArgument);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
@@ -1671,7 +1387,6 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     instance->device = to_vulkan_handle<VkDevice>(info->device);
     instance->queue_family_index = info->queue_family_index;
     instance->host_memory_type_index = info->host_memory_type_index;
-    instance->device_memory_type_index = info->device_memory_type_index;
     instance->host_memory_coherent = info->host_memory_coherent != 0;
 
     std::string error;
@@ -1682,26 +1397,18 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         return ASAGIRI_RESULT_UNSUPPORTED;
     }
 
-    VkCommandPoolCreateInfo pool_info{};
-    pool_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_info.queueFamilyIndex = info->queue_family_index;
-    const VkResult pool_result =
-        instance->loader.createCommandPool(instance->device, &pool_info, nullptr, &instance->command_pool);
-    if (pool_result != VK_SUCCESS) {
-        char message[160];
-        std::snprintf(message, sizeof(message), "asagiri_create: vkCreateCommandPool failed (VkResult %d)",
-                      static_cast<int>(pool_result));
-        log_refusal(&instance->callbacks, instance->user_data, true, message);
+    try {
+        if (Profile::enabled_from_env()) { instance->profile = std::make_unique<Profile>(); }
+        instance->backend.init(instance->device, instance->loader, *info, instance->objects);
+    } catch (const std::bad_alloc&) {
         delete instance;
-        return ASAGIRI_RESULT_UNSUPPORTED;
+        return ASAGIRI_RESULT_OUT_OF_MEMORY;
     }
-
     try {
         instance->asagiri_thread = std::thread(asagiri_thread_main, instance);
         instance->completion_thread = std::thread(completion_thread_main, instance);
     } catch (const std::system_error&) {
-        instance->stop.store(true, std::memory_order_release);
-        instance->completion_cv.notify_all();
+        instance->closing.store(true, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(instance->submit_mutex);
             instance->submit_cv.notify_all();
@@ -1712,7 +1419,6 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         }
         if (instance->asagiri_thread.joinable()) { instance->asagiri_thread.join(); }
         if (instance->completion_thread.joinable()) { instance->completion_thread.join(); }
-        instance->loader.destroyCommandPool(instance->device, instance->command_pool, nullptr);
         log_refusal(&instance->callbacks, instance->user_data, true, kCreateThreadFailed);
         delete instance;
         return ASAGIRI_RESULT_OUT_OF_MEMORY;
@@ -1725,11 +1431,20 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
 extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
     if (instance == nullptr) { return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     {
+        std::unique_lock lock(instance->range_mutex);
+        instance->mapping_readers.fetch_or(kMappingsClosed, std::memory_order_acq_rel);
+        instance->range_fence_cv.wait(lock, [&] {
+            return instance->mapping_readers.load(std::memory_order_acquire) == kMappingsClosed;
+        });
+        instance->stop.store(true, std::memory_order_release);
+        instance->record_done_cv.notify_all();
+        instance->range_fence_cv.wait(lock, [&] { return instance->readers == 0; });
+    }
+    {
         std::unique_lock<std::mutex> lock(instance->submit_mutex);
         instance->submit_cv.wait(lock, [instance] { return instance->in_flight == 0; });
-        instance->stop.store(true, std::memory_order_release);
+        instance->closing.store(true, std::memory_order_release);
         instance->submit_cv.notify_all();
-        instance->completion_cv.notify_all();
     }
     {
         std::lock_guard<std::mutex> lock(instance->record_mutex);
@@ -1737,31 +1452,6 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
     }
     if (instance->asagiri_thread.joinable()) { instance->asagiri_thread.join(); }
     if (instance->completion_thread.joinable()) { instance->completion_thread.join(); }
-    {
-        std::vector<std::string> acquired_names;
-        std::vector<ImageCacheEntry> cached_images;
-        std::vector<RetiredImage> retired_list;
-        {
-            std::lock_guard<std::mutex> lock(instance->target_mutex);
-            for (const TargetEntry& entry : instance->target_table) {
-                if (entry.acquired) { acquired_names.push_back(entry.name); }
-            }
-            cached_images.swap(instance->image_cache);
-            retired_list.swap(instance->retired_images);
-        }
-        for (const std::string& name : acquired_names) {
-            if (instance->callbacks.log == nullptr) { break; }
-            char message[kTargetLogSize];
-            std::snprintf(message, sizeof(message), "%s: %s", kDestroyTargetAcquired, name.c_str());
-            instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, message);
-        }
-        for (const ImageCacheEntry& entry : cached_images) {
-            target_image_destroy(instance->loader, instance->device, entry.image, entry.memory);
-        }
-        for (const RetiredImage& retired : retired_list) {
-            target_image_destroy(instance->loader, instance->device, retired.image, retired.memory);
-        }
-    }
     destroy_staging_resources(instance, instance->staging_buf, instance->staging_mem, instance->staging_ptr);
     instance->staging_buf = VK_NULL_HANDLE;
     instance->staging_mem = VK_NULL_HANDLE;
@@ -1779,10 +1469,13 @@ extern "C" asagiri_result asagiri_destroy(asagiri* instance) {
         instance->loader.destroyCommandPool(instance->device, instance->readback_pool, nullptr);
         instance->readback_pool = VK_NULL_HANDLE;
     }
-    if (instance->command_pool != VK_NULL_HANDLE) {
-        instance->loader.destroyCommandPool(instance->device, instance->command_pool, nullptr);
-        instance->command_pool = VK_NULL_HANDLE;
+    for (auto& slot : instance->slots) {
+        if (slot.pool) { instance->loader.destroyCommandPool(instance->device, slot.pool, nullptr); }
+        slot.descriptors.destroy(instance->loader, instance->device);
+        slot.stage_sets.reset(0, 0, 0);
+        slot.abandoned.reset();
     }
+    instance->backend.warn_acquired();
     delete instance;
     return ASAGIRI_RESULT_OK;
 }
@@ -1792,51 +1485,137 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
     if (instance == nullptr) {
         return reject_submission(nullptr, kSubmissionInstanceNull, out_reason, ASAGIRI_RESULT_INVALID_ARGUMENT);
     }
+    if (out_reason) { *out_reason = nullptr; }
     const char* reason = validate_submission(submission);
     if (reason != nullptr) { return reject_submission(instance, reason, out_reason, ASAGIRI_RESULT_INVALID_ARGUMENT); }
-    Snapshot snapshot;
-    std::vector<WriteRange> ranges;
-    std::vector<std::vector<TargetBindingSnapshot>> target_bindings;
-    bool token_inserted = false;
+    auto& backend = instance->backend;
+    if (instance->sticky_device_error.load(std::memory_order_acquire)) {
+        return refuse(instance, "asagiri recording failed", out_reason);
+    }
+    const auto serial = ++backend.serial;
+    struct Rollback {
+        asagiri_res::Backend& backend;
+        uint64_t serial;
+        Profile* profile;
+        asagiri_res::BufferPlan& plan;
+        ~Rollback() {
+            if (!serial) { return; }
+            backend.buffers.rollback_padded_ubos(plan);
+            backend.rollback_textures(profile);
+            backend.staging.discard_submission(serial);
+        }
+    };
     try {
-        const asagiri_result collect_result =
-            collect_submission_writes(instance, *submission, ranges, target_bindings, out_reason);
-        if (collect_result != ASAGIRI_RESULT_OK) { return collect_result; }
-        snapshot = copy_submission(*submission);
-        for (size_t i = 0; i < snapshot.command_lists.size() && i < target_bindings.size(); ++i) {
-            snapshot.command_lists[i].target_bindings = std::move(target_bindings[i]);
+        Snapshot snapshot;
+        auto batch = snapshot.batch = instance->take_batch();
+        Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
+        copy_host_overrides(*submission, batch->host_overrides);
+        batch->plan.profile = instance->profile.get();
+        batch->plan.serial = serial;
+        batch->plan.sync_token = submission->sync_token;
+        auto& candidate = instance->queue_candidate;
+        candidate = backend.queue;
+        {
+            std::lock_guard lock(instance->range_mutex);
+            batch->plan.owned.copy_gpu_written(instance->range_table);
+            // Event ADD needs the original writer, which the coverage union deliberately drops.
+            const auto& entries = instance->range_table.raw_entries();
+            std::erase_if(candidate.counters.events, [&](const auto& event) {
+                const auto address = event.first;
+                auto it = std::lower_bound(entries.begin(), entries.end(), address,
+                                           [](const RangeEntry& e, uint64_t at) { return e.end <= at; });
+                return it == entries.end() || it->start != address || it->inline_len != 4 || it->inline_clean_mask ||
+                       it->writer_sync_token != event.second.serial ||
+                       std::memcmp(it->inline_data.data(), &event.second.value, 4);
+            });
+        }
+        backend.drain_invalidations(*batch);
+        struct PrepareDigestGuard {
+            asagiri_res::BufferCache& buffers;
+            bool active = true;
+            explicit PrepareDigestGuard(asagiri_res::BufferCache& cache) : buffers(cache) { buffers.begin_prepare(); }
+            ~PrepareDigestGuard() { if (active) { buffers.end_prepare(); } }
+        } guard(backend.buffers);
+        batch->initial = candidate.state;
+        batch->plan.defer_subpages = true;
+        const auto result = prepare_submission(instance, *submission, snapshot, candidate, out_reason);
+        if (result != ASAGIRI_RESULT_OK) { return result; }
+        snapshot.writes.reserve(batch->plan.writes.size());
+        for (const auto& w : batch->plan.writes) {
+            const auto span = w.span;
+            snapshot.writes.push_back({span.address, span.size, snapshot.sync_token, snapshot.completion_fence,
+                                       0, 0, {}, serial, w.inline_len, w.inline_immediate, w.inline_data});
         }
         {
-            std::lock_guard<std::mutex> lock(instance->completion_mutex);
-            instance->in_flight_tokens.push_back(submission->sync_token);
-        }
-        token_inserted = true;
-        if (!ranges.empty()) {
-            std::lock_guard<std::mutex> lock(instance->range_mutex);
-            RangeTable updated = instance->range_table;
-            for (const WriteRange& range : ranges) {
-                updated.mark_gpu_written(range.address, range.length, submission->sync_token, 0, 0);
+            ProfileTimer flush_timer(instance->profile.get(), &Profile::submit_commit);
+            if (!backend.staging.flush_submission(serial, batch->error)) {
+                return reject_list(instance, 0, batch->error, out_reason);
             }
-            instance->range_table = std::move(updated);
         }
-        std::unique_lock<std::mutex> lock(instance->submit_mutex);
-        instance->submit_cv.wait(lock, [instance] { return !instance->submit_queue.full(); });
-        instance->submit_queue.push(std::move(snapshot));
-        ++instance->in_flight;
-        instance->newest_submitted_token.store(submission->sync_token, std::memory_order_release);
+        // The sole producer reserves capacity before exposing any pending writer.
+        {
+            ProfileTimer timer(instance->profile.get(), &Profile::submit_wait);
+            std::unique_lock lock(instance->submit_mutex);
+            instance->submit_cv.wait(lock, [instance] {
+                return instance->abandoned_slots == kSubmissionSlotCount ||
+                    (instance->submit_ring.size() < kSnapshotQueueBound &&
+                     instance->in_flight + instance->abandoned_slots < kSubmissionSlotCount);
+            });
+            if (instance->abandoned_slots == kSubmissionSlotCount ||
+                instance->sticky_device_error.load(std::memory_order_acquire)) {
+                lock.unlock();
+                return refuse(instance, "asagiri recording unavailable", out_reason);
+            }
+        }
+        ProfileTimer commit_timer(instance->profile.get(), &Profile::submit_commit);
+        // Whole input pages exclude earlier GPU owners. A concurrent guest
+        // invalidation either reaches the prepare log or dirties the new entry.
+        try {
+            backend.buffers.commit_clean_digests(batch->plan);
+        } catch (const std::bad_alloc&) {
+            // The digest table is optional. Discard any partial insertion.
+            backend.buffers.erase_digests(0, UINT64_MAX);
+        }
+        try {
+            std::lock_guard lock(instance->range_mutex);
+            if (!snapshot.writes.empty()) { instance->range_table.mark_gpu_written_batch(snapshot.writes); }
+            // No readback of an older writer can reseed between publication and erasure.
+            backend.buffers.commit_writes(batch->plan);
+            backend.buffers.commit_padded_ubos(batch->plan);
+            guard.active = false;
+        } catch (const std::bad_alloc&) {
+            // Range publication failed before changing the table. Uploads
+            // will be discarded, so their speculative digests must go too.
+            backend.buffers.erase_digests(0, UINT64_MAX);
+            throw;
+        }
+        if (instance->profile) {
+            batch->flush_profile_ticks();
+            instance->profile->uploads.fetch_add(batch->plan.uploads.size() + batch->plan.deferred_uploads.size(),
+                                                 std::memory_order_relaxed);
+            instance->profile->clean_skip_bytes.fetch_add(batch->plan.clean_skip_bytes, std::memory_order_relaxed);
+            instance->profile->clean_fast_bytes.fetch_add(batch->plan.clean_fast_bytes, std::memory_order_relaxed);
+            instance->profile->span_hits.fetch_add(batch->plan.span_hits, std::memory_order_relaxed);
+        }
+        // No allocation or refusal is possible after the range table commits.
+        {
+            std::lock_guard lock(instance->submit_mutex);
+            instance->submit_ring.push_back_noexcept(std::move(snapshot));
+            ++instance->in_flight;
+        }
+        instance->submit_cv.notify_all();
+        backend.commit_textures();
+        rollback.serial = 0;
+        backend.queue = std::move(candidate);
+        for (const auto& w : batch->plan.writes) {
+            const auto span = w.span;
+            instance->callbacks.range_gpu_written(instance->user_data, span.address, span.size);
+        }
+        instance->release_batch(std::move(batch));
+        return ASAGIRI_RESULT_OK;
     } catch (const std::bad_alloc&) {
-        if (token_inserted) {
-            std::lock_guard<std::mutex> lock(instance->completion_mutex);
-            erase_token(instance->in_flight_tokens, submission->sync_token);
-        }
-        instance->completion_cv.notify_all();
         return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
     }
-    instance->submit_cv.notify_all();
-    for (const WriteRange& range : ranges) {
-        instance->callbacks.range_gpu_written(instance->user_data, range.address, range.length);
-    }
-    return ASAGIRI_RESULT_OK;
 }
 
 extern "C" asagiri_result asagiri_object_changed(asagiri* instance, const asagiri_object_event* object) {
@@ -1844,104 +1623,75 @@ extern "C" asagiri_result asagiri_object_changed(asagiri* instance, const asagir
 }
 
 extern "C" asagiri_result asagiri_object_removed(asagiri* instance, const asagiri_object_event* object) {
-    const asagiri_result result = accept_object_event(instance, object, true, kObjectRemovedCall);
-    if (result == ASAGIRI_RESULT_OK && instance != nullptr && object != nullptr &&
-        object->kind == ASAGIRI_OBJECT_TEXTURE) {
-        try {
-            retire_removed_texture(instance, object->address, object->generation);
-        } catch (const std::bad_alloc&) {
-        }
-    }
-    return result;
+    return accept_object_event(instance, object, true, kObjectRemovedCall);
 }
 
 extern "C" asagiri_result asagiri_range_need_read(asagiri* instance, const asagiri_range* range) {
     asagiri_range copy{};
     const asagiri_result check = validate_range_call(instance, range, kRangeReadCall, &copy);
     if (check != ASAGIRI_RESULT_OK) { return check; }
-    std::vector<RangeEntry> written;
-    std::vector<uint64_t> tokens;
+    ReaderGuard reader{instance};
     try {
+        ReadSnapshot snapshot;
+        if (copy.length <= kRangeInlineMaxBytes) {
+            if (!reader.begin_mapping()) { return ASAGIRI_RESULT_UNSUPPORTED; }
+            auto* profile = instance->profile.get();
+            if (profile) { profile->rb_calls.fetch_add(1, std::memory_order_relaxed); }
+            uint64_t run = 0;
+            auto* host = static_cast<uint8_t*>(instance->callbacks.memory_find_run(
+                instance->user_data, copy.address, copy.length, &run));
+            if (host && run == copy.length) {
+                std::unique_lock lock(instance->range_mutex);
+                if (instance->stop.load(std::memory_order_acquire) ||
+                    instance->sticky_device_error.load(std::memory_order_acquire)) { return ASAGIRI_RESULT_UNSUPPORTED; }
+                const auto written = instance->range_table.query_gpu_written(copy.address, copy.length,
+                                                                              snapshot.local, snapshot.overflow);
+                if (written.empty()) { return ASAGIRI_RESULT_OK; }
+                if (std::all_of(written.begin(), written.end(), is_inline_immediate)) {
+                    ProfileTimer timer(profile, &Profile::rb_copy);
+                    uint64_t bytes = 0;
+                    for (const auto& entry : written) {
+                        std::memcpy(host + (entry.start - copy.address), entry.inline_data.data(), entry.inline_len);
+                        bytes += entry.inline_len;
+                    }
+                    instance->range_table.mark_read_back(written);
+                    if (profile) {
+                        profile->rb_entries.fetch_add(written.size(), std::memory_order_relaxed);
+                        profile->rb_bytes.fetch_add(bytes, std::memory_order_relaxed);
+                        profile->rb_inline.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // lock dies before snapshot, which in turn dies before reader.
+                    return ASAGIRI_RESULT_OK;
+                }
+                lock.unlock();
+                snapshot.clear();
+            }
+        }
+        const auto wait = wait_for_range_writers(instance, copy, snapshot, reader);
+        if (wait.vk != VK_SUCCESS) {
+            log_vulkan_error(instance, "asagiri_range_need_read: vkWaitForFences failed", wait.vk);
+        }
+        if (wait.result != ASAGIRI_RESULT_OK) { return wait.result; }
+        size_t completed = 0;
+        std::vector<PendingDigest> seeds;
+        const auto error = copy_entries_to_host(instance, snapshot, completed, seeds);
         {
-            std::lock_guard<std::mutex> lock(instance->range_mutex);
-            instance->range_table.query_gpu_written(copy.address, copy.length, written);
+            std::lock_guard lock(instance->range_mutex);
+            if (completed) {
+                if (error.result == ASAGIRI_RESULT_OK && !seeds.empty()) {
+                    instance->backend.buffers.seed_digests(seeds, instance->range_table);
+                }
+                instance->range_table.mark_read_back(snapshot.entries.first(completed));
+            }
+            // Destruction may reclaim the device as soon as the last reader leaves.
+            snapshot.clear();
+            if (error.result == ASAGIRI_RESULT_OK) { reader.leave_locked(); }
         }
-        for (const RangeEntry& entry : written) {
-            if (entry.writer_sync_token == 0) { continue; }
-            if (!token_present(tokens, entry.writer_sync_token)) { tokens.push_back(entry.writer_sync_token); }
-        }
+        if (error.result != ASAGIRI_RESULT_OK) { log_readback_error(instance, error); }
+        return error.result;
     } catch (const std::bad_alloc&) {
         return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
     }
-    if (!tokens.empty()) {
-        bool wait_failed = false;
-        {
-            std::unique_lock<std::mutex> lock(instance->completion_mutex);
-            instance->completion_cv.wait(lock, [instance, &tokens] {
-                if (instance->stop.load(std::memory_order_acquire)) { return true; }
-                for (uint64_t token : tokens) {
-                    if (token_present(instance->in_flight_tokens, token)) { return false; }
-                }
-                return true;
-            });
-            for (uint64_t token : tokens) {
-                if (token_present(instance->failed_tokens, token) ||
-                    token_present(instance->in_flight_tokens, token)) {
-                    wait_failed = true;
-                    break;
-                }
-            }
-        }
-        if (wait_failed) {
-            return reject_object_event(instance, kRangeReadCall, kRangeWaitFailed, ASAGIRI_RESULT_UNSUPPORTED);
-        }
-    }
-    std::vector<RangeEntry> read_back;
-    try {
-        read_back.reserve(written.size());
-        for (const RangeEntry& entry : written) {
-            const uint64_t length = entry.end - entry.start;
-            uint64_t offset = 0;
-            bool warned = false;
-            while (offset < length) {
-                const uint64_t remaining = length - offset;
-                uint64_t run_len = 0;
-                void* host = instance->callbacks.memory_find_run(instance->user_data, entry.start + offset,
-                                                                 remaining, &run_len);
-                if (host == nullptr || run_len == 0 || run_len > remaining) {
-                    if (!warned) {
-                        log_range_warning(instance, kRangeReadCall, kRangeRunNull, entry.start + offset, remaining);
-                        warned = true;
-                    }
-                    const uint64_t page_left = kRangePageBytes - ((entry.start + offset) % kRangePageBytes);
-                    offset = page_left <= remaining ? offset + page_left : length;
-                    continue;
-                }
-                RangeEntry run = entry;
-                run.start = entry.start + offset;
-                run.end = run.start + run_len;
-                run.device_offset = entry.device_buffer != 0 ? entry.device_offset + offset : 0;
-                if (run.device_buffer != 0) {
-                    const ReadbackError error = copy_entry_to_host(instance, run, host);
-                    if (error.result != ASAGIRI_RESULT_OK) {
-                        log_readback_error(instance, error);
-                        return error.result;
-                    }
-                }
-                read_back.push_back(run);
-                offset += run_len;
-            }
-        }
-        if (!read_back.empty()) {
-            std::lock_guard<std::mutex> lock(instance->range_mutex);
-            for (const RangeEntry& entry : read_back) {
-                instance->range_table.mark_read_back(entry.start, entry.end - entry.start, entry.writer_sync_token);
-            }
-        }
-    } catch (const std::bad_alloc&) {
-        return reject_object_event(instance, kRangeReadCall, kRangeOutOfMemory, ASAGIRI_RESULT_OUT_OF_MEMORY);
-    }
-    return ASAGIRI_RESULT_OK;
 }
 
 extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asagiri_range* range) {
@@ -1951,6 +1701,7 @@ extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asag
     const bool clear_all = copy.address == ASAGIRI_RANGE_ALL_ADDRESS && copy.length == ASAGIRI_RANGE_ALL_LENGTH;
     try {
         std::lock_guard<std::mutex> lock(instance->range_mutex);
+        instance->backend.invalidate({copy.address, copy.length});
         if (clear_all) {
             instance->range_table.clear();
         } else {
@@ -1963,19 +1714,31 @@ extern "C" asagiri_result asagiri_range_need_write(asagiri* instance, const asag
 }
 
 extern "C" asagiri_result asagiri_target_acquire(asagiri* instance, asagiri_target* target) {
-    const asagiri_result check = validate_target_call(instance, target, kTargetAcquireCall);
-    if (check != ASAGIRI_RESULT_OK) { return check; }
+    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target)) || !target->name) {
+        return reject_submission(instance, "invalid target acquire", nullptr, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
     const char* reason = nullptr;
-    const asagiri_result result = acquire_target_entry(instance, target, reason);
-    if (reason != nullptr) { log_target_error(instance, kTargetAcquireCall, reason, target->name, ASAGIRI_LOG_ERROR); }
-    return result;
+    const auto result = instance->backend.acquire(*target, reason);
+    return reason ? reject_submission(instance, reason, nullptr, result) : result;
 }
 
 extern "C" asagiri_result asagiri_target_release(asagiri* instance, const asagiri_target* target) {
-    const asagiri_result check = validate_target_call(instance, target, kTargetReleaseCall);
-    if (check != ASAGIRI_RESULT_OK) { return check; }
+    if (!instance || !target || !header_ok(target->size, target->version, sizeof(*target)) || !target->name) {
+        return reject_submission(instance, "invalid target release", nullptr, ASAGIRI_RESULT_INVALID_ARGUMENT);
+    }
     const char* reason = nullptr;
-    const asagiri_result result = release_target_entry(instance, target, reason);
-    if (reason != nullptr) { log_target_error(instance, kTargetReleaseCall, reason, target->name, ASAGIRI_LOG_ERROR); }
-    return result;
+    const auto result = instance->backend.release(*target, reason);
+    return reason ? reject_submission(instance, reason, nullptr, result) : result;
+}
+
+extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const char* name,
+                                                       asagiri_vulkan_handle image, asagiri_vulkan_handle semaphore,
+                                                       uint32_t layout, uint32_t width, uint32_t height) {
+    if (!instance || !name || std::strlen(name) > asagiri_op::kMaxSyntheticNameBytes) {
+        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    }
+    try {
+        instance->backend.register_target({name, image, semaphore, layout, width, height, false, {}, {}, false, {}, {}});
+        return ASAGIRI_RESULT_OK;
+    } catch (const std::bad_alloc&) { return ASAGIRI_RESULT_OUT_OF_MEMORY; }
 }
