@@ -13,6 +13,7 @@ const void* asagiri_test_pooled_batch(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri*);
 bool asagiri_test_stage_fast(asagiri*);
+bool asagiri_test_pin_view(asagiri*);
 bool asagiri_test_decode_small(asagiri*);
 size_t asagiri_test_last_texture_run_count(asagiri*);
 
@@ -562,7 +563,7 @@ void end_to_end_texture_runs(bool check_split) {
     if (check_split) {
         set_test_env("ASAGIRI_W26_STAGE_FAST", nullptr);
         set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", nullptr);
-        CHECK(!submit_texture_run(false).fast);
+        CHECK(submit_texture_run(false).fast);
         set_test_env("ASAGIRI_W26_STAGE_FAST", "true");
         CHECK(!submit_texture_run(false).fast);
         set_test_env("ASAGIRI_W26_STAGE_FAST", "1");
@@ -606,10 +607,13 @@ void view_submission() {
     static std::string log;
     set_test_env("ASAGIRI_PROFILE", nullptr);
     set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
+    const auto* original = std::getenv("ASAGIRI_W26_STAGE_FAST");
+    const std::string saved_fast = original ? original : "";
+    set_test_env("ASAGIRI_W26_STAGE_FAST", nullptr);
     const auto* prior = std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST");
     const std::string saved = prior ? prior : "";
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", nullptr);
-    auto exercise = [&](const char* a, const char* b, bool enabled) {
+    auto exercise = [&](const char* a, const char* b, bool enabled, bool fast = true, bool quiet = false) {
         log.clear();
         set_test_env(plain, a);
         set_test_env(alias, b);
@@ -618,25 +622,43 @@ void view_submission() {
             CHECK(f.init([](void*, asagiri_log_level, const char* msg) {
                 if (std::string_view(msg).starts_with("asagiri-w26-pin-view ")) { log += msg; }
             }));
+            CHECK(asagiri_test_pin_view(f.instance) == enabled);
+            CHECK(asagiri_test_stage_fast(f.instance) == fast);
             setup(f);
             for (unsigned i = 0; i < (enabled ? 5u : 1u); ++i) {
                 CHECK(f.submit(draw(0, kFloat), kTarget) && verify(f, 0));
                 asagiri_test_wait_retired(f.instance);
             }
         }
-        if (!enabled) { CHECK(log.empty()); return; }
+        if (!enabled || quiet) { CHECK(log.empty()); return; }
         CHECK(log.find("batches=5 frames=5 available=3 full=3") != std::string::npos);
         CHECK(log.find("warm_locks=0 ") != std::string::npos && log.find("builds=1 ") != std::string::npos);
         CHECK(log.find("mismatches=0") != std::string::npos);
     };
-    exercise(nullptr, nullptr, false);
+    exercise(nullptr, nullptr, true, true, true);
+    exercise("0", nullptr, false);
+    exercise(nullptr, "0", false);
+    set_test_env("ASAGIRI_W26_STAGE_FAST", "0");
+    exercise(nullptr, nullptr, true, false, true);
+    exercise("0", nullptr, false, false);
+    set_test_env("ASAGIRI_W26_STAGE_FAST", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", "0");
+    exercise("1", nullptr, true, false);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", "1");
+    exercise(nullptr, nullptr, true);
+    set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", "1");
+    exercise("1", nullptr, false);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", nullptr);
     exercise("true", nullptr, false);
     exercise("1", "0", false);
     exercise(nullptr, "01", false);
     exercise("1", nullptr, true);
     exercise(nullptr, "1", true);
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", "1");
-    exercise("1", nullptr, false);
+    exercise("1", nullptr, true);
+    set_test_env("ASAGIRI_W26_STAGE_FAST", saved_fast.empty() ? nullptr : saved_fast.c_str());
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST", saved.empty() ? nullptr : saved.c_str());
     set_test_env(plain, nullptr);
 }

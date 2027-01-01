@@ -162,7 +162,7 @@ struct asagiri {
     } w24;
     std::unique_ptr<Profile> profile;
     bool stage_diag = false, wide_pins = false, decode_small = false, stage_fast = false, pin_epochs = false;
-    bool pin_view = false;
+    bool pin_view = false, pin_view_log = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1387,6 +1387,11 @@ void completion_thread_main(asagiri* instance) {
         window.flush(instance->callbacks.log, instance->user_data);
     };
     asagiri_objects::ViewWindow view_window;
+    auto flush_view = [&] {
+        const bool report = instance->pin_view_log || view_window.mismatches ||
+                            view_window.total.failures || view_window.total.overflow;
+        instance->objects.flush_views(view_window, report ? instance->callbacks.log : nullptr, instance->user_data);
+    };
     asagiri_objects::PinWindow pins;
     auto flush_pins = [&] {
         if (!instance->rejected_pins) { return; }
@@ -1458,7 +1463,7 @@ void completion_thread_main(asagiri* instance) {
         if (const auto& view = snapshot.batch->objects.view) {
             view_window.add(view->counts, snapshot.is_frame_last == 1);
             if (view_window.frames >= 600 || view_window.batches >= 65536) {
-                instance->objects.flush_views(view_window, instance->callbacks.log, instance->user_data);
+                flush_view();
             }
         }
         if (snapshot.batch->pin_diag) {
@@ -1509,7 +1514,7 @@ void completion_thread_main(asagiri* instance) {
         instance->submit_cv.notify_all();
     }
     window.flush(instance->callbacks.log, instance->user_data);
-    if (instance->pin_view) { instance->objects.flush_views(view_window, instance->callbacks.log, instance->user_data); }
+    if (instance->pin_view) { flush_view(); }
     flush_pins();
     flush_decode();
     if (instance->buffer_window) { flush_buffer(); }
@@ -1548,6 +1553,7 @@ const asagiri_res::Profile* asagiri_test_profile(asagiri* instance) { return ins
 
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri* instance) { return instance->backend.queue; }
 
+bool asagiri_test_pin_view(asagiri* instance) { return instance->pin_view; }
 bool asagiri_test_stage_fast(asagiri* instance) { return instance->stage_fast; }
 bool asagiri_test_decode_small(asagiri* instance) { return instance->decode_small; }
 
@@ -1752,27 +1758,11 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
                     "ASAGIRI_W26_DECODE_SMALL disabled. Require literal 1 without competing probes or pin cache");
             }
         }
-        const auto* fast = std::getenv("ASAGIRI_W26_STAGE_FAST");
-        const auto* fast_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST");
-        if ((fast && std::strcmp(fast, "0")) || (fast_alias && std::strcmp(fast_alias, "0"))) {
-            if (valid(fast) && valid(fast_alias) && (!fast || !fast_alias || !std::strcmp(fast, fast_alias)) &&
-                !instance->decode_small && !instance->decode && !instance->stage_diag && !instance->rejected_pins && !instance->wide_pins &&
-                inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
-                inactive("ASAGIRI_W26_BUFFER_SHADOW") && inactive("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW") &&
-                inactive("ASAGIRI_W26_PAGE_INDEX") && inactive("SNX_ARCEUS_ASAGIRI_W26_PAGE_INDEX") &&
-                inactive("ASAGIRI_W26_WRITE_MASK") && inactive("SNX_ARCEUS_ASAGIRI_W26_WRITE_MASK") &&
-                inactive("ASAGIRI_W26_FINISH_RUN") && inactive("SNX_ARCEUS_ASAGIRI_W26_FINISH_RUN")) {
-                instance->stage_fast = true;
-            } else if (instance->callbacks.log) {
-                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
-                    "ASAGIRI_W26_STAGE_FAST disabled. Require literal 1 without competing probes or other W26 experiments");
-            }
-        }
         const auto* epoch = std::getenv("ASAGIRI_W26_PIN_EPOCH_DIAG");
         const auto* epoch_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_EPOCH_DIAG");
         if ((epoch && std::strcmp(epoch, "0")) || (epoch_alias && std::strcmp(epoch_alias, "0"))) {
             if (valid(epoch) && valid(epoch_alias) && (!epoch || !epoch_alias || !std::strcmp(epoch, epoch_alias)) &&
-                !instance->stage_fast && !instance->decode_small && !instance->decode && !instance->stage_diag &&
+                !instance->decode_small && !instance->decode && !instance->stage_diag &&
                 !instance->rejected_pins && !instance->wide_pins && !instance->profile &&
                 inactive("ASAGIRI_W24_DIAG") && inactive("SNX_ARCEUS_ASAGIRI_W24_DIAG") &&
                 inactive("ASAGIRI_W26_BUFFER_SHADOW") && inactive("SNX_ARCEUS_ASAGIRI_W26_BUFFER_SHADOW")) {
@@ -1787,33 +1777,22 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
                     "ASAGIRI_W26_PIN_EPOCH_DIAG disabled. Require standalone literal 1 and diagnostic storage");
             }
         }
+        // Either spelling can roll back a default. Malformed values also fail closed.
+        const auto default_on = [](const char* value, const char* alternate) {
+            return (!value || Profile::enabled(value)) && (!alternate || Profile::enabled(alternate));
+        };
+        // The counted staging path and the standalone epoch study need ordinary staging.
+        instance->stage_fast = !instance->stage_diag && !instance->pin_epochs &&
+            default_on(std::getenv("ASAGIRI_W26_STAGE_FAST"), std::getenv("SNX_ARCEUS_ASAGIRI_W26_STAGE_FAST"));
         const auto* view = std::getenv("ASAGIRI_W26_PIN_VIEW");
         const auto* view_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW");
-        if (view || view_alias) {
-            bool isolated = valid(view) && valid(view_alias) && (!view || !view_alias || !std::strcmp(view, view_alias));
-            for (const auto* key : {"ASAGIRI_PROFILE", "ASAGIRI_W24_DIAG", "ASAGIRI_W24_CB2", "ASAGIRI_W24_WRITES",
-                                    "ASAGIRI_W24_TEX_RUN", "ASAGIRI_W24_PIPE", "ASAGIRI_W26_STAGE_DIAG",
-                                    "ASAGIRI_W26_PIN_DIAG", "ASAGIRI_W26_PIN_EPOCH_DIAG", "ASAGIRI_W26_DECODE_DIAG",
-                                    "ASAGIRI_W26_BUFFER_SHADOW", "ASAGIRI_W26_PIN_CACHE", "ASAGIRI_W26_DECODE_SMALL",
-                                    "ASAGIRI_W26_STAGE_FAST", "ASAGIRI_W26_INTERVALS", "ASAGIRI_W26_PAGE_INDEX",
-                                    "ASAGIRI_W26_WRITE_MASK", "ASAGIRI_W26_FINISH_RUN", "ASAGIRI_W26_PUBLISH_PROBE",
-                                    "ASAGIRI_W26_WATCH_SORT", "ASAGIRI_W26_SERIAL_LEAF", "ASAGIRI_W26_BRIDGE_DIAG",
-                                    "ASAGIRI_W26_SCRATCH_KEEP", "ASAGIRI_W26_PENDING_RADIX"}) {
-                char alias_key[96];
-                std::snprintf(alias_key, sizeof(alias_key), "SNX_ARCEUS_%s", key);
-                isolated = isolated && inactive(key) && inactive(alias_key);
-            }
-            for (const auto* key : {"SNX_ARCEUS_W24_CV", "SNX_ARCEUS_W25_CV", "SNX_ARCEUS_W25_JOIN",
-                                    "SNX_ARCEUS_W25_COUNT", "SNX_ARCEUS_W25_SPARSE", "SNX_ARCEUS_W26_JOIN"}) {
-                isolated = isolated && inactive(key);
-            }
-            if (isolated && (Profile::enabled(view) || Profile::enabled(view_alias))) {
-                instance->pin_view = instance->objects.enable_views();
-            }
-            if (!instance->pin_view && instance->callbacks.log &&
-                (!inactive("ASAGIRI_W26_PIN_VIEW") || !inactive("SNX_ARCEUS_ASAGIRI_W26_PIN_VIEW"))) {
+        // Wide hints and pin studies require the sparse pin path.
+        if (!instance->wide_pins && !instance->rejected_pins && default_on(view, view_alias)) {
+            instance->pin_view = instance->objects.enable_views();
+            instance->pin_view_log = view || view_alias || instance->profile;
+            if (!instance->pin_view && instance->callbacks.log) {
                 instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
-                                        "ASAGIRI_W26_PIN_VIEW disabled. Require standalone literal 1 and view storage");
+                                        "ASAGIRI_W26_PIN_VIEW storage unavailable, using ordinary pins");
             }
         }
         if (instance->profile) { instance->profile->w24_diag = instance->w24.diag; }

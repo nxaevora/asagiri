@@ -239,7 +239,9 @@ void Cache::flush_views(ViewWindow& w, asagiri_log_fn log, void* user) {
         w.batches, w.frames, c.available, w.full, c.attempts, c.covered, c.repeat, c.cold, c.missing,
         c.stale, c.stopped, c.ordinary, c.locks, w.warm_locks, c.sparse_hits, c.lookups, c.failures, c.builds,
         c.overflow, views_->memory->drops.exchange(0), views_->memory->retained.load(), w.mismatches);
-    log(user, ASAGIRI_LOG_INFO, line);
+    const auto level = w.mismatches ? ASAGIRI_LOG_ERROR :
+                       (c.failures || c.overflow) ? ASAGIRI_LOG_WARNING : ASAGIRI_LOG_INFO;
+    log(user, level, line);
     w = {};
 }
 
