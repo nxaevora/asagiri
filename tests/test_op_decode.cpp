@@ -183,7 +183,7 @@ void test_draw() {
     put_u32(legacy, 4, 1);
     put_u32(legacy, 8, 3);
     put_u32(legacy, 12, 1234);
-    put_u64(legacy, 16, 0x1122334455667788ULL);
+    put_u64(legacy, 16, static_cast<uint64_t>(0x1122334455667788ULL));
     put_u32(legacy, 24, 5);
     put_u32(legacy, 28, 7);
     put_u32(legacy, 32, 9);
@@ -211,7 +211,7 @@ void test_bind_texture() {
     std::vector<uint8_t> legacy(24, 0);
     put_u32(legacy, 0, 3);
     put_u32(legacy, 4, 17);
-    put_u64(legacy, 8, 0xAABBCCDDEEFF0011ULL);
+    put_u64(legacy, 8, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
     put_u32(legacy, 16, 1);
     std::vector<uint8_t> list;
     append_entry(list, op::kNvnOpBindTexture, legacy, {});
@@ -697,7 +697,7 @@ void test_bind_state() {
 
 void test_bind_program() {
     std::vector<uint8_t> legacy(744, 0);
-    const uint64_t program = 0x1122334455667788ULL;
+    const uint64_t program = static_cast<uint64_t>(0x1122334455667788ULL);
     const uint64_t set_ns = 0x8877665544332211ULL;
     put_u64(legacy, 0, program);
     put_u64(legacy, 8, set_ns);
@@ -902,6 +902,70 @@ void test_set_raster() {
             case 5: expect_value("set_raster point_size", raster.values.point_size, 8.0f); break;
             default: break;
         }
+    }
+}
+
+void test_set_pool() {
+    expect_value("set_texture_pool op code", op::kNvnOpSetTexturePool, 1u);
+    expect_value("set_sampler_pool op code", op::kNvnOpSetSamplerPool, 2u);
+    const char* texture_name = op::op_code_name(1);
+    expect_true("set_texture_pool name", texture_name != nullptr && std::strcmp(texture_name, "SET_TEXTURE_POOL") == 0);
+    const char* sampler_name = op::op_code_name(2);
+    expect_true("set_sampler_pool name", sampler_name != nullptr && std::strcmp(sampler_name, "SET_SAMPLER_POOL") == 0);
+
+    std::vector<uint8_t> texture(16, 0);
+    put_u64(texture, 0, static_cast<uint64_t>(0x1122334455667788ULL));
+    put_u32(texture, 8, 7u);
+    put_u32(texture, 12, 3u);
+    std::vector<uint8_t> texture_list;
+    append_entry(texture_list, op::kNvnOpSetTexturePool, texture, {});
+    const op::DecodeResult texture_result = decode(texture_list);
+    expect_ok("set_texture_pool", texture_result);
+    expect_value("set_texture_pool ops", texture_result.ops.size(), size_t{1});
+    if (texture_result.ops.size() == 1) {
+        expect_value("set_texture_pool code", texture_result.ops[0].code, op::kNvnOpSetTexturePool);
+        const op::SetPool& value = std::get<op::SetPool>(texture_result.ops[0].value);
+        expect_value("set_texture_pool pool", value.pool, static_cast<uint64_t>(0x1122334455667788ULL));
+        expect_value("set_texture_pool generation", value.generation, 7u);
+        expect_value("set_texture_pool native_epoch", value.native_epoch, 3u);
+    }
+
+    std::vector<uint8_t> sampler(16, 0);
+    put_u64(sampler, 0, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
+    put_u32(sampler, 8, 11u);
+    put_u32(sampler, 12, 5u);
+    std::vector<uint8_t> sampler_list;
+    append_entry(sampler_list, op::kNvnOpSetSamplerPool, sampler, {});
+    const op::DecodeResult sampler_result = decode(sampler_list);
+    expect_ok("set_sampler_pool", sampler_result);
+    expect_value("set_sampler_pool ops", sampler_result.ops.size(), size_t{1});
+    if (sampler_result.ops.size() == 1) {
+        expect_value("set_sampler_pool code", sampler_result.ops[0].code, op::kNvnOpSetSamplerPool);
+        const op::SetPool& value = std::get<op::SetPool>(sampler_result.ops[0].value);
+        expect_value("set_sampler_pool pool", value.pool, static_cast<uint64_t>(0xAABBCCDDEEFF0011ULL));
+        expect_value("set_sampler_pool generation", value.generation, 11u);
+        expect_value("set_sampler_pool native_epoch", value.native_epoch, 5u);
+    }
+}
+
+void test_set_pool_errors() {
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpSetTexturePool, std::vector<uint8_t>(8, 0), {});
+        expect_error("set_texture_pool short payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "raw_bytes 8 is not 16");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_entry(list, op::kNvnOpSetSamplerPool, std::vector<uint8_t>(16, 0), make_native(8));
+        expect_error("set_sampler_pool with native block", decode(list), op::DecodeResultCode::InvalidNativeBlock,
+                     "native_bytes");
+    }
+    {
+        std::vector<uint8_t> list;
+        append_header(list, 25, 0, 0, 0);
+        expect_error("report counter malformed payload", decode(list), op::DecodeResultCode::InvalidLegacyPayload,
+                     "raw_bytes");
     }
 }
 
@@ -1593,7 +1657,7 @@ void test_effect_point_errors() {
 void test_bind_target_name() {
     expect_value("bind_target_name op code", op::kNvnOpBindTargetName, 0x101u);
     const std::vector<uint8_t> payload =
-        make_bind_target_name_payload("scene_color", 0x1122334455667788ULL, 7, 11);
+        make_bind_target_name_payload("scene_color", static_cast<uint64_t>(0x1122334455667788ULL), 7, 11);
     std::vector<uint8_t> list;
     append_entry(list, op::kNvnOpBindTargetName, payload, {});
     const op::DecodeResult result = decode(list);
@@ -1602,7 +1666,7 @@ void test_bind_target_name() {
     if (result.ops.size() != 1) { return; }
     expect_value("bind_target_name code", result.ops[0].code, 0x101u);
     const op::BindTargetName& value = std::get<op::BindTargetName>(result.ops[0].value);
-    expect_value("bind_target_name texture", value.texture, uint64_t{0x1122334455667788ULL});
+    expect_value("bind_target_name texture", value.texture, uint64_t{static_cast<uint64_t>(0x1122334455667788ULL)});
     expect_value("bind_target_name generation", value.generation, 7u);
     expect_value("bind_target_name name", value.view(), std::string_view("scene_color"));
 }
@@ -1661,6 +1725,8 @@ int main() {
     test_bind_program();
     test_bind_vertex_attrib();
     test_set_raster();
+    test_set_pool();
+    test_set_pool_errors();
     test_header_parsing();
     test_error_cases();
     test_native_errors();

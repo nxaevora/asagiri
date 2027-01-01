@@ -84,10 +84,56 @@ NamedTargetEntry* Backend::find_target(std::string_view name) {
     return nullptr;
 }
 
-void Backend::register_target(NamedTargetEntry target) {
+asagiri_vulkan_handle Backend::register_target(NamedTargetEntry target) {
     std::lock_guard lock(target_mutex_);
-    if (auto* entry = find_target(target.name)) { *entry = std::move(target); }
-    else { target_table_.push_back(std::move(target)); }
+    if (auto* entry = find_target(target.name)) {
+        if (entry->acquired || entry->released) {
+            entry->pending_external = PendingTargetImage{target.image, target.semaphore, target.layout,
+                                                         target.width, target.height};
+            return 0;
+        }
+        const auto old_image = entry->image;
+        *entry = std::move(target);
+        entry->external_image = true;
+        return old_image;
+    }
+    else {
+        target.external_image = true;
+        target_table_.push_back(std::move(target));
+    }
+    return 0;
+}
+
+asagiri_vulkan_handle Backend::target_image(std::string_view name) {
+    std::lock_guard lock(target_mutex_);
+    const auto* entry = find_target(name);
+    return entry ? entry->image : 0;
+}
+
+bool Backend::record_target_layout(VkCommandBuffer cb, std::string_view name, uint32_t layout) {
+    std::lock_guard lock(target_mutex_);
+    auto* entry = find_target(name);
+    if (!entry || !entry->image) { return true; }
+    if (entry->layout != layout) {
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        barrier.oldLayout = static_cast<VkImageLayout>(entry->layout);
+        barrier.newLayout = static_cast<VkImageLayout>(layout);
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(entry->image));
+        barrier.subresourceRange.aspectMask = entry->owned_image ? entry->owned_image->format.aspect
+                                                                  : VK_IMAGE_ASPECT_COLOR_BIT;
+        barrier.subresourceRange.levelCount = 1;
+        barrier.subresourceRange.layerCount = 1;
+        vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                0, 0, nullptr, 0, nullptr, 1, &barrier);
+        entry->layout = layout;
+        if (entry->owned_image) { entry->owned_image->layout.set_external_layout(0, 0, static_cast<VkImageLayout>(layout)); }
+    }
+    return true;
 }
 
 void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
@@ -109,6 +155,21 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
     entry->width = desc.width;
     entry->height = desc.height;
     entry->semaphore = 0;
+    if (!entry->external_image && !entry->owned_image && entry->image == 0) {
+        std::string error;
+        auto image = textures_.create_private(desc, error);
+        if (!image) {
+            if (callbacks_.log != nullptr) {
+                callbacks_.log(user_, ASAGIRI_LOG_ERROR, error.empty() ? "target image creation failed" : error.c_str());
+            }
+            entry->image = 0;
+            entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+            return;
+        }
+        entry->owned_image = std::move(image);
+        entry->image = reinterpret_cast<uintptr_t>(entry->owned_image->image);
+        entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    }
 }
 
 // Binds may precede the draw that first creates the image. Never allocate a
@@ -260,6 +321,19 @@ asagiri_result Backend::release(const asagiri_target& target, const char*& reaso
     entry->acquired = false;
     // The releasing thread cannot mutate the recorder's image layout tracker.
     entry->released = bool(entry->owned_image);
+    if (entry->pending_external) {
+        const auto pending = *entry->pending_external;
+        entry->image = pending.image;
+        entry->semaphore = pending.semaphore;
+        entry->layout = pending.layout;
+        entry->width = pending.width;
+        entry->height = pending.height;
+        entry->owned_image.reset();
+        entry->id = {};
+        entry->released = false;
+        entry->external_image = true;
+        entry->pending_external.reset();
+    }
     return ASAGIRI_RESULT_OK;
 }
 

@@ -116,6 +116,8 @@ struct Pool {
     bool operator==(const Pool&) const = default;
 };
 
+using SetPool = Pool;
+
 struct Dispatch {
     uint32_t x = 0;
     uint32_t y = 0;

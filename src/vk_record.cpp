@@ -293,7 +293,7 @@ bool validate_op(const VkCommandFns& functions, const DecodedOp& op, VkRecordRes
     }
 }
 
-void store_buffer_binding(BindingTable& table, const BindBuffer& op) {
+void store_buffer_binding(const VkRecordContext& context, BindingTable& table, const BindBuffer& op) {
     BufferBinding entry;
     entry.kind = op.kind;
     entry.stage = op.stage;
@@ -305,6 +305,19 @@ void store_buffer_binding(BindingTable& table, const BindBuffer& op) {
     entry.generation = op.generation;
     entry.resolved = op.resolved;
     entry.has_native = op.has_native;
+    if (context.host_overrides != nullptr) {
+        if (const auto* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot)) {
+            entry.host_data = override_entry->bytes.empty() ? nullptr : override_entry->bytes.data();
+            entry.host_size = override_entry->size;
+            if (override_entry->size != op.size && context.log != nullptr) {
+                const std::string message = "record_command_list: buffer binding stage " +
+                                            std::to_string(op.stage) + " slot " + std::to_string(op.slot) +
+                                            " size " + std::to_string(op.size) + " differs from host override size " +
+                                            std::to_string(override_entry->size);
+                context.log(context.log_user_data, message.c_str());
+            }
+        }
+    }
     for (BufferBinding& existing : table.extra_buffers) {
         if (existing.kind == entry.kind && existing.stage == entry.stage && existing.slot == entry.slot) {
             existing = entry;
@@ -504,7 +517,7 @@ void apply_op(const VkRecordContext& context, VkRecordState& state, const Decode
         case kNvnOpBindBuffer: {
             const auto& b = std::get<BindBuffer>(op.value);
             apply_buffer(state, b);
-            if (legacy) { store_buffer_binding(state.bindings, b); }
+            if (legacy) { store_buffer_binding(context, state.bindings, b); }
             break;
         }
         case kNvnOpBindProgram: {

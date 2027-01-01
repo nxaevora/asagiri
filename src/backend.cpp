@@ -127,8 +127,13 @@ bool Backend::capture_op(Batch& batch, const Op& op, std::string& error) {
         case kNvnOpSetTexturePool:
         case kNvnOpSetSamplerPool: {
             const auto& pool = std::get<Pool>(op.value);
+            if (pool.pool == 0) { return true; }
             const auto* payload = pin(ASAGIRI_OBJECT_POOL, pool.pool, pool.generation);
-            if (!payload) { return false; }
+            if (!payload) {
+                error = op.code == kNvnOpSetTexturePool ? "asagiri_submission_submit: texture pool not found"
+                                                        : "asagiri_submission_submit: sampler pool not found";
+                return false;
+            }
             const auto kind = op.code == kNvnOpSetTexturePool ? ASAGIRI_POOL_TEXTURE : ASAGIRI_POOL_SAMPLER;
             return std::get<asagiri_pool_desc>(*payload).pool_kind == kind ||
                    fail(error, "descriptor pool kind mismatch");

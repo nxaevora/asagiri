@@ -34,6 +34,7 @@ find_package(Threads REQUIRED)
 
 add_library(asagiri STATIC
     src/asagiri_stub.cpp
+    src/target_image.cpp
     src/blocklinear.cpp
     src/backend.cpp
     src/buffer_ops.cpp
@@ -195,6 +196,12 @@ if(ASAGIRI_BUILD_TESTS)
     target_compile_definitions(asagiri_test_vk_record PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN VK_NO_PROTOTYPES)
     target_compile_options(asagiri_test_vk_record PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_vk_record COMMAND asagiri_test_vk_record)
+
+    add_executable(asagiri_test_host_buffer tests/test_host_buffer.cpp)
+    target_include_directories(asagiri_test_host_buffer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(asagiri_test_host_buffer PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_host_buffer COMMAND asagiri_test_host_buffer)
 
     add_executable(asagiri_test_range_table tests/test_range_table.cpp)
     target_link_libraries(asagiri_test_range_table PRIVATE asagiri Vulkan::Headers Threads::Threads)

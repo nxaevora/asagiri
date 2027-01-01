@@ -11,6 +11,7 @@
 #include <exception>
 #include <functional>
 #include <list>
+#include <optional>
 #include <set>
 #include <span>
 #include <unordered_map>
@@ -170,6 +171,11 @@ struct IndexedStageData {
     StagingSlice texmap, funcs;
 };
 
+struct PendingTargetImage {
+    asagiri_vulkan_handle image = 0, semaphore = 0;
+    uint32_t layout = 0, width = 0, height = 0;
+};
+
 struct NamedTargetEntry {
     std::string name;
     asagiri_vulkan_handle image = 0, semaphore = 0;
@@ -178,6 +184,8 @@ struct NamedTargetEntry {
     Image owned_image;
     asagiri_objects::Identity id{};
     bool released = false;
+    bool external_image = false;
+    std::optional<PendingTargetImage> pending_external;
 };
 
 struct Work {
@@ -705,7 +713,9 @@ public:
     void publish(Batch& batch);
     asagiri_result acquire(asagiri_target& target, const char*& reason);
     asagiri_result release(const asagiri_target& target, const char*& reason);
-    void register_target(NamedTargetEntry target);
+    asagiri_vulkan_handle register_target(NamedTargetEntry target);
+    asagiri_vulkan_handle target_image(std::string_view name);
+    bool record_target_layout(VkCommandBuffer cb, std::string_view name, uint32_t layout);
     void apply_target_layout(std::string_view name, uint32_t layout);
     void warn_acquired();
     void import_target_layouts();

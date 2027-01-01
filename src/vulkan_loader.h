@@ -130,6 +130,7 @@ struct VulkanLoader {
     PFN_vkCmdBeginRendering cmdBeginRendering = nullptr;
     PFN_vkCmdEndRendering cmdEndRendering = nullptr;
 
+
     ~VulkanLoader();
     VulkanLoader() = default;
     VulkanLoader(const VulkanLoader&) = delete;
