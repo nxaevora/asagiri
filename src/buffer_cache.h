@@ -3,9 +3,13 @@
 #pragma once
 
 #include "guest_memory.h"
+#include "buffer_shadow.h"
 #include "profile.h"
 #include "range_table.h"
 #include "staging_ring.h"
+#include "stage_diag.h"
+
+#include <optional>
 
 #include <array>
 #include <bit>
@@ -140,6 +144,12 @@ public:
     bool contains_entire(uint64_t address, uint64_t size) const { return covering(address, size) != nullptr; }
     bool overlaps_gpu_written(uint64_t address, uint64_t size) const;
     bool mark_gpu_written(uint64_t address, uint64_t size);
+    size_t shifted(size_t pos, uint64_t start, uint64_t end) const {
+        const bool left = pos && entries_[pos - 1].end == start;
+        const bool right = pos < entries_.size() && entries_[pos].start == end;
+        if (left != right) { return 0; }
+        return entries_.size() - pos - size_t(right);
+    }
     void mark_gap(size_t pos, uint64_t start, uint64_t end);
     const std::vector<Interval>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
@@ -184,6 +194,9 @@ public:
     uint64_t next_start(size_t pos) const {
         const auto& runs = spans_.entries();
         return pos < runs.size() ? runs[pos].start : UINT64_MAX;
+    }
+    size_t shifted(size_t pos, uint64_t start, uint64_t end) const {
+        return spans_.shifted(pos, start, end);
     }
     void insert_gap(size_t& pos, uint64_t address, uint64_t length) {
         const bool left = pos && spans_.entries()[pos - 1].end == address;
@@ -341,6 +354,7 @@ struct BufferPlan {
         uint64_t dirty_lo = 0, dirty_hi = 0;
         uint32_t count = 0;
     };
+    std::optional<StageDiag> diag;
     Profile* profile = nullptr;
     uint64_t prof_buffer_stage_ticks = 0, prof_hash_wait_ticks = 0, prof_subpage_uploads = 0;
     uint64_t prof_buf_find_ticks = 0, prof_buf_subpage_ticks = 0, prof_buf_defer_ticks = 0;
@@ -365,14 +379,14 @@ struct BufferPlan {
     PageSet written_pages, restaged_pages;
     uint64_t written_pages_min = UINT64_MAX, written_pages_max = 0;
     PageRunSet staged_pages;
-    bool defer_subpages = false;
+    std::unique_ptr<BufferShadow> shadow;
     DeferredChecks<DeferredSubpage> deferred_subpages;
     std::vector<Upload> uploads;
     std::vector<DeferredRun> deferred_runs;
     std::vector<std::unique_ptr<HashChunk>> hash_chunks;
     size_t hash_chunk_count = 0, hash_page_total = 0;
     std::vector<Upload> deferred_uploads;
-    bool has_fallback = false, has_large_write = false;
+    bool has_fallback = false, has_large_write = false, defer_subpages = false, stage_fast = false;
     uint64_t hash_bytes = 0, upload_bytes = 0, clean_skip_bytes = 0, clean_fast_bytes = 0, span_hits = 0;
     struct Write {
         Span span;
@@ -381,11 +395,21 @@ struct BufferPlan {
         std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
     };
     std::vector<Write> writes;
+    // Compare byte extents without dividing by sizeof(Write) on each probe.
+    bool same_revision(size_t revision) const {
+        if (writes.empty()) { return revision == 0; }
+        if (revision > SIZE_MAX / sizeof(Write)) { return false; }
+        const auto end = reinterpret_cast<uintptr_t>(std::to_address(writes.end()));
+        return end - reinterpret_cast<uintptr_t>(writes.data()) == revision * sizeof(Write);
+    }
     std::vector<Buffer> pins;
     std::vector<Buffer> original;
     bool migrated = false;
 
     void reset() noexcept {
+        if (shadow) { *shadow = {}; }
+        diag.reset();
+        stage_fast = false;
         profile = nullptr;
         deferred_padded.clear();
         padded_uploads.clear();
@@ -452,29 +476,74 @@ struct BufferPlan {
     bool write_inline(Span span, const void* bytes, std::string& error, bool immediate = false);
 };
 
+// Consumed immediately by the same submitter, before any callback or edit.
+struct StageMiss {
+    static constexpr uint16_t unchecked = UINT16_MAX;
+    static constexpr uint16_t hit = UINT16_MAX - 1;
+    static_assert(BufferPlan::kStagedSpanSets <= hit);
+    uint16_t set = unchecked;
+    uint16_t stale = 2;
+};
+
 // Revalidate only if a write could have touched the cached region.
 // stage() supplies its own inclusive timer around the probe and any fallback.
-inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
-    BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
+template<bool Diagnose, bool Checked>
+[[gnu::always_inline]] inline bool stage_lookup(BufferPlan& plan, Span span, StageMiss* miss) {
+    if constexpr (Diagnose) { ++plan.diag->attempts; }
     if (plan.has_large_write || !span.valid() ||
-        span.address + span.size > UINT64_MAX - (BufferPlan::kRegionBytes - 1)) { return false; }
+        span.address + span.size > UINT64_MAX - (BufferPlan::kRegionBytes - 1)) {
+        if constexpr (Diagnose) {
+            ++plan.diag->fallback;
+            ++(plan.has_large_write ? plan.diag->large_write : plan.diag->invalid);
+        }
+        return false;
+    }
     constexpr auto page_bytes = asagiri_mem::kGuestPageBytes;
     const auto page = span.address / page_bytes;
     if (page == (span.address + span.size - 1) / page_bytes) {
         const auto& cached = plan.page_slot(page);
+        if constexpr (Diagnose) { ++plan.diag->single_page; }
         if (cached.page == page && cached.stamp == plan.stamp(span.address)) {
-            if (plan.profile) { ++plan.span_hits; }
+            if constexpr (Diagnose) { ++plan.diag->page_hit; }
+            if constexpr (!Checked) { if (plan.profile) { ++plan.span_hits; } }
             return true;
         }
-    }
-    for (const auto& way : plan.staged_spans[BufferPlan::span_index(span)]) {
-        if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size &&
-            (way.write_rev == plan.writes.size() || plan.unchanged(span, way.stamp))) {
-            if (plan.profile) { ++plan.span_hits; }
-            return true;
+        if constexpr (Diagnose) {
+            if (cached.page == page) { ++plan.diag->stamp_mismatch; }
+            else if (cached.page != UINT64_MAX) { ++plan.diag->page_conflict; }
         }
     }
+    const auto index = BufferPlan::span_index(span);
+    if constexpr (Checked) { miss->set = static_cast<uint16_t>(index); }
+    const auto& ways = plan.staged_spans[index];
+    for (const auto& way : ways) {
+        if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
+        if (Checked ? !plan.same_revision(way.write_rev) : way.write_rev != plan.writes.size()) {
+            if constexpr (Diagnose) { ++plan.diag->rev_check; }
+            if (!plan.unchanged(span, way.stamp)) {
+                if constexpr (Checked) {
+                    if (miss->stale == 2) { miss->stale = static_cast<uint16_t>(&way - ways); }
+                }
+                continue;
+            }
+            if constexpr (Diagnose) { ++plan.diag->rev_hit; }
+        }
+        if constexpr (Diagnose) { ++(&way == ways ? plan.diag->way0 : plan.diag->way1); }
+        if constexpr (!Checked) { if (plan.profile) { ++plan.span_hits; } }
+        return true;
+    }
+    if constexpr (Diagnose) { ++plan.diag->fallback; }
     return false;
+}
+
+template<bool Diagnose>
+inline bool stage_probe(BufferPlan& plan, Span span) {
+    return stage_lookup<Diagnose, false>(plan, span, nullptr);
+}
+
+inline bool stage_fast_hit(BufferPlan& plan, Span span, bool timed = true) {
+    BatchTimer timer(timed && plan.profile, plan.prof_buffer_stage_ticks);
+    return plan.diag ? stage_probe<true>(plan, span) : stage_probe<false>(plan, span);
 }
 
 void memory_barrier(const VulkanLoader& vk, VkCommandBuffer cb);
@@ -486,24 +555,61 @@ public:
     ~BufferCache();
     void init(VkDevice device, const VulkanLoader* vk, DeviceMemoryAllocator* allocator, StagingRing* staging,
               std::atomic<uint64_t>* destroy_gen = nullptr);
-    bool stage(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
-               std::string& error) {
+    [[gnu::always_inline]] bool stage(BufferPlan& plan, Span span, const char* role,
+                                      const asagiri_callbacks& callbacks, void* user, std::string& error) {
+        if (!plan.stage_fast) { return stage_regular(plan, span, role, callbacks, user, error); }
+        if (plan.profile) { return stage_profiled(plan, nullptr, span, role, callbacks, user, error); }
+        const auto miss = checked_probe(plan, span.address, span.size);
+        return miss.set == StageMiss::hit || stage_slow(plan, span, role, callbacks, user, error, miss);
+    }
+    [[gnu::always_inline]] bool stage_binding(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span,
+                                              const char* role, const asagiri_callbacks& callbacks,
+                                              void* user, std::string& error) {
+        if (!plan.stage_fast) { return stage_binding_regular(plan, last, span, role, callbacks, user, error); }
+        if (plan.profile) { return stage_profiled(plan, &last, span, role, callbacks, user, error); }
+        return binding_hit(plan, last, span) || binding_miss(plan, last, span, role, callbacks, user, error);
+    }
+
+private:
+    [[gnu::always_inline]] static bool binding_hit(const BufferPlan& plan, const BufferPlan::StagedBinding& last,
+                                                  Span span) {
+        return !plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
+               last.serial == plan.serial && (plan.same_revision(last.write_rev) || plan.unchanged(span, last.stamp));
+    }
+    static StageMiss checked_probe(BufferPlan&, uint64_t address, uint64_t size);
+    bool stage_profiled(BufferPlan&, BufferPlan::StagedBinding*, Span, const char*, const asagiri_callbacks&,
+                        void*, std::string&);
+    bool binding_miss(BufferPlan&, BufferPlan::StagedBinding&, Span, const char*, const asagiri_callbacks&,
+                      void*, std::string&);
+    bool stage_regular(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
+                       void* user, std::string& error) {
         BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
+        if (plan.diag && plan.shadow) { return stage_observed(plan, span, role, callbacks, user, error); }
         return stage_fast_hit(plan, span, false) || stage_slow(plan, span, role, callbacks, user, error);
     }
-    bool stage_binding(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span, const char* role,
-                       const asagiri_callbacks& callbacks, void* user, std::string& error) {
+    bool stage_binding_regular(BufferPlan& plan, BufferPlan::StagedBinding& last, Span span,
+                               const char* role, const asagiri_callbacks& callbacks, void* user, std::string& error) {
         BatchTimer timer(plan.profile != nullptr, plan.prof_buffer_stage_ticks);
         if (!plan.has_large_write && span.size && last.span.address == span.address && last.span.size == span.size &&
             last.serial == plan.serial &&
             (last.write_rev == plan.writes.size() || plan.unchanged(span, last.stamp))) {
+            if (plan.diag) {
+                ++plan.diag->binding_hit;
+                if (plan.shadow) { ++plan.shadow->cells[ShadowCounts::Bypass][ShadowCounts::Binding][0]; }
+            }
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
-        if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) { return false; }
+        if (plan.diag && plan.shadow) {
+            if (!stage_observed(plan, span, role, callbacks, user, error)) { return false; }
+        } else if (!stage_fast_hit(plan, span, false) && !stage_slow(plan, span, role, callbacks, user, error)) {
+            return false;
+        }
         last = {span, plan.serial, plan.writes.size(), plan.stamp(span.address)};
         return true;
     }
+
+public:
     bool stage_padded_ubo(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
                           void* user, uint32_t& out_slot, uint32_t& out_epoch, std::string& error);
     void commit_padded_ubos(const BufferPlan& plan) noexcept;
@@ -572,14 +678,15 @@ private:
     std::vector<HashJob> pending_jobs_;
     size_t next_job_ = 0, active_workers_ = 0;
     bool stopping_ = false;
-    bool stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
-                    std::string& error);
+    bool stage_observed(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&);
+    template<class... Token>
+    bool stage_slow(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&, Token...);
     void hash_worker();
     bool queue_job(HashJob job);
     void hash_job(HashJob job);
     void compare_page(HashChunk& chunk, size_t i) const;
     void drain_hash_workers(bool discard, uint64_t* wait_ticks = nullptr) noexcept;
-    template<class T> void defer_check(DeferredChecks<T>& checks, std::type_identity_t<T> item);
+    template<class T> void defer_check(BufferPlan&, DeferredChecks<T>& checks, std::type_identity_t<T> item);
     void defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length);
 
     // Single submitter. Only the write-watch path touches this scratch.

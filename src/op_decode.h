@@ -679,6 +679,10 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
                                   uint64_t* reallocs = nullptr, ProgramDecode programs = ProgramDecode::Full,
                                   bool texture_runs_enabled = false);
 
+// Uncounted submissions only. Shares validation and rollback with ordinary append.
+bool append_small(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
+                  uint64_t* reallocs, bool texture_runs_enabled);
+
 struct DecodeResult {
     DecodeResultCode code = DecodeResultCode::Ok;
     std::vector<DecodedOp> ops;

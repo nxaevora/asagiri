@@ -254,7 +254,7 @@ struct Wave13Test {
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0},
@@ -278,7 +278,7 @@ struct Wave13Test {
         // must not fall through to a guest memory lookup or a guest VkBuffer.
         Batch host_batch;
         host_batch.plan.serial = 2;
-        host_batch.objects = b.objects;
+        host_batch.objects.sparse = b.objects.sparse;
         State host_state{};
         host_state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         host_state.bindings.set_descriptor_buffer(0, 0, 0, 0x12340000, 256);

@@ -233,7 +233,7 @@ struct PrepareTest {
         f.shaders[1].binding_layout_size = sizeof(layout);
         auto& active = state.bindings.active_program[1];
         active.program = kProgram + 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, active.program, 1}] =
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, active.program, 1}] =
             std::make_shared<asagiri_objects::Payload>(f.programs[kProgram]);
         state.bindings.texture_pool = {};
         state.bindings.sampler_pool = {};

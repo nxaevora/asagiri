@@ -34,6 +34,7 @@ struct Profile {
     Counter tex_run_count{}, tex_run_ops{}, tex_run_max{};
     Counter w24_first_use{}, w24_uid_collision{}, w24_serial_mismatch{}, w24_cb2_reject{}, w24_write_reject{}, w24_other_reject{};
     Counter w24_cb2_ubo{}, w24_cb2_handle{}, w24_cb2_changed{};
+    Counter w24_global_ssbo_rev{}, w24_device_inputs_ineligible{}, w24_ubo_binding_changed{}, w24_page_stamp_failed{};
     Counter w24_write_ubo_rev{}, w24_write_page_overlap{}, w24_write_ssbo_host_tex{};
     Counter lsh_miss_uid{}, lsh_miss_write{}, lsh_miss_cb2{}, lsh_miss_dyn{}, lsh_miss_other{};
     Counter prep_ops{}, prep_expanded{};
@@ -207,6 +208,7 @@ struct Profile {
                           "tex_runs=%.1f tex_run_ops=%.1f tex_run_max=%.1f "
                           "first=%.1f uid_collision=%.1f serial=%.1f cb2=%.1f write=%.1f other=%.1f "
                           "cb2_ubo=%.1f cb2_handle=%.1f cb2_changed=%.1f "
+                          "global_ssbo_rev=%.1f device_inputs_ineligible=%.1f ubo_binding_changed=%.1f page_stamp_failed=%.1f "
                           "write_ubo_rev=%.1f write_page_overlap=%.1f write_ssbo_host_tex=%.1f "
                           "prep_state_us=%.1f prep_write_us=%.1f prep_draw_us=%.1f "
                           "rec_access_us=%.1f rec_sets_us=%.1f rec_pipe_draw_us=%.1f",
@@ -215,6 +217,8 @@ struct Profile {
                           bind_vertex_v, tex_runs_v, tex_run_ops_v, tex_run_max_v,
                           first_v, uid_collision_v, serial_v, cb2_v, write_v, other_reject_v,
                           cb2_ubo_v, cb2_handle_v, cb2_changed_v,
+                          average(w24_global_ssbo_rev), average(w24_device_inputs_ineligible),
+                          average(w24_ubo_binding_changed), average(w24_page_stamp_failed),
                           write_ubo_v, write_overlap_v, write_ssbo_v,
                           prep_state_v, prep_write_v, prep_draw_v,
                           rec_access_v, rec_sets_v, rec_pipe_v);

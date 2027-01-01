@@ -3,6 +3,7 @@
 #pragma once
 
 #include "buffer_ops.h"
+#include "decode_diag.h"
 #include "graphics_pipeline.h"
 #include "host_buffer.h"
 #include "texture_cache.h"
@@ -266,12 +267,20 @@ struct PrepareCache {
 // all snapshots, and a table clear or replacement invalidates the index.
 struct LastStageHit {
     static constexpr unsigned kMaxStagePages = 16;
+    static constexpr unsigned kMaxCb2Words = asagiri_vk::kMaxMemoTex * 2;
     uint16_t buckets[kMaxStagePages]{};
     uint32_t epochs[kMaxStagePages]{};
+    uint16_t cb2_indices[kMaxCb2Words]{};
+    uint32_t cb2_values[kMaxCb2Words]{};
     size_t write_count = 0;
     uint32_t large_gen = 0;
     uint8_t bucket_count = 0;
-    bool overflow = false;
+    uint8_t cb2_count = 0;
+    uint64_t write_serial = 0;
+    uint32_t sequence = 0;
+    Span constants{};
+    bool device_inputs = false;
+    bool overflow = false, cb2_valid = false;
 
     void track(const BufferPlan& plan, Span span) {
         if (!span.size || overflow) { return; }
@@ -301,10 +310,42 @@ struct LastStageHit {
     asagiri_vk::HotBufferSlot static_ubos[15]{};
 };
 
+// Hints borrow immutable payloads from Batch::objects. Never share an entry
+// with another submission, even if its address and generation match.
+struct PinCache {
+    struct Slot {
+        uint64_t address, generation;
+        const asagiri_objects::Payload* payload;
+        asagiri_object_kind kind;
+        uint32_t epoch;
+        bool matches(asagiri_objects::Identity id, uint32_t current) const {
+            return epoch == current && address == id.address && generation == id.generation && kind == id.kind;
+        }
+    };
+    struct alignas(64) Set { Slot ways[2]; };
+    static_assert(sizeof(Set) == 64);
+    static constexpr size_t kSets = 1024;
+    static size_t index(asagiri_objects::Identity id) {
+        // Use the high product bits so aligned object addresses spread
+        // across sets even at page-sized strides.
+        return ((id.address * 0x2545f4914f6cdd1dull) ^ (id.generation * 0xbf58476d1ce4e5b9ull) ^
+                (uint64_t(id.kind) * 0x94d049bb133111ebull)) >> 54;
+    }
+    std::array<Set, kSets> sets{};
+    std::array<uint8_t, kSets> victim{};
+    using History = std::array<asagiri_objects::PinDiag::History, 2 * kSets>;
+    std::unique_ptr<History> history;
+};
+
 struct Batch {
     void reset() noexcept;
+    bool w24_cb2 = false, w24_writes = false;
     size_t arena_bytes() const {
-        return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
+        return (objects.view ? sizeof(asagiri_objects::ViewLease) : 0) +
+               (wide_pins ? sizeof(PinCache) + (wide_pins->history ? sizeof(PinCache::History) : 0) : 0) +
+               (plan.shadow ? sizeof(*plan.shadow) : 0) +
+               (decode_diag ? sizeof(*decode_diag) : 0) + (pin_diag ? sizeof(*pin_diag) : 0) +
+               indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
                plan.subpage_digests.capacity() * sizeof(SubpageDigest) +
                plan.deferred_runs.capacity() * sizeof(BufferPlan::DeferredRun) +
                plan.hash_chunks.capacity() * sizeof(BufferPlan::HashChunk) +
@@ -329,7 +370,7 @@ struct Batch {
         BufferPlan::WriteStamp stamp{};
     };
     std::array<PaddedHit, 16> padded_hit_cache{};
-    uint32_t stage_memo_epoch = 1;
+    uint32_t stage_memo_epoch = 1, pin_cache_epoch = 1;
     struct ProgramCacheSlot {
         asagiri_vk::ShaderKey key;
         uint32_t epoch = 0;
@@ -368,10 +409,15 @@ struct Batch {
         const asagiri_objects::Payload* payload = nullptr;
         uint32_t epoch = 0;
     };
-    static constexpr size_t kPinCacheSlots = 256;
+    static constexpr size_t kPinCacheSlots = asagiri_objects::PinDiag::kSlots;
     std::array<PinCacheSlot, kPinCacheSlots> pin_cache{};
-    uint32_t pin_cache_epoch = 1;
+    std::unique_ptr<PinCache> wide_pins;
+    std::unique_ptr<asagiri_op::DecodeDiag> decode_diag;
+    std::unique_ptr<asagiri_objects::PinDiag> pin_diag;
     asagiri_objects::Snapshot objects;
+    asagiri_objects::PinCounts* bypass_pin(asagiri_object_kind kind) {
+        return pin_diag ? pin_diag->bypass(kind) : nullptr;
+    }
     asagiri_vk::ShaderSnapshot shaders;
     std::vector<Work> work;
     std::vector<Stage> stages;
@@ -418,6 +464,8 @@ struct Batch {
     uint64_t w24_first_use = 0, w24_uid_collision = 0, w24_serial_mismatch = 0;
     uint64_t w24_cb2_reject = 0, w24_write_reject = 0, w24_other_reject = 0;
     uint64_t w24_cb2_ubo = 0, w24_cb2_handle = 0, w24_cb2_changed = 0;
+    uint64_t w24_global_ssbo_rev = 0, w24_device_inputs_ineligible = 0;
+    uint64_t w24_ubo_binding_changed = 0, w24_page_stamp_failed = 0;
     uint64_t w24_write_ubo_rev = 0, w24_write_page_overlap = 0, w24_write_ssbo_host_tex = 0;
     uint64_t prof_lsh_miss_uid = 0, prof_lsh_miss_write = 0, prof_lsh_miss_cb2 = 0, prof_lsh_miss_dyn = 0, prof_lsh_miss_other = 0;
     uint64_t prof_prep_ops = 0, prof_prep_expanded = 0;
@@ -679,6 +727,7 @@ struct SlotStageSetCache {
 
 class Backend {
     friend struct PrepareTest;
+    friend struct Wave24Cb2Test;
     friend struct Wave13Test;
     friend struct Wave14Test;
     friend struct Wave15Test;
@@ -836,6 +885,7 @@ private:
     std::array<Image, 4> free_present_{};
     void recycle_present(Image& image);
 
+    const asagiri_objects::Payload* pin_wide(Batch&, asagiri_objects::Identity, std::string&);
     const asagiri_objects::Payload* pin_payload(Batch&, asagiri_objects::Identity, std::string&);
     bool capture_op(Batch&, const Op&, std::string&);
     const uint8_t* handle_slice(Batch&, uint64_t addr, uint64_t len) const;
