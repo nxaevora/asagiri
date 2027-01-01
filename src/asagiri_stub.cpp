@@ -225,6 +225,9 @@ constexpr const char* kSubmissionCommandListHeader = "asagiri_submission_submit:
 constexpr const char* kSubmissionCommandListDataNull = "asagiri_submission_submit: command list data is NULL";
 constexpr const char* kSubmissionWaitSemaphoresNull = "asagiri_submission_submit: wait_semaphores is NULL";
 constexpr const char* kSubmissionSignalSemaphoresNull = "asagiri_submission_submit: signal_semaphores is NULL";
+constexpr const char* kSubmissionHostBuffersNull = "asagiri_submission_submit: host_buffers is NULL";
+constexpr const char* kSubmissionHostBufferDataNull = "asagiri_submission_submit: host buffer data is NULL";
+constexpr const char* kSubmissionHostBufferSizeZero = "asagiri_submission_submit: host buffer size is 0";
 constexpr const char* kSubmissionTargetsNull = "asagiri_submission_submit: targets is NULL";
 constexpr const char* kSubmissionTargetHeader = "asagiri_submission_submit: invalid target header";
 constexpr const char* kSubmissionTargetNameNull = "asagiri_submission_submit: target name is NULL";
@@ -878,6 +881,15 @@ const char* validate_submission(const asagiri_submission* submission) {
     if (submission->signal_semaphore_count != 0 && submission->signal_semaphores == nullptr) {
         return kSubmissionSignalSemaphoresNull;
     }
+    if (submission->host_buffer_count != 0 && submission->host_buffers == nullptr) {
+        return kSubmissionHostBuffersNull;
+    }
+    for (uint32_t i = 0; i < submission->host_buffer_count; ++i) {
+        const asagiri_host_buffer_bind& host = submission->host_buffers[i];
+        if (host.data == nullptr) { return kSubmissionHostBufferDataNull; }
+        if (host.size == 0) { return kSubmissionHostBufferSizeZero; }
+        if (host.size > PTRDIFF_MAX) { return "asagiri_submission_submit: host buffer size exceeds address range"; }
+    }
     if (submission->target_count != 0 && submission->targets == nullptr) { return kSubmissionTargetsNull; }
     for (uint32_t i = 0; i < submission->target_count; ++i) {
         const asagiri_submission_target& target = submission->targets[i];
@@ -968,6 +980,15 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
             const std::string location = "offset " + std::to_string(op->offset) + ": " +
                                          asagiri_op::op_code_name(op->code) + " (code " +
                                          std::to_string(op->code) + "): ";
+            if ((op->code == asagiri_op::kNvnOpSetTexturePool || op->code == asagiri_op::kNvnOpSetSamplerPool) &&
+                error == "object_find failed") {
+                thread_local std::string reason;
+                reason = "asagiri_submission_submit: list " + std::to_string(i) + ": " + location +
+                         (op->code == asagiri_op::kNvnOpSetTexturePool ? "texture pool not found" : "sampler pool not found");
+                if (out_reason) { *out_reason = reason.c_str(); }
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING, reason.c_str());
+                return ASAGIRI_RESULT_UNSUPPORTED;
+            }
             return reject_list(instance, i, location + error, out_reason);
         }
     }
@@ -987,7 +1008,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         copy.entry_layout = source.entry_layout;
         copy.exit_layout = source.exit_layout;
         if (copy.name.starts_with(kPresentPrefix) ||
-            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.batch->bound_present_id.address)) {
+            (copy.name == ASAGIRI_TARGET_PRESENT && snapshot.batch->bound_present_id.address &&
+             (snapshot.is_frame_last || !snapshot.signal_semaphores.empty()))) {
             if (!snapshot.batch->present.empty() ||
                 (copy.name.starts_with(kPresentPrefix) && submission.target_count != 1)) {
                 return reject_submission(instance, "present must be the only target", out_reason,
@@ -1079,6 +1101,9 @@ bool record_snapshot(asagiri* instance, Snapshot& snapshot) {
     if (!backend.record(batch, cb, batch.initial, snapshot.stream, all, batch.error) ||
         !backend.preserve_feedback(batch, cb, batch.error) ||
         (!batch.present.empty() && !backend.display(batch, cb, batch.error))) { return false; }
+    for (const auto& target : snapshot.targets) {
+        if (!target.texture.address) { backend.transition_target(batch, cb, target.name, target.exit_layout); }
+    }
     if (!check(vk.endCommandBuffer(cb), "asagiri thread: vkEndCommandBuffer failed")) { return false; }
     if (!snapshot.writes.empty()) {
         asagiri_res::Buffer last_owner;
@@ -1484,6 +1509,7 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         Snapshot snapshot;
         auto batch = snapshot.batch = instance->take_batch();
         Rollback rollback{backend, serial, instance->profile.get(), batch->plan};
+        copy_host_overrides(*submission, batch->host_overrides);
         batch->plan.profile = instance->profile.get();
         batch->plan.serial = serial;
         batch->plan.sync_token = submission->sync_token;
@@ -1712,7 +1738,7 @@ extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const 
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
     try {
-        instance->backend.register_target({name, image, semaphore, layout, width, height, false, {}});
+        instance->backend.register_target({name, image, semaphore, layout, width, height, false, {}, {}, false, {}, {}});
         return ASAGIRI_RESULT_OK;
     } catch (const std::bad_alloc&) { return ASAGIRI_RESULT_OUT_OF_MEMORY; }
 }

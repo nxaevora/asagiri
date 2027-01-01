@@ -27,6 +27,7 @@ struct Fixture {
     std::map<std::pair<uint64_t, uint32_t>, asagiri_shader> program_shaders;
     asagiri_effect_point_fn effect = nullptr;
     asagiri_memory_find_run_fn find_run = nullptr;
+    std::vector<asagiri_host_buffer_bind> host_buffers;
     std::vector<uint8_t> pixels;
     std::vector<std::pair<uint64_t, uint64_t>> written;
     std::thread::id submitter = std::this_thread::get_id();

@@ -6,6 +6,7 @@
 #define VK_NO_PROTOTYPES
 #endif
 
+#include "host_buffer.h"
 #include "op_decode.h"
 
 #include <vulkan/vulkan.h>
@@ -111,6 +112,8 @@ struct BufferBinding {
     uint32_t generation = 0;
     uint32_t resolved = 0;
     bool has_native = false;
+    const uint8_t* host_data = nullptr;
+    uint64_t host_size = 0;
     bool operator==(const BufferBinding&) const = default;
 };
 
@@ -394,6 +397,7 @@ struct VkRecordContext {
     VkCommandFns functions;
     VkRecordLogFn log = nullptr;
     void* log_user_data = nullptr;
+    const std::vector<HostBufferOverride>* host_overrides = nullptr;
 };
 
 enum class VkRecordResultCode : uint32_t {

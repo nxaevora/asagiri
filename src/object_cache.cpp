@@ -116,6 +116,7 @@ const char* Cache::capture(const asagiri_op::DecodedOp& op, const asagiri_callba
         case kNvnOpSetTexturePool:
         case kNvnOpSetSamplerPool: {
             const auto& pool = std::get<Pool>(op.value);
+            if (!pool.pool) { return nullptr; }
             const Identity id{ASAGIRI_OBJECT_POOL, pool.pool, pool.generation};
             if (const char* error = pin(id, callbacks, user, out)) { return error; }
             const auto kind = op.code == kNvnOpSetTexturePool ? ASAGIRI_POOL_TEXTURE : ASAGIRI_POOL_SAMPLER;

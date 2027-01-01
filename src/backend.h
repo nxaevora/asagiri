@@ -170,6 +170,19 @@ struct IndexedStageData {
     StagingSlice texmap, funcs;
 };
 
+// A named V5 target may exist before the renderer has materialized a texture.
+// The registry, outstanding leases and submitted batches all hold references.
+struct TargetAllocation {
+    const VulkanLoader* vk;
+    VkDevice device;
+    asagiri_objects::Identity id;
+    VkFormat format;
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ~TargetAllocation();
+};
+
 struct NamedTargetEntry {
     std::string name;
     asagiri_vulkan_handle image = 0, semaphore = 0;
@@ -178,6 +191,7 @@ struct NamedTargetEntry {
     Image owned_image;
     asagiri_objects::Identity id{};
     bool released = false;
+    std::shared_ptr<TargetAllocation> allocation, leased;
 };
 
 struct Work {
@@ -284,6 +298,8 @@ struct LastStageHit {
 };
 
 struct Batch {
+    std::vector<HostBufferOverride> host_overrides;
+    std::vector<std::shared_ptr<TargetAllocation>> target_pins;
     void reset() noexcept;
     size_t arena_bytes() const {
         return indexed_stages.capacity() * sizeof(IndexedStageData) + indexed_samples.capacity() * sizeof(Sample) +
@@ -705,6 +721,7 @@ public:
     void warn_acquired();
     void import_target_layouts();
     void refresh_targets(Batch& batch);
+    void transition_target(Batch&, VkCommandBuffer, std::string_view name, uint32_t exit_layout);
 
 private:
     VkDevice device_{};
@@ -794,6 +811,8 @@ private:
     void fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op);
     std::mutex target_mutex_;
     std::vector<NamedTargetEntry> target_table_;
+    std::vector<std::shared_ptr<TargetAllocation>> target_images_;
+    uint32_t target_memory_type_ = 0;
     // Recorder-only snapshot, independent of registry changes during the callback.
     using EffectName = std::array<char, asagiri_op::kMaxSyntheticNameBytes + 1>;
     std::vector<EffectName> effect_names_;

@@ -373,7 +373,11 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto& pass = work.stages.append(batch.stages);
     pass.shader = memo.shader;
     const auto& meta = pass.shader->bindings;
-    const bool eligible = stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
+    // Host bytes are submission-local and never part of a persistent descriptor key.
+    const bool overridden = !batch.host_overrides.empty() &&
+        std::any_of(batch.host_overrides.begin(), batch.host_overrides.end(),
+                    [stage](const auto& bind) { return bind.stage == stage; });
+    const bool eligible = !overridden && stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
     if (!eligible && batch.plan.profile) {
         batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
     }
@@ -470,6 +474,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const auto& e = meta.entries[meta.dyn_cb_entries[d]];
         // Dynamic slots are always drawn from CB3..17 by copy_shader().
         const auto bank = e.source_bank - 3;
+        if (overridden && find_host_override(batch.host_overrides, stage, bank)) { continue; }
         const auto& raw = b.ubo[stage][bank];
         Span span = (b.ubo_mask[stage] & (1u << bank)) ? Span{raw.addr, raw.size} : Span{};
         const bool regular = candidate_hit && span.size &&
@@ -841,6 +846,16 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         const uint32_t bank = entry.source_bank, off = entry.source_offset;
         if (entry.kind == ASAGIRI_BINDING_CB) {
             const uint32_t bytes = std::clamp((off + 15u) & ~15u, 16u, 65536u);
+            if (overridden && bank >= 3 && bank <= 17) {
+                if (const auto* host = find_host_override(batch.host_overrides, stage, bank - 3)) {
+                    StagingSlice slice;
+                    if (!allocate(bytes, slice)) { return false; }
+                    std::memcpy(slice.mapped, host->bytes.data(), std::min<size_t>(bytes, host->bytes.size()));
+                    dst.host = host_info(slice, bytes);
+                    has_host_ubo = true;
+                    continue;
+                }
+            }
             const auto d = meta.dynamic_cb_slot[i];
             if (d != UINT8_MAX && (pass.dyn_padded_mask & (1u << d))) { continue; }
             auto span = bank_span(bank);
