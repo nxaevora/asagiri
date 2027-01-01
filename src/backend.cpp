@@ -244,10 +244,7 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
             return true;
         }
         case kNvnOpBindTexture: {
-            const auto tex = compact.copy_inline<BindTexture>();
-            if (tex.has_native && tex.resolved &&
-                !pin_payload(batch, {ASAGIRI_OBJECT_TEXTURE, tex.texture, tex.generation}, error)) { return false; }
-            return update.apply(tex);
+            return prepare_bind_texture(batch, candidate, compact.copy_inline<BindTexture>(), error);
         }
         case kNvnOpBindState: {
             const auto value = compact.bind_state(stream);
@@ -316,12 +313,29 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
     return prepare_expanded(batch, candidate, compact, stream, error);
 }
 
+bool Backend::prepare_bind_texture(Batch& batch, QueueState& candidate, const BindTexture& tex, std::string& error) {
+    if (tex.has_native && tex.resolved &&
+        !pin_payload(batch, {ASAGIRI_OBJECT_TEXTURE, tex.texture, tex.generation}, error)) { return false; }
+    static constexpr VkCommandFns unavailable{};
+    return InlineUpdate{candidate.state, vk_ ? &vk_->commands : &unavailable, error}.apply(tex);
+}
+
 const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, DecodedStream& stream,
                                          DecodedListRange list, std::string& error) {
     auto ops = std::span(stream.ops).subspan(list.op_begin, list.op_count);
     if (batch.plan.profile && batch.plan.profile->w24_diag) {
         size_t i = 0;
         while (i < ops.size()) {
+            if (ops[i].code == kBindTextureRun) {
+                const auto length = ops[i].texture_run.count;
+                if (length >= 2) {
+                    ++batch.prof_tex_run_count;
+                    batch.prof_tex_run_ops += length;
+                    batch.prof_tex_run_max = std::max<uint64_t>(batch.prof_tex_run_max, length);
+                }
+                ++i;
+                continue;
+            }
             if (ops[i].code != kNvnOpBindTexture) { ++i; continue; }
             size_t end = i + 1;
             while (end < ops.size() && ops[end].code == kNvnOpBindTexture) { ++end; }
@@ -335,14 +349,17 @@ const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, De
         }
     }
     PrepTimer timer(batch, batch.prof_state_ticks);
+    size_t logical_processed = 0;
     for (auto& op : ops) {
+        const size_t logical_op_count = op.code == kBindBufferRun ? op.bind_run.count :
+                                        op.code == kBindTextureRun ? op.texture_run.count : 1;
         if (batch.plan.profile) {
             switch (op.code) {
                 case kBindBufferRun:
                     ++batch.prof_bind_runs;
                     batch.prof_run_binds += op.bind_run.count;
-                    batch.prof_prep_ops += op.bind_run.count - 1;
                     break;
+                case kBindTextureRun: break;
                 case kNvnOpBindState: ++batch.prof_bind_state; break;
                 case kNvnOpBindProgram: ++batch.prof_bind_program; break;
                 case kNvnOpBindTexture: ++batch.prof_bind_tex; break;
@@ -350,12 +367,31 @@ const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, De
                 case kNvnOpBindVertexAttrib: ++batch.prof_bind_vertex; break;
             }
         }
+        if (op.code == kBindTextureRun) {
+            const auto [first, count] = op.texture_run;
+            size_t bind_index = 0;
+            for (const auto& entry : std::span(stream.texture_runs).subspan(first, count)) {
+                if (batch.plan.profile) { ++batch.prof_bind_tex; }
+                if (!prepare_bind_texture(batch, candidate, entry.bind, error)) {
+                    op.offset = entry.offset;
+                    op.code = kNvnOpBindTexture;
+                    op.flags = 0;
+                    std::memcpy(op.data, &entry.bind, sizeof(entry.bind));
+                    if (batch.plan.profile) { batch.prof_prep_ops += logical_processed + bind_index + 1; }
+                    return &op;
+                }
+                ++bind_index;
+            }
+            logical_processed += count;
+            continue;
+        }
         if (!prepare(batch, candidate, op, stream, error)) {
-            if (batch.plan.profile) { batch.prof_prep_ops += &op - ops.data() + 1; }
+            if (batch.plan.profile) { batch.prof_prep_ops += logical_processed + 1; }
             return &op;
         }
+        logical_processed += logical_op_count;
     }
-    if (batch.plan.profile) { batch.prof_prep_ops += ops.size(); }
+    if (batch.plan.profile) { batch.prof_prep_ops += logical_processed; }
     return nullptr;
 }
 
@@ -943,6 +979,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
             // Only the submitter publishes queue state. Work already owns
             // the shaders and descriptor inputs for this private replay.
             case kNvnOpBindTexture:
+            case kBindTextureRun:
             case kNvnOpBindImage:
             case kNvnOpSetTexturePool:
             case kNvnOpSetSamplerPool:

@@ -956,7 +956,7 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
         total_bytes += std::min(submission.command_lists[i].length, SIZE_MAX - total_bytes);
     }
     auto* reallocs = instance->profile ? &snapshot.batch->prof_decode_reallocs : nullptr;
-    stream.reserve_bytes(total_bytes, reallocs);
+    stream.reserve_bytes(total_bytes, reallocs, instance->w24.tex_run);
     std::string error;
     for (uint32_t i = 0; i < submission.command_list_count; ++i) {
         const asagiri_command_list& source = submission.command_lists[i];
@@ -964,7 +964,8 @@ asagiri_result prepare_submission(asagiri* instance, const asagiri_submission& s
             asagiri_res::BatchTimer timer(instance->profile != nullptr, snapshot.batch->prof_decode_ticks);
             if (!asagiri_op::decode_command_stream_append(static_cast<const uint8_t*>(source.data), source.length,
                                                            stream, error, reallocs,
-                                                           asagiri_op::ProgramDecode::Submission)) {
+                                                           asagiri_op::ProgramDecode::Submission,
+                                                           instance->w24.tex_run)) {
                 if (stream.status == asagiri_op::DecodeResultCode::OutOfMemory) {
                     return reject_submission(instance, kSubmissionOutOfMemory, out_reason, ASAGIRI_RESULT_OUT_OF_MEMORY);
                 }
@@ -1145,6 +1146,7 @@ void asagiri_thread_main(asagiri* instance) {
         auto& stream = snapshot.stream;
         const auto bytes = stream.ops.capacity() * sizeof(asagiri_op::CompactOp) +
                            stream.binds.capacity() * sizeof(asagiri_op::CompactBufferBind) +
+                           stream.texture_runs.capacity() * sizeof(asagiri_op::CompactTextureBind) +
                            stream.arena.capacity() * sizeof(uint64_t) +
                            stream.lists.capacity() * sizeof(asagiri_op::DecodedListRange);
         stream.clear();

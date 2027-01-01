@@ -723,6 +723,7 @@ private:
     TextureInitTracker submit_tex_init_{&memory_};
     std::vector<Span> pending_invalid_;
     bool validate_transfer(Batch& batch, const Op& op, std::string& error);
+    bool prepare_bind_texture(Batch&, QueueState&, const asagiri_op::BindTexture&, std::string&);
     bool validate_storage(Descriptor& dst, const Sample& sample, uint32_t flags, std::string& error);
     bool record_targets(Batch&, const State&, bool discard, std::string&);
     bool attachments(Batch& batch, const State& state, bool discard, bool preparing,

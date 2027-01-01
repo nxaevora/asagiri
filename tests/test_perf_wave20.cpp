@@ -157,6 +157,144 @@ void dense_binds(Fixture& f) {
     CHECK(b.binds.empty());
 }
 
+void texture_runs(Fixture& f) {
+    using namespace asagiri_op;
+    Backend backend;
+    asagiri_objects::Cache objects;
+    asagiri_create_info info{};
+    info.user_data = &f;
+    info.callbacks.object_find = Fixture::object;
+    backend.init(f.ctx.device, f.ctx.vk.loader, info, objects);
+    auto bind = [](Words& list, uint32_t stage, uint32_t slot, uint64_t handle) {
+        list.insert(list.end(), {kNvnOpBindTexture, 24, 24, 0, stage, slot, uint32_t(handle),
+                                 uint32_t(handle >> 32), 0, 0});
+    };
+    auto append_list = [&](const Words& words, DecodedStream& stream, bool compact) {
+        std::string error;
+        return decode_command_stream_append(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4,
+                                            stream, error, nullptr, ProgramDecode::Submission, compact);
+    };
+
+    Words first;
+    std::vector<size_t> prefix_ends;
+    bind(first, 1, 2, 0x10001); prefix_ends.push_back(first.size());
+    bind(first, 1, 2, 0x20002); prefix_ends.push_back(first.size());
+    bind(first, 1, 2, 0x20002); prefix_ends.push_back(first.size());
+    first.insert(first.end(), {kNvnOpSetAlphaRef, 8, 8, 0, bits(0.5f), 0}); prefix_ends.push_back(first.size());
+    bind(first, 2, 3, 0x30003); prefix_ends.push_back(first.size());
+    bind(first, 2, 3, 0x40004); prefix_ends.push_back(first.size());
+    first.insert(first.end(), {kNvnOpSetAlphaRef, 8, 8, 0, bits(0.25f), 0}); prefix_ends.push_back(first.size());
+    bind(first, 4, 5, 0x60006); prefix_ends.push_back(first.size());
+    Words second;
+    bind(second, 3, 4, 0x50005);
+
+    DecodedStream baseline, compact;
+    CHECK(append_list(first, baseline, false) && append_list(second, baseline, false));
+    CHECK(append_list(first, compact, true) && append_list(second, compact, true));
+    CHECK(baseline.lists.size() == 2 && compact.lists.size() == 2);
+    CHECK(baseline.lists[0].logical_count == 8 && compact.lists[0].logical_count == 8 &&
+          baseline.lists[1].logical_count == 1 && compact.lists[1].logical_count == 1);
+    CHECK(compact.lists[0].op_count == 5 && compact.lists[1].op_count == 1 &&
+          compact.texture_runs.size() == 5 && compact.ops[0].code == kBindTextureRun &&
+          compact.ops[2].code == kBindTextureRun && compact.ops[3].code == kNvnOpSetAlphaRef &&
+          compact.ops[4].code == kNvnOpBindTexture && compact.ops[5].code == kNvnOpBindTexture);
+    const auto [first_run, first_count] = compact.ops[0].texture_run;
+    const auto [second_run, second_count] = compact.ops[2].texture_run;
+    CHECK(first_run == 0 && first_count == 3 && compact.texture_runs[0].offset == 0 &&
+          compact.texture_runs[1].offset == 40 && compact.texture_runs[2].offset == 80);
+    CHECK(second_run == 3 && second_count == 2 && compact.texture_runs[3].offset == 144 &&
+          compact.texture_runs[4].offset == 184);
+
+    Batch base_batch, compact_batch;
+    Profile base_profile, compact_profile;
+    base_batch.plan.profile = &base_profile;
+    compact_batch.plan.profile = &compact_profile;
+    QueueState base_state, compact_state;
+    std::string prepare_error;
+    for (size_t i = 0; i < baseline.lists.size(); ++i) {
+        CHECK(!backend.prepare_stream(base_batch, base_state, baseline, baseline.lists[i], prepare_error));
+        CHECK(!backend.prepare_stream(compact_batch, compact_state, compact, compact.lists[i], prepare_error));
+        CHECK(base_state.state.bindings == compact_state.state.bindings &&
+              base_state.state.dirty_mask == compact_state.state.dirty_mask &&
+              base_state.state.dynamic_dirty_mask == compact_state.state.dynamic_dirty_mask);
+    }
+    auto expected = std::make_unique<State>(), replay = std::make_unique<State>();
+    for (size_t i = 0; i < baseline.lists.size(); ++i) {
+        std::string error;
+        CHECK(backend.record(base_batch, VK_NULL_HANDLE, *expected, baseline, baseline.lists[i], error));
+        CHECK(backend.record(compact_batch, VK_NULL_HANDLE, *replay, compact, compact.lists[i], error));
+        CHECK(expected->bindings == replay->bindings && expected->dirty_mask == replay->dirty_mask);
+    }
+    CHECK(base_state.state.bindings.cb2_rev[1] == 2 && base_state.state.bindings.cb2_rev[2] == 2 &&
+          base_state.state.bindings.cb2_rev[3] == 1 && base_state.state.bindings.cb2_rev[4] == 1);
+    CHECK(base_batch.prof_prep_ops == 9 && compact_batch.prof_prep_ops == 9 &&
+          base_batch.prof_bind_tex == 7 && compact_batch.prof_bind_tex == 7);
+
+    for (size_t prefix = 0; prefix < prefix_ends.size(); ++prefix) {
+        Words words(first.begin(), first.begin() + prefix_ends[prefix]);
+        DecodedStream base_prefix, compact_prefix;
+        CHECK(append_list(words, base_prefix, false) && append_list(words, compact_prefix, true));
+        CHECK(base_prefix.lists.front().logical_count == prefix + 1 &&
+              compact_prefix.lists.front().logical_count == prefix + 1);
+        QueueState base_prefix_state, compact_prefix_state;
+        Batch base_prefix_batch, compact_prefix_batch;
+        std::string prefix_error;
+        CHECK(!backend.prepare_stream(base_prefix_batch, base_prefix_state, base_prefix,
+                                      base_prefix.lists.front(), prefix_error));
+        CHECK(!backend.prepare_stream(compact_prefix_batch, compact_prefix_state, compact_prefix,
+                                      compact_prefix.lists.front(), prefix_error));
+        CHECK(base_prefix_state.state.bindings == compact_prefix_state.state.bindings &&
+              base_prefix_state.state.dirty_mask == compact_prefix_state.state.dirty_mask &&
+              base_prefix_state.state.dynamic_dirty_mask == compact_prefix_state.state.dynamic_dirty_mask);
+    }
+
+    auto native_bind = [&](Words& list, uint32_t slot, uint64_t handle, uint64_t object) {
+        list.insert(list.end(), {kNvnOpBindTexture, 48, 24, 24, 1, slot, uint32_t(handle),
+                                 uint32_t(handle >> 32), 0, 0, kNativeVersion, 24,
+                                 uint32_t(object), uint32_t(object >> 32), 1, 1});
+    };
+    Words pin_failure;
+    bind(pin_failure, 1, 0, 0x71001);
+    native_bind(pin_failure, 1, 0x72002, 0x7fffffff);
+    bind(pin_failure, 2, 2, 0x73003);
+    DecodedStream pin_base, pin_compact;
+    CHECK(append_list(pin_failure, pin_base, false) && append_list(pin_failure, pin_compact, true));
+    QueueState pin_base_state, pin_compact_state;
+    std::string base_error, compact_error;
+    const auto* base_bad = backend.prepare_stream(base_batch, pin_base_state, pin_base, pin_base.lists[0], base_error);
+    const auto* compact_bad = backend.prepare_stream(compact_batch, pin_compact_state, pin_compact,
+                                                      pin_compact.lists[0], compact_error);
+    CHECK(base_bad && compact_bad && base_bad->offset == 40 && compact_bad->offset == 40 &&
+          base_bad->code == compact_bad->code && base_error == compact_error);
+    CHECK(base_batch.prof_bind_tex == compact_batch.prof_bind_tex &&
+          base_batch.prof_prep_ops == compact_batch.prof_prep_ops);
+    CHECK(pin_base_state.state.bindings == pin_compact_state.state.bindings &&
+          pin_base_state.state.bindings.cb2_words[1][8] == 0x71001 &&
+          pin_base_state.state.bindings.cb2_words[1][10] == 0);
+
+    // A malformed append after a valid run must leave all earlier lists and
+    // run payload indices intact; runs never bridge separate list boundaries.
+    const auto saved_op_count = compact.ops.size();
+    const auto saved_runs = compact.texture_runs;
+    const auto saved_list_count = compact.lists.size();
+    Words malformed;
+    bind(malformed, 1, 2, 0x60006);
+    malformed.insert(malformed.end(), {kNvnOpBindTexture, 24});
+    std::string error;
+    CHECK(!decode_command_stream_append(reinterpret_cast<const uint8_t*>(malformed.data()), malformed.size() * 4,
+                                        compact, error, nullptr, ProgramDecode::Submission, true));
+    CHECK(!error.empty() && compact.ops.size() == saved_op_count &&
+          compact.texture_runs.size() == saved_runs.size() && compact.lists.size() == saved_list_count);
+    CHECK(compact.ops[0].code == kBindTextureRun && compact.ops[0].offset == 0 &&
+          compact.ops[2].code == kBindTextureRun && compact.ops[2].offset == 144);
+    CHECK(std::memcmp(compact.texture_runs.data(), saved_runs.data(),
+                      saved_runs.size() * sizeof(CompactTextureBind)) == 0);
+    compact.clear();
+    CHECK(compact.texture_runs.empty() && compact.ops.empty() && compact.lists.empty());
+    CHECK(append_list(first, compact, true) && compact.texture_runs.size() == 5 &&
+          compact.ops[0].texture_run.first == 0);
+}
+
 void stamps() {
     constexpr uint64_t base = 0x800000, region = 65536;
     auto storage = std::make_unique<BufferPlan>();
@@ -282,6 +420,7 @@ int main() {
     auto f = std::make_unique<Fixture>();
     CHECK(f->init());
     setup(*f);
+    texture_runs(*f);
     dense_binds(*f);
     CHECK(f->submit(draw(0, kScaled), kTarget) && verify(*f, 0));
 }

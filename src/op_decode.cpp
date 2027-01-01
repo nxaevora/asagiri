@@ -1358,7 +1358,7 @@ DecodeResult decode_command_list(const uint8_t* data, size_t length) {
     }
 }
 
-void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
+void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs, bool texture_runs_enabled) {
     // Estimate one op per 32 wire bytes. Cap the estimate at 2.5 MiB so
     // lists dominated by large payloads leave room for the arena.
     // A growing sequence of short lists must not copy the entire prefix on each append.
@@ -1373,16 +1373,20 @@ void DecodedStream::reserve_bytes(size_t bytes, uint64_t* reallocs) {
     };
     grow(ops, std::min<size_t>(bytes / 32, 40 * 1024));
     grow(arena, bytes / 16);
+    if (texture_runs_enabled) { grow(texture_runs, std::min<size_t>(bytes / 48, 40 * 1024)); }
 }
 
 bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStream& out, std::string& error,
-                                  uint64_t* reallocs, ProgramDecode programs) {
+                                  uint64_t* reallocs, ProgramDecode programs, bool texture_runs_enabled) {
     const size_t begin = out.ops.size(), first_word = out.arena.size(), first_bind = out.binds.size();
+    const size_t first_texture_run = out.texture_runs.size();
+    size_t logical_count = 0;
     error.clear();
     try {
-        if (data && length) { out.reserve_bytes(length, reallocs); }
+        if (data && length) { out.reserve_bytes(length, reallocs, texture_runs_enabled); }
         auto result = walk(data, length, [&]<class T>(auto code, auto offset, auto p, auto raw, auto native,
                                                       auto decode, EntryError& err) {
+            ++logical_count;
             static_assert(std::is_trivially_copyable_v<T>);
             if constexpr (std::is_same_v<T, BindBuffer>) {
                 if (programs == ProgramDecode::Submission && raw >= kLegacyBindBufferBytes) {
@@ -1518,7 +1522,35 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
         });
         out.status = result.code;
         if (result.code == DecodeResultCode::Ok) {
-            out.lists.push_back({uint32_t(begin), uint32_t(out.ops.size() - begin)});
+            const size_t end = out.ops.size();
+            if (texture_runs_enabled && programs == ProgramDecode::Submission) {
+                size_t read = begin, write = begin;
+                while (read < end) {
+                    size_t run_end = read + 1;
+                    if (out.ops[read].code == kNvnOpBindTexture) {
+                        while (run_end < end && out.ops[run_end].code == kNvnOpBindTexture) { ++run_end; }
+                    }
+                    const size_t count = run_end - read;
+                    if (count >= 2 && out.ops[read].code == kNvnOpBindTexture) {
+                        if (out.texture_runs.size() > UINT32_MAX || count > UINT32_MAX) { throw std::bad_alloc(); }
+                        const uint32_t first = uint32_t(out.texture_runs.size());
+                        for (size_t i = read; i < run_end; ++i) {
+                            out.texture_runs.push_back({out.ops[i].offset, out.ops[i].copy_inline<BindTexture>()});
+                        }
+                        CompactOp compact = out.ops[read];
+                        compact.code = kBindTextureRun;
+                        compact.flags = 0;
+                        compact.texture_run = {first, uint32_t(count)};
+                        out.ops[write++] = compact;
+                    } else {
+                        out.ops[write++] = out.ops[read];
+                    }
+                    read = run_end;
+                }
+                out.ops.resize(write);
+            }
+            if (logical_count > UINT32_MAX) { throw std::bad_alloc(); }
+            out.lists.push_back({uint32_t(begin), uint32_t(out.ops.size() - begin), uint32_t(logical_count)});
             return true;
         }
         error = std::move(result.error);
@@ -1526,6 +1558,7 @@ bool decode_command_stream_append(const uint8_t* data, size_t length, DecodedStr
         out.status = DecodeResultCode::OutOfMemory;
     }
     out.binds.resize(first_bind);
+    out.texture_runs.resize(first_texture_run);
     out.ops.resize(begin);
     out.arena.resize(first_word);
     return false;
