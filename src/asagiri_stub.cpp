@@ -161,7 +161,7 @@ struct asagiri {
         bool diag = false;
     } w24;
     std::unique_ptr<Profile> profile;
-    bool stage_diag = false;
+    bool stage_diag = false, wide_pins = false;
     // Only rollback and completion fold totals here, under record_mutex.
     std::unique_ptr<asagiri_res::BufferWindow> buffer_window;
     std::unique_ptr<DecodeStudy> decode;
@@ -1669,6 +1669,16 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
         } else if (Profile::enabled(direct) || Profile::enabled(alias)) {
             instance->decode = std::make_unique<DecodeStudy>();
         }
+        const auto* pins = std::getenv("ASAGIRI_W26_PIN_CACHE");
+        const auto* pins_alias = std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE");
+        if (!valid(pins) || !valid(pins_alias) || (pins && pins_alias && std::strcmp(pins, pins_alias))) {
+            if (instance->callbacks.log) {
+                instance->callbacks.log(instance->user_data, ASAGIRI_LOG_WARNING,
+                                        "Invalid or conflicting ASAGIRI_W26_PIN_CACHE settings, disabled");
+            }
+        } else {
+            instance->wide_pins = Profile::enabled(pins) || Profile::enabled(pins_alias);
+        }
         if (Profile::enabled(std::getenv("ASAGIRI_W26_PIN_DIAG")) ||
             Profile::enabled(std::getenv("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG"))) {
             instance->rejected_pins = std::make_unique<asagiri_objects::PinWindow>();
@@ -1842,6 +1852,12 @@ extern "C" asagiri_result asagiri_submission_submit(asagiri* instance, const asa
         }
         if (instance->rejected_pins && !batch->pin_diag) {
             batch->pin_diag = std::make_unique<asagiri_objects::PinDiag>();
+        }
+        if (instance->wide_pins && !batch->wide_pins) {
+            batch->wide_pins = std::make_unique<asagiri_res::PinCache>();
+            if (batch->pin_diag) {
+                batch->wide_pins->history = std::make_unique<asagiri_res::PinCache::History>();
+            }
         }
         if (instance->stage_diag) { batch->plan.diag.emplace(); }
         if (instance->buffer_window && !batch->plan.shadow) {

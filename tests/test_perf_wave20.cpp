@@ -9,6 +9,7 @@
 #include <string>
 
 asagiri_res::BufferCache& asagiri_test_buffers(asagiri*);
+const void* asagiri_test_pooled_batch(asagiri*);
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
 const asagiri_res::QueueState& asagiri_test_queue_state(asagiri*);
 size_t asagiri_test_last_texture_run_count(asagiri*);
@@ -388,7 +389,7 @@ struct TextureRunSubmission {
 
 static std::string pin_log, decode_log;
 
-TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) {
+TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false, bool wide = false) {
     set_test_env("ASAGIRI_PROFILE", "1");
     set_test_env("SNX_ARCEUS_ASAGIRI_PROFILE", nullptr);
     set_test_env("ASAGIRI_W24_TEX_RUN", enabled ? "1" : "0");
@@ -460,6 +461,9 @@ TextureRunSubmission submit_texture_run(bool enabled, bool fail_middle = false) 
     }
     CHECK(result.submitted && verify(f, 0));
     asagiri_test_wait_retired(f.instance);
+    const auto* pooled = static_cast<const Batch*>(asagiri_test_pooled_batch(f.instance));
+    CHECK(pooled && bool(pooled->wide_pins) == wide);
+    if (wide) { CHECK(bool(pooled->wide_pins->history) == bool(pooled->pin_diag)); }
     result.pixels = f.pixels;
     const auto* profile = asagiri_test_profile(f.instance);
     result.bind_tex = profile->bind_tex.load(std::memory_order_relaxed);
@@ -471,12 +475,17 @@ void end_to_end_texture_runs() {
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "0");
     set_test_env("ASAGIRI_W26_DECODE_DIAG", "0");
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG", "1");
+    set_test_env("ASAGIRI_W26_PIN_CACHE", "true");
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", nullptr);
     const auto baseline = submit_texture_run(false);
     CHECK(decode_log.empty());
     set_test_env("ASAGIRI_W26_DECODE_DIAG", nullptr);
     CHECK(pin_log.empty());
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_DIAG", "1");
-    const auto compact = submit_texture_run(true);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", "1");
+    const auto compact = submit_texture_run(true, false, true);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", nullptr);
     CHECK(decode_log.find("batches=1 frames=1 rejected=0 mismatches=0 saturated=0 attempts=1 commits=1 failures=0") != std::string::npos);
     CHECK(decode_log.find(" probed=1 ") != std::string::npos && decode_log.find(" draw=1 ") != std::string::npos);
     set_test_env("SNX_ARCEUS_ASAGIRI_W26_DECODE_DIAG", nullptr);
@@ -516,7 +525,9 @@ void end_to_end_texture_runs() {
     set_test_env("ASAGIRI_W26_PIN_DIAG", "1");
     CHECK(decode_log.empty());
     set_test_env("ASAGIRI_W26_DECODE_DIAG", "1");
-    const auto failed_compact = submit_texture_run(true, true);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", "1");
+    const auto failed_compact = submit_texture_run(true, true, true);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", nullptr);
     CHECK(decode_log.find("batches=1 frames=0 rejected=1 mismatches=0 saturated=0 attempts=1 commits=1 failures=0") != std::string::npos);
     set_test_env("ASAGIRI_W26_DECODE_DIAG", nullptr);
     CHECK(pin_log.find("kind=all rejected=1 batches=1 frames=0 mismatches=0") != std::string::npos &&
@@ -534,6 +545,14 @@ void end_to_end_texture_runs() {
           failed_baseline.object_calls.size() == 6 &&
           failed_baseline.object_calls[4].first == kTarget + 0x100 &&
           failed_baseline.object_calls[5].first == 0x7fffffff);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", "1");
+    const auto wide = submit_texture_run(false, false, true);
+    CHECK(wide.pixels == baseline.pixels && wide.object_calls == baseline.object_calls &&
+          wide.state.bindings == baseline.state.bindings);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", "0");
+    CHECK(submit_texture_run(false).object_calls == baseline.object_calls);
+    set_test_env("ASAGIRI_W26_PIN_CACHE", nullptr);
+    set_test_env("SNX_ARCEUS_ASAGIRI_W26_PIN_CACHE", nullptr);
     set_test_env("ASAGIRI_W24_TEX_RUN", nullptr);
     set_test_env("ASAGIRI_PROFILE", nullptr);
 }

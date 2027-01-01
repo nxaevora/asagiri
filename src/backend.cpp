@@ -100,6 +100,7 @@ void Backend::apply_invalidations(const Batch& batch) {
 }
 
 const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    if (batch.wide_pins) { return pin_wide(batch, id, error); }
     const size_t idx = (((id.address * 0x9e3779b185ebca87ull) ^
                          (id.generation * 0xbf58476d1ce4e5b9ull) ^
                          uint64_t(id.kind)) >> 56) & (Batch::kPinCacheSlots - 1);
@@ -142,6 +143,62 @@ const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objec
         h.last = d.sequence;
     }
     if (payload) { slot = {id, payload, batch.pin_cache_epoch}; }
+    return payload;
+}
+
+const asagiri_objects::Payload* Backend::pin_wide(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    auto& cache = *batch.wide_pins;
+    const auto set = PinCache::index(id);
+    auto& ways = cache.sets[set].ways;
+    const auto epoch = batch.pin_cache_epoch;
+    auto* diag = batch.pin_diag.get();
+    auto* counts = diag ? &diag->kinds[id.kind] : nullptr;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!ways[i].matches(id, epoch)) { continue; }
+        cache.victim[set] = i ^ 1;
+        if (counts) {
+            ++counts->hit;
+            (*cache.history)[2 * set + i].last = ++diag->sequence;
+        }
+        return ways[i].payload;
+    }
+
+    // Stale ways always win over a live victim. Only a successful pin
+    // installs a hint, so a failed callback cannot displace either way.
+    const unsigned i = ways[0].epoch != epoch ? 0 : ways[1].epoch != epoch ? 1 : cache.victim[set];
+    auto& slot = ways[i];
+    if (counts) {
+        ++diag->sequence;
+        if (!slot.epoch) { ++counts->empty; }
+        else if (slot.epoch != epoch) { ++counts->stale; }
+        else { ++counts->replacement; }
+    }
+    const auto snapshots = counts ? counts->snapshot : 0;
+    const asagiri_objects::Payload* payload = nullptr;
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload, counts)) {
+        error = reason;
+        return nullptr;
+    }
+    if (!payload) { return nullptr; }
+    if (counts) {
+        auto& history = (*cache.history)[2 * set + i];
+        if (slot.epoch == epoch) {
+            if (counts->snapshot != snapshots) {
+                ++counts->replaced_snapshot;
+                if (history.victim_last && history.victim == id) {
+                    const auto gap = diag->sequence - history.victim_last;
+                    ++(gap <= 8 ? counts->recent : gap <= 64 ? counts->medium_gap : counts->long_gap);
+                }
+            }
+            history.victim = {slot.kind, slot.address, slot.generation};
+            history.victim_last = history.last;
+        } else {
+            history.victim_last = 0;
+        }
+        history.last = diag->sequence;
+    }
+    slot = {id.address, id.generation, payload, id.kind, epoch};
+    cache.victim[set] = i ^ 1;
     return payload;
 }
 
@@ -869,6 +926,7 @@ void Batch::reset() noexcept {
     if (pin_diag) { *pin_diag = {}; }
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});
+        if (wide_pins) { wide_pins->sets.fill({}); }
         pin_cache_epoch = 1;
     }
     objects.clear();
