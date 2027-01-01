@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "target_image.h"
 
 #include <cstring>
 
@@ -90,37 +91,97 @@ void Backend::register_target(NamedTargetEntry target) {
     else { target_table_.push_back(std::move(target)); }
 }
 
+TargetAllocation::~TargetAllocation() {
+    if (image) { target_image_destroy(*vk, device, image, memory); }
+}
+
 void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
     const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, op.texture, op.generation};
     const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
-    std::lock_guard lock(target_mutex_);
+    std::unique_lock lock(target_mutex_);
     auto* entry = find_target(op.view());
     if (!entry) {
         entry = &target_table_.emplace_back();
         entry->name = op.view();
     }
-    if (entry->acquired || entry->released) { return; }
-    if (entry->owned_image && entry->id != id) {
+    if ((entry->acquired && !entry->leased) || entry->released) { return; }
+    if (entry->id != id) {
+        if (entry->allocation) { batch.target_pins.push_back(std::move(entry->allocation)); }
+        if (entry->owned_image) { batch.pin(entry->owned_image); }
         entry->owned_image.reset();
         entry->image = 0;
-        entry->layout = 0;
+        entry->layout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
     entry->id = id;
     entry->width = desc.width;
     entry->height = desc.height;
     entry->semaphore = 0;
+
+    // A rendered texture or display lease takes precedence over a stand-alone target.
+    if (entry->owned_image || textures_.existing(desc, id.generation) ||
+        (op.view() == ASAGIRI_TARGET_PRESENT && !batch.present.empty())) { return; }
+    if (!entry->allocation) {
+        for (const auto& cached : target_images_) {
+            if (cached->id == id) { entry->allocation = cached; break; }
+        }
+    }
+    if (!entry->allocation) {
+        const VkFormat format = nvn_format_to_vk(desc.format, desc.depth_stencil != 0);
+        auto allocation = std::make_shared<TargetAllocation>();
+        allocation->device = device_;
+        allocation->vk = vk_;
+        allocation->id = id;
+        allocation->format = format;
+        TargetImageHandle handle;
+        TargetImageCreateError error;
+        if (!target_image_create(*vk_, device_, target_memory_type_, desc.width, desc.height,
+                                 format, desc.depth_stencil != 0, handle, error)) {
+            lock.unlock();
+            callbacks_.log(user_, ASAGIRI_LOG_ERROR, error.stage ? error.stage : "target image creation failed");
+            return;
+        }
+        allocation->image = handle.image;
+        allocation->memory = handle.memory;
+        target_images_.push_back(allocation);
+        entry->allocation = std::move(allocation);
+    }
+    entry->image = reinterpret_cast<uintptr_t>(entry->allocation->image);
+    entry->layout = entry->allocation->layout;
+    batch.target_pins.push_back(entry->allocation);
 }
 
-// Binds may precede the draw that first creates the image. Never allocate a
-// texture just to give it a name. Only the recorder reads live layout state.
+void Backend::transition_target(Batch& batch, VkCommandBuffer cb, std::string_view name, uint32_t exit_layout) {
+    std::lock_guard lock(target_mutex_);
+    auto* entry = find_target(name);
+    if (!entry || !entry->allocation || entry->acquired || exit_layout == VK_IMAGE_LAYOUT_UNDEFINED) { return; }
+    auto& image = *entry->allocation;
+    if (image.layout == exit_layout) { return; }
+    batch.target_pins.push_back(entry->allocation);
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.oldLayout = static_cast<VkImageLayout>(image.layout);
+    barrier.newLayout = static_cast<VkImageLayout>(exit_layout);
+    barrier.srcAccessMask = image.layout ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
+    barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image.image;
+    barrier.subresourceRange = {target_image_aspect_mask(image.format), 0, 1, 0, 1};
+    vk_->cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                            0, 0, nullptr, 0, nullptr, 1, &barrier);
+    image.layout = entry->layout = exit_layout;
+}
+
 void Backend::refresh_targets(Batch& batch) {
     std::lock_guard lock(target_mutex_);
+    // The last batch reference drops only after its fence and submission_done.
+    std::erase_if(target_images_, [](const auto& image) { return image.use_count() == 1; });
     for (auto& entry : target_table_) {
         if (entry.acquired || entry.released || !entry.id.address) { continue; }
         if (auto it = batch.objects.find(entry.id); it != batch.objects.end()) {
             const auto& desc = std::get<asagiri_texture_desc>(*it->second);
             auto image = textures_.existing(desc, entry.id.generation);
             if (image || entry.owned_image) {
+                entry.allocation.reset();
                 entry.owned_image = std::move(image);
                 entry.image = entry.owned_image ? reinterpret_cast<uintptr_t>(entry.owned_image->image) : 0;
             }
@@ -172,6 +233,7 @@ void Backend::fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_
         for (uint32_t i = 0; i < count; ++i) {
             auto& e = target_table_[i];
             if (e.owned_image) { batch.pin(e.owned_image); }
+            if (e.allocation) { batch.target_pins.push_back(e.allocation); }
             std::memcpy(labels[i].data(), e.name.c_str(), e.name.size() + 1);
             targets[i] = {sizeof(asagiri_target), ASAGIRI_INTERFACE_VERSION, labels[i].data(),
                           e.image, e.semaphore, e.layout, e.width, e.height};
@@ -209,6 +271,7 @@ asagiri_result Backend::acquire(asagiri_target& target, const char*& reason) {
     }
     if (entry->acquired) { reason = "target is already acquired"; return ASAGIRI_RESULT_INVALID_ARGUMENT; }
     entry->acquired = true;
+    entry->leased = entry->allocation;
     target.image = entry->image;
     target.semaphore = entry->semaphore;
     target.layout = entry->layout;
@@ -244,7 +307,14 @@ asagiri_result Backend::release(const asagiri_target& target, const char*& reaso
     std::lock_guard registry(target_mutex_);
     auto* entry = find_target(target.name);
     if (!entry) { reason = "unknown target name"; return ASAGIRI_RESULT_UNSUPPORTED; }
-    if (!entry->acquired || entry->image != target.image) {
+    if (entry->leased && reinterpret_cast<uintptr_t>(entry->leased->image) == target.image) {
+        entry->leased->layout = target.layout;
+        if (entry->allocation == entry->leased) { entry->layout = target.layout; }
+        entry->leased.reset();
+        entry->acquired = false;
+        return ASAGIRI_RESULT_OK;
+    }
+    if (!entry->acquired || entry->leased || entry->image != target.image) {
         reason = "target not acquired or image mismatch";
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }

@@ -663,6 +663,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
             const auto slot = std::countr_zero(bits);
             VkBuffer vertex = constants_buffer();
             VkDeviceSize offset = kConstVertexOffset;
+            VkDeviceSize size = kConstRsOffset - kConstVertexOffset;
             if (slot != 16) {
                 const auto source = bindings.source[slot];
                 const auto scale = bindings.scale[slot];
@@ -678,16 +679,18 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                     if (!buffer) { error = "missing vertex stream"; return false; }
                     vertex = buffer->buffer;
                     offset = b.addr - buffer->start;
+                    size = b.size;
                     if (scale != VertexScale::None &&
                         !scale_vertex(batch, cb, scale, b.size, vertex, offset, error)) {
                         return false;
                     }
                 }
             }
-            if (vertex != shadow.vertices[slot] || offset != shadow.offsets[slot]) {
+            if (vertex != shadow.vertices[slot] || offset != shadow.offsets[slot] || size != shadow.sizes[slot]) {
                 changed |= 1u << slot;
                 shadow.vertices[slot] = vertex;
                 shadow.offsets[slot] = offset;
+                shadow.sizes[slot] = size;
             }
         }
         shadow.vb_used_mask = bindings.used_mask;
@@ -696,7 +699,14 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         while (changed) {
             const uint32_t first = std::countr_zero(changed);
             const uint32_t count = std::countr_one(changed >> first);
-            vk_->cmdBindVertexBuffers(cb, first, count, shadow.vertices + first, shadow.offsets + first);
+            // A single VkBuffer can also hold unrelated uniforms and transfer destinations.
+            // Limit vertex fetches to the guest stream instead of the remainder of the allocation.
+            if (vk_->cmdBindVertexBuffers2) {
+                vk_->cmdBindVertexBuffers2(cb, first, count, shadow.vertices + first, shadow.offsets + first,
+                                           shadow.sizes + first, nullptr);
+            } else {
+                vk_->cmdBindVertexBuffers(cb, first, count, shadow.vertices + first, shadow.offsets + first);
+            }
             changed &= ~(((1u << count) - 1) << first);
         }
         if (draw->kind >= kDrawKindIndexed) {

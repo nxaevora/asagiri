@@ -48,6 +48,7 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     device_ = device;
     vk_ = &vk;
     user_ = info.user_data;
+    target_memory_type_ = info.device_memory_type_index;
     callbacks_ = info.callbacks;
     objects_ = &cache;
     memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent);
@@ -127,6 +128,7 @@ bool Backend::capture_op(Batch& batch, const Op& op, std::string& error) {
         case kNvnOpSetTexturePool:
         case kNvnOpSetSamplerPool: {
             const auto& pool = std::get<Pool>(op.value);
+            if (!pool.pool) { return true; }
             const auto* payload = pin(ASAGIRI_OBJECT_POOL, pool.pool, pool.generation);
             if (!payload) { return false; }
             const auto kind = op.code == kNvnOpSetTexturePool ? ASAGIRI_POOL_TEXTURE : ASAGIRI_POOL_SAMPLER;
@@ -749,6 +751,8 @@ void Batch::reset() noexcept {
         pin_cache.fill({});
         pin_cache_epoch = 1;
     }
+    target_pins.clear();
+    host_overrides.clear();
     objects.clear();
     shaders.clear();
     work.clear();

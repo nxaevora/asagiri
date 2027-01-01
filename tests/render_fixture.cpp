@@ -18,6 +18,8 @@ bool Fixture::submit(const std::vector<uint32_t>& list, uint64_t present_object,
     asagiri_submission submission{};
     submission.size = sizeof(submission);
     submission.version = ASAGIRI_INTERFACE_VERSION;
+    submission.host_buffers = host_buffers.data();
+    submission.host_buffer_count = uint32_t(host_buffers.size());
     submission.sync_token = ++serial;
     submission.completion_fence = handle_to_u64(fence);
     if (!list.empty()) { extra.insert(extra.begin(), commands); }

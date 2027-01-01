@@ -62,6 +62,7 @@ add_library(asagiri STATIC
     src/object_cache.cpp
     src/op_decode.cpp
     src/range_table.cpp
+    src/target_image.cpp
     src/vk_record.cpp
     src/vulkan_loader.cpp
 )
@@ -134,6 +135,7 @@ if(ASAGIRI_BUILD_TESTS)
     endfunction()
 
     asagiri_vulkan_test(vulkan_loader)
+    asagiri_vulkan_test(host_buffer)
     asagiri_vulkan_test(targets)
     asagiri_vulkan_test(v4_real_effect_point tests/render_fixture.cpp)
     asagiri_vulkan_test(dual_source tests/render_fixture.cpp)

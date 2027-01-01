@@ -13,6 +13,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const char* name,
@@ -23,6 +24,7 @@ extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const 
 namespace {
 
 constexpr int kWaitTimeoutSeconds = 30;
+constexpr uint32_t kTestDeviceMemoryType = 5;
 int failures = 0;
 
 void expect_result(const char* what, asagiri_result got, asagiri_result want) {
@@ -93,6 +95,7 @@ struct LogState {
     std::thread::id ready_thread;
     asagiri_vulkan_handle ready_handle = 0;
     uint32_t ready_handle_count = 0;
+    int ready_count = 0;
     bool texture_present = false;
     uint64_t texture_address = 0;
     uint32_t texture_generation = 0;
@@ -124,6 +127,12 @@ struct LogState {
         return cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds), [this, token] {
             return std::find(done_tokens.begin(), done_tokens.end(), token) != done_tokens.end();
         });
+    }
+
+    bool wait_for_ready(int count) {
+        std::unique_lock<std::mutex> lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(kWaitTimeoutSeconds),
+                           [this, count] { return ready_count >= count; });
     }
 
     std::vector<EffectRecord> effects_copy() {
@@ -233,6 +242,8 @@ void on_command_buffers_ready(void* user_data, uint64_t sync_token, const asagir
     state->ready_thread = std::this_thread::get_id();
     state->ready_handle_count = handle_count;
     state->ready_handle = handle_count != 0 && handles != nullptr ? handles[0] : 0;
+    state->ready_count++;
+    state->cv.notify_all();
 }
 
 asagiri_result dummy_submit_readback(void*, asagiri_vulkan_handle, asagiri_vulkan_handle) {
@@ -273,8 +284,172 @@ VkResult VKAPI_CALL fake_end_command_buffer(VkCommandBuffer buffer) {
     return VK_SUCCESS;
 }
 
+std::atomic<bool> g_hold_completions{false};
+
 VkResult VKAPI_CALL fake_wait_for_fences(VkDevice, uint32_t, const VkFence*, VkBool32, uint64_t) {
+    while (g_hold_completions.load()) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
     return VK_SUCCESS;
+}
+
+struct FakeCreatedImage {
+    VkImage image = VK_NULL_HANDLE;
+    VkImageType image_type = VK_IMAGE_TYPE_2D;
+    VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    VkImageUsageFlags usage = 0;
+};
+
+struct FakeAllocation {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    uint32_t memory_type_index = 0;
+};
+
+struct FakeBarrierRecord {
+    VkCommandBuffer command_buffer = VK_NULL_HANDLE;
+    VkImageMemoryBarrier barrier{};
+};
+
+std::mutex g_fake_vk_mutex;
+std::vector<FakeCreatedImage> g_created_images;
+std::vector<FakeAllocation> g_allocations;
+std::vector<VkImage> g_destroyed_images;
+std::vector<VkDeviceMemory> g_freed_memories;
+std::vector<std::pair<VkImage, VkDeviceMemory>> g_image_memory;
+std::vector<FakeBarrierRecord> g_barrier_records;
+uint64_t g_next_fake_image = 0x110000;
+uint64_t g_next_fake_memory = 0x210000;
+std::atomic<int> g_fail_allocate_memory{0};
+std::atomic<int> g_fail_bind_image_memory{0};
+
+void reset_fake_vk() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    g_created_images.clear();
+    g_allocations.clear();
+    g_destroyed_images.clear();
+    g_freed_memories.clear();
+    g_image_memory.clear();
+    g_barrier_records.clear();
+    g_next_fake_image = 0x110000;
+    g_next_fake_memory = 0x210000;
+    g_fail_allocate_memory.store(0);
+    g_fail_bind_image_memory.store(0);
+    g_hold_completions.store(false);
+}
+
+VkResult VKAPI_CALL fake_create_image(VkDevice, const VkImageCreateInfo* info, const VkAllocationCallbacks*,
+                                      VkImage* out_image) {
+    if (info == nullptr || out_image == nullptr) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    FakeCreatedImage record;
+    record.image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(g_next_fake_image++));
+    record.image_type = info->imageType;
+    record.tiling = info->tiling;
+    record.format = info->format;
+    record.width = info->extent.width;
+    record.height = info->extent.height;
+    record.usage = info->usage;
+    g_created_images.push_back(record);
+    *out_image = record.image;
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_image(VkDevice, VkImage image, const VkAllocationCallbacks*) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    g_destroyed_images.push_back(image);
+}
+
+void VKAPI_CALL fake_get_image_memory_requirements(VkDevice, VkImage, VkMemoryRequirements* out_requirements) {
+    if (out_requirements == nullptr) { return; }
+    out_requirements->size = 0x1000;
+    out_requirements->alignment = 0x1000;
+    out_requirements->memoryTypeBits = 0xFFu;
+}
+
+VkResult VKAPI_CALL fake_allocate_memory(VkDevice, const VkMemoryAllocateInfo* info,
+                                         const VkAllocationCallbacks*, VkDeviceMemory* out_memory) {
+    if (g_fail_allocate_memory.exchange(0) > 0) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    if (info == nullptr || out_memory == nullptr) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    FakeAllocation record;
+    record.memory = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(g_next_fake_memory++));
+    record.memory_type_index = info->memoryTypeIndex;
+    g_allocations.push_back(record);
+    *out_memory = record.memory;
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_free_memory(VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    g_freed_memories.push_back(memory);
+}
+
+VkResult VKAPI_CALL fake_bind_image_memory(VkDevice, VkImage image, VkDeviceMemory memory, VkDeviceSize) {
+    if (g_fail_bind_image_memory.exchange(0) > 0) { return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    g_image_memory.emplace_back(image, memory);
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_cmd_pipeline_barrier(VkCommandBuffer command_buffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                          VkDependencyFlags, uint32_t memory_barrier_count,
+                                          const VkMemoryBarrier*, uint32_t buffer_memory_barrier_count,
+                                          const VkBufferMemoryBarrier*, uint32_t image_memory_barrier_count,
+                                          const VkImageMemoryBarrier* image_memory_barriers) {
+    (void)memory_barrier_count;
+    (void)buffer_memory_barrier_count;
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    if (image_memory_barriers == nullptr) { return; }
+    for (uint32_t i = 0; i < image_memory_barrier_count; ++i) {
+        FakeBarrierRecord record;
+        record.command_buffer = command_buffer;
+        record.barrier = image_memory_barriers[i];
+        g_barrier_records.push_back(record);
+    }
+}
+
+std::vector<FakeCreatedImage> fake_created_images_copy() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_created_images;
+}
+
+std::vector<FakeAllocation> fake_allocations_copy() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_allocations;
+}
+
+std::vector<FakeBarrierRecord> fake_barrier_records_copy() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_barrier_records;
+}
+
+VkDeviceMemory fake_memory_for_image(VkImage image) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    for (const auto& entry : g_image_memory) {
+        if (entry.first == image) { return entry.second; }
+    }
+    return VK_NULL_HANDLE;
+}
+
+bool fake_image_destroyed(VkImage image) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return std::find(g_destroyed_images.begin(), g_destroyed_images.end(), image) != g_destroyed_images.end();
+}
+
+size_t fake_destroyed_count() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_destroyed_images.size();
+}
+
+size_t fake_freed_count() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_freed_memories.size();
+}
+
+bool fake_memory_freed(VkDeviceMemory memory) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return std::find(g_freed_memories.begin(), g_freed_memories.end(), memory) != g_freed_memories.end();
 }
 
 asagiri* create_instance(LogState& state) {
@@ -286,6 +461,7 @@ asagiri* create_instance(LogState& state) {
     info.queue_family_index = 0;
     info.host_memory_type_index = 0;
     info.host_memory_coherent = 1;
+    info.device_memory_type_index = kTestDeviceMemoryType;
     info.settings.size = sizeof(info.settings);
     info.settings.version = ASAGIRI_INTERFACE_VERSION;
     info.settings.flags = 0;
@@ -387,17 +563,57 @@ asagiri_result submit_command_list(asagiri* instance, const std::vector<uint8_t>
     return asagiri_submission_submit(instance, &submission, &reason);
 }
 
-void test_bind_target_and_effect_point() {
-    LogState state;
-    state.texture_present = true;
-    state.texture_address = 0x10000;
-    state.texture_generation = 7;
-    state.texture_width = 1280;
-    state.texture_height = 720;
+asagiri_result submit_command_list_target(asagiri* instance, const std::vector<uint8_t>& bytes, uint64_t token,
+                                          asagiri_vulkan_handle fence, const char* target_name,
+                                          uint32_t entry_layout, uint32_t exit_layout) {
+    asagiri_command_list list{};
+    list.size = sizeof(list);
+    list.version = ASAGIRI_INTERFACE_VERSION;
+    list.data = bytes.empty() ? nullptr : bytes.data();
+    list.length = bytes.size();
+    asagiri_submission_target target{};
+    target.size = sizeof(target);
+    target.version = ASAGIRI_INTERFACE_VERSION;
+    target.name = target_name;
+    target.entry_layout = entry_layout;
+    target.exit_layout = exit_layout;
+    asagiri_submission submission{};
+    submission.size = sizeof(submission);
+    submission.version = ASAGIRI_INTERFACE_VERSION;
+    submission.command_lists = &list;
+    submission.command_list_count = 1;
+    submission.sync_token = token;
+    submission.frame_number = 0;
+    submission.completion_fence = fence;
+    submission.is_frame_last = 0;
+    submission.targets = &target;
+    submission.target_count = 1;
+    const char* reason = nullptr;
+    return asagiri_submission_submit(instance, &submission, &reason);
+}
+
+void set_texture_desc(LogState& state, uint64_t address, uint32_t generation, uint32_t format, uint32_t width,
+                      uint32_t height, uint8_t depth_stencil) {
+    state.texture_address = address;
+    state.texture_generation = generation;
+    state.texture_desc = asagiri_texture_desc{};
     state.texture_desc.size = sizeof(asagiri_texture_desc);
     state.texture_desc.version = ASAGIRI_INTERFACE_VERSION;
-    state.texture_desc.width = 1280;
-    state.texture_desc.height = 720;
+    state.texture_desc.address = address;
+    state.texture_desc.pool_generation = generation;
+    state.texture_desc.format = format;
+    state.texture_desc.width = width;
+    state.texture_desc.height = height;
+    state.texture_desc.levels = 1;
+    state.texture_desc.samples = 1;
+    state.texture_desc.depth_stencil = depth_stencil;
+}
+
+void test_bind_target_and_effect_point() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x10000, 7, 0x25, 1280, 720, 0);
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
     const std::thread::id main_thread = std::this_thread::get_id();
@@ -409,6 +625,7 @@ void test_bind_target_and_effect_point() {
     expect_result("submit bind and effect", submit_command_list(instance, list_a, 51, 0x55550051), ASAGIRI_RESULT_OK);
     expect_true("bind submission done arrives", state.wait_for_done(51));
 
+    asagiri_vulkan_handle created_image = 0;
     {
         const std::vector<EffectRecord> effects = state.effects_copy();
         expect_true("bind+effect fires one effect point", effects.size() == 1);
@@ -423,8 +640,9 @@ void test_bind_target_and_effect_point() {
                         effect.thread != main_thread && effect.thread == state.ready_thread_copy());
             expect_true("bind target is in effect targets", effect.target_count == 1 && !effect.targets_null);
             if (effect.target_count == 1) {
+                created_image = effect.images[0];
                 expect_true("bind target name", effect.names[0] == "scene_color");
-                expect_true("zero image target has image 0", effect.images[0] == 0);
+                expect_true("bind target has created image", created_image != 0);
                 expect_true("bind target has semaphore 0", effect.semaphores[0] == 0);
                 expect_true("bind target width from object_find", effect.widths[0] == 1280u);
                 expect_true("bind target height from object_find", effect.heights[0] == 720u);
@@ -435,14 +653,15 @@ void test_bind_target_and_effect_point() {
                     order.size() == 2 && order[0] == "effect" && order[1] == "ready");
     }
 
-    const int errors_before = state.error_count();
-    asagiri_target refused = make_target("scene_color");
-    expect_result("acquire zero-image bound target", asagiri_target_acquire(instance, &refused),
-                  ASAGIRI_RESULT_UNSUPPORTED);
-    expect_true("zero-image acquire changes nothing",
-                refused.image == 0 && refused.semaphore == 0 && refused.layout == 0 && refused.width == 0 &&
-                    refused.height == 0);
-    expect_true("zero-image acquire logs one error", state.error_count() == errors_before + 1);
+    asagiri_target bound = make_target("scene_color");
+    expect_result("acquire bound scene_color", asagiri_target_acquire(instance, &bound), ASAGIRI_RESULT_OK);
+    expect_true("acquire returns created image", created_image != 0 && bound.image == created_image);
+    expect_true("acquire returns semaphore 0", bound.semaphore == 0);
+    expect_true("acquire returns width", bound.width == 1280u);
+    expect_true("acquire returns height", bound.height == 720u);
+    expect_true("acquire returns undefined layout", bound.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+    bound.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    expect_result("release bound scene_color", asagiri_target_release(instance, &bound), ASAGIRI_RESULT_OK);
 
     constexpr asagiri_vulkan_handle kMockImage = 0x11110001;
     constexpr asagiri_vulkan_handle kPresentImage = 0x22220002;
@@ -474,7 +693,7 @@ void test_bind_target_and_effect_point() {
                         effect.target_count == 2 && !effect.targets_null);
             if (effect.target_count == 2) {
                 expect_true("first target is scene_color", effect.names[0] == "scene_color");
-                expect_true("first target keeps mock image", effect.images[0] == kMockImage);
+                expect_true("first target has cached image", created_image != 0 && effect.images[0] == created_image);
                 expect_true("first target semaphore is 0", effect.semaphores[0] == 0);
                 expect_true("first target updated width", effect.widths[0] == 1280u);
                 expect_true("first target updated height", effect.heights[0] == 720u);
@@ -489,14 +708,14 @@ void test_bind_target_and_effect_point() {
     }
 
     asagiri_target acquired = make_target("scene_color");
-    expect_result("acquire mock scene_color", asagiri_target_acquire(instance, &acquired), ASAGIRI_RESULT_OK);
-    expect_true("acquire returns mock image", acquired.image == kMockImage);
+    expect_result("acquire scene_color after rebind", asagiri_target_acquire(instance, &acquired), ASAGIRI_RESULT_OK);
+    expect_true("acquire returns cached image", created_image != 0 && acquired.image == created_image);
     expect_true("acquire returns semaphore 0", acquired.semaphore == 0);
-    expect_true("acquire returns layout", acquired.layout == 3);
+    expect_true("acquire returns undefined layout", acquired.layout == VK_IMAGE_LAYOUT_UNDEFINED);
     expect_true("acquire returns width", acquired.width == 1280);
     expect_true("acquire returns height", acquired.height == 720);
-    acquired.layout = 3;
-    expect_result("release mock scene_color", asagiri_target_release(instance, &acquired), ASAGIRI_RESULT_OK);
+    acquired.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    expect_result("release scene_color after rebind", asagiri_target_release(instance, &acquired), ASAGIRI_RESULT_OK);
 
     const int warnings_before = state.warning_count();
     std::vector<uint8_t> list_c;
@@ -521,21 +740,23 @@ void test_bind_target_and_effect_point() {
 }
 
 void test_skipped_list_does_not_shift_target_bindings() {
+    reset_fake_vk();
     LogState state;
     state.texture_present = true;
-    state.texture_address = 0x20000;
-    state.texture_generation = 1;
-    state.texture_desc.size = sizeof(asagiri_texture_desc);
-    state.texture_desc.version = ASAGIRI_INTERFACE_VERSION;
-    state.texture_desc.width = 100;
-    state.texture_desc.height = 50;
+    set_texture_desc(state, 0x20000, 1, 0x25, 100, 50, 0);
     state.texture_b_present = true;
     state.texture_b_address = 0x30000;
     state.texture_b_generation = 2;
+    state.texture_b_desc = asagiri_texture_desc{};
     state.texture_b_desc.size = sizeof(asagiri_texture_desc);
     state.texture_b_desc.version = ASAGIRI_INTERFACE_VERSION;
+    state.texture_b_desc.address = 0x30000;
+    state.texture_b_desc.pool_generation = 2;
+    state.texture_b_desc.format = 0x25;
     state.texture_b_desc.width = 640;
     state.texture_b_desc.height = 360;
+    state.texture_b_desc.levels = 1;
+    state.texture_b_desc.samples = 1;
     asagiri* instance = create_instance(state);
     if (instance == nullptr) { return; }
 
@@ -763,9 +984,16 @@ void test_snapshot_layout_update() {
     target_spec.name = ASAGIRI_TARGET_PRESENT;
     target_spec.entry_layout = kEntryLayout;
     target_spec.exit_layout = kExitLayout;
+    asagiri_command_list list{};
+    list.size = sizeof(list);
+    list.version = ASAGIRI_INTERFACE_VERSION;
+    list.data = nullptr;
+    list.length = 0;
     asagiri_submission submission{};
     submission.size = sizeof(submission);
     submission.version = ASAGIRI_INTERFACE_VERSION;
+    submission.command_lists = &list;
+    submission.command_list_count = 1;
     submission.sync_token = kToken;
     submission.targets = &target_spec;
     submission.target_count = 1;
@@ -846,6 +1074,284 @@ void test_destroy_warns_when_target_acquired() {
                 state.last_message().find(ASAGIRI_TARGET_PRESENT) != std::string::npos);
 }
 
+void test_production_image_creation() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x40000, 9, 0x25, 640, 360, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_PRESENT, 0x40000, 9));
+    constexpr uint32_t kExitLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    expect_result("submit bind present",
+                  submit_command_list_target(instance, list, 71, 0x55550071, ASAGIRI_TARGET_PRESENT,
+                                             VK_IMAGE_LAYOUT_UNDEFINED, kExitLayout),
+                  ASAGIRI_RESULT_OK);
+    expect_true("bind present done arrives", state.wait_for_done(71));
+
+    const std::vector<FakeCreatedImage> created = fake_created_images_copy();
+    expect_true("one target image created", created.size() == 1);
+    VkImage expected_image = VK_NULL_HANDLE;
+    if (!created.empty()) {
+        expected_image = created[0].image;
+        expect_true("image is 2D", created[0].image_type == VK_IMAGE_TYPE_2D);
+        expect_true("image tiling is optimal", created[0].tiling == VK_IMAGE_TILING_OPTIMAL);
+        expect_true("image format is RGBA8 UNORM", created[0].format == VK_FORMAT_R8G8B8A8_UNORM);
+        expect_true("image extent matches texture", created[0].width == 640u && created[0].height == 360u);
+        const VkImageUsageFlags expected_usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        expect_true("image color usage bits", created[0].usage == expected_usage);
+    }
+    const std::vector<FakeAllocation> allocations = fake_allocations_copy();
+    expect_true("one image memory allocation", allocations.size() == 1);
+    if (!allocations.empty()) {
+        expect_true("allocation uses device memory type", allocations[0].memory_type_index == kTestDeviceMemoryType);
+    }
+
+    asagiri_target target = make_target(ASAGIRI_TARGET_PRESENT);
+    expect_result("acquire created present", asagiri_target_acquire(instance, &target), ASAGIRI_RESULT_OK);
+    const asagiri_vulkan_handle expected_handle =
+        static_cast<asagiri_vulkan_handle>(reinterpret_cast<uintptr_t>(expected_image));
+    expect_true("acquire returns fake image", expected_handle != 0 && target.image == expected_handle);
+    expect_true("acquire semaphore is 0", target.semaphore == 0);
+    expect_true("acquire width", target.width == 640u);
+    expect_true("acquire height", target.height == 360u);
+    expect_true("acquire layout is exit layout", target.layout == kExitLayout);
+    expect_result("release created present", asagiri_target_release(instance, &target), ASAGIRI_RESULT_OK);
+    expect_result("destroy creation instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    const VkDeviceMemory expected_memory = fake_memory_for_image(expected_image);
+    expect_true("destroyed target image", expected_image != VK_NULL_HANDLE && fake_image_destroyed(expected_image));
+    expect_true("freed target image memory", expected_memory != VK_NULL_HANDLE && fake_memory_freed(expected_memory));
+}
+
+void test_image_creation_failure_cleanup() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x50000, 3, 0x25, 64, 64, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x50000, 3));
+
+    const int errors_before_allocate = state.error_count();
+    g_fail_allocate_memory.store(1);
+    expect_result("submit bind with allocate failure",
+                  submit_command_list(instance, list, 72, 0x55550072), ASAGIRI_RESULT_OK);
+    expect_true("allocate failure submission done arrives", state.wait_for_done(72));
+    expect_true("allocate failure logs one error", state.error_count() == errors_before_allocate + 1);
+    expect_true("allocate failure destroys partial image", fake_destroyed_count() == 1);
+    expect_true("allocate failure frees no memory", fake_freed_count() == 0);
+    asagiri_target refused_allocate = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire after allocate failure", asagiri_target_acquire(instance, &refused_allocate),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_true("failed target image is 0",
+                refused_allocate.image == 0 && refused_allocate.semaphore == 0 && refused_allocate.layout == 0 &&
+                    refused_allocate.width == 0 && refused_allocate.height == 0);
+
+    const int errors_before_bind = state.error_count();
+    g_fail_bind_image_memory.store(1);
+    expect_result("submit bind with bind failure", submit_command_list(instance, list, 73, 0x55550073),
+                  ASAGIRI_RESULT_OK);
+    expect_true("bind failure submission done arrives", state.wait_for_done(73));
+    expect_true("bind failure logs one error", state.error_count() == errors_before_bind + 1);
+    expect_true("bind failure destroys partial image", fake_destroyed_count() == 2);
+    expect_true("bind failure frees partial memory", fake_freed_count() == 1);
+    asagiri_target refused_bind = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire after bind failure", asagiri_target_acquire(instance, &refused_bind),
+                  ASAGIRI_RESULT_UNSUPPORTED);
+    expect_result("destroy failure instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_retire_time_image_recycling() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x60000, 11, 0x25, 320, 180, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list_a;
+    append_synthetic_entry(list_a, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x60000, 11));
+    expect_result("submit first scene_color bind", submit_command_list(instance, list_a, 81, 0x55550081),
+                  ASAGIRI_RESULT_OK);
+    expect_true("first scene_color bind done", state.wait_for_done(81));
+
+    asagiri_target old_target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire first scene_color", asagiri_target_acquire(instance, &old_target), ASAGIRI_RESULT_OK);
+    const asagiri_vulkan_handle old_image_handle = old_target.image;
+    const VkImage old_image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(old_image_handle));
+    const VkDeviceMemory old_memory = fake_memory_for_image(old_image);
+    expect_true("first scene_color image exists", old_image_handle != 0 && old_memory != VK_NULL_HANDLE);
+
+    state.texture_b_present = true;
+    state.texture_b_address = 0x70000;
+    state.texture_b_generation = 12;
+    state.texture_b_desc = asagiri_texture_desc{};
+    state.texture_b_desc.size = sizeof(asagiri_texture_desc);
+    state.texture_b_desc.version = ASAGIRI_INTERFACE_VERSION;
+    state.texture_b_desc.address = 0x70000;
+    state.texture_b_desc.pool_generation = 12;
+    state.texture_b_desc.format = 0x25;
+    state.texture_b_desc.width = 320;
+    state.texture_b_desc.height = 180;
+    state.texture_b_desc.levels = 1;
+    state.texture_b_desc.samples = 1;
+    std::vector<uint8_t> list_b;
+    append_synthetic_entry(list_b, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x70000, 12));
+
+    g_hold_completions.store(true);
+    expect_result("submit rebind scene_color while in flight",
+                  submit_command_list(instance, list_b, 82, 0x55550082), ASAGIRI_RESULT_OK);
+    expect_true("rebind ready arrives", state.wait_for_ready(2));
+    expect_true("old image not destroyed before submission_done", !fake_image_destroyed(old_image));
+    g_hold_completions.store(false);
+    expect_true("rebind submission done arrives", state.wait_for_done(82));
+
+    std::vector<uint8_t> empty_list;
+    expect_result("submit completion probe 1", submit_command_list(instance, empty_list, 83, 0x55550083),
+                  ASAGIRI_RESULT_OK);
+    expect_true("completion probe 1 done", state.wait_for_done(83));
+    expect_true("old image kept while target is acquired", !fake_image_destroyed(old_image));
+
+    old_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    expect_result("release old acquired target", asagiri_target_release(instance, &old_target), ASAGIRI_RESULT_OK);
+    expect_true("old image kept until next submission", !fake_image_destroyed(old_image));
+
+    expect_result("submit completion probe 2", submit_command_list(instance, empty_list, 84, 0x55550084),
+                  ASAGIRI_RESULT_OK);
+    expect_true("completion probe 2 done", state.wait_for_done(84));
+    expect_true("old image destroyed on next submission", fake_image_destroyed(old_image));
+    expect_true("old memory freed on next submission", fake_memory_freed(old_memory));
+
+    asagiri_target new_target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire rebound scene_color", asagiri_target_acquire(instance, &new_target), ASAGIRI_RESULT_OK);
+    expect_true("rebound image differs from old image",
+                new_target.image != 0 && new_target.image != old_image_handle);
+    const VkImage new_image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(new_target.image));
+    const VkDeviceMemory new_memory = fake_memory_for_image(new_image);
+    expect_true("rebound image is not destroyed yet", !fake_image_destroyed(new_image));
+    new_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    expect_result("release rebound scene_color", asagiri_target_release(instance, &new_target), ASAGIRI_RESULT_OK);
+    expect_result("destroy recycle instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+    expect_true("rebound image destroyed at destroy", fake_image_destroyed(new_image));
+    expect_true("rebound memory freed at destroy",
+                new_memory != VK_NULL_HANDLE && fake_memory_freed(new_memory));
+}
+
+void test_retire_waits_for_token_completion() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x60000, 11, 0x25, 320, 180, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list_a;
+    append_synthetic_entry(list_a, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x60000, 11));
+    expect_result("submit token gate first scene_color bind",
+                  submit_command_list(instance, list_a, 81, 0x55550081), ASAGIRI_RESULT_OK);
+    expect_true("token gate first scene_color bind done", state.wait_for_done(81));
+
+    asagiri_target old_target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("token gate acquire first scene_color", asagiri_target_acquire(instance, &old_target),
+                  ASAGIRI_RESULT_OK);
+    const asagiri_vulkan_handle old_image_handle = old_target.image;
+    const VkImage old_image = reinterpret_cast<VkImage>(static_cast<uintptr_t>(old_image_handle));
+    const VkDeviceMemory old_memory = fake_memory_for_image(old_image);
+    expect_true("token gate first scene_color image exists",
+                old_image_handle != 0 && old_memory != VK_NULL_HANDLE);
+    old_target.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    expect_result("token gate release old acquired target", asagiri_target_release(instance, &old_target),
+                  ASAGIRI_RESULT_OK);
+
+    state.texture_b_present = true;
+    state.texture_b_address = 0x70000;
+    state.texture_b_generation = 12;
+    state.texture_b_desc = asagiri_texture_desc{};
+    state.texture_b_desc.size = sizeof(asagiri_texture_desc);
+    state.texture_b_desc.version = ASAGIRI_INTERFACE_VERSION;
+    state.texture_b_desc.address = 0x70000;
+    state.texture_b_desc.pool_generation = 12;
+    state.texture_b_desc.format = 0x25;
+    state.texture_b_desc.width = 320;
+    state.texture_b_desc.height = 180;
+    state.texture_b_desc.levels = 1;
+    state.texture_b_desc.samples = 1;
+    std::vector<uint8_t> list_b;
+    append_synthetic_entry(list_b, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x70000, 12));
+
+    g_hold_completions.store(true);
+    expect_result("token gate submit rebind while completions held",
+                  submit_command_list(instance, list_b, 82, 0x55550082), ASAGIRI_RESULT_OK);
+    expect_true("token gate rebind ready arrives", state.wait_for_ready(2));
+
+    std::vector<uint8_t> empty_list;
+    expect_result("token gate submit held probe", submit_command_list(instance, empty_list, 83, 0x55550083),
+                  ASAGIRI_RESULT_OK);
+    expect_true("token gate held probe ready arrives", state.wait_for_ready(3));
+    expect_true("old image kept while its retire token is incomplete", !fake_image_destroyed(old_image));
+
+    g_hold_completions.store(false);
+    expect_true("token gate rebind submission done arrives", state.wait_for_done(82));
+    expect_true("token gate held probe done arrives", state.wait_for_done(83));
+    expect_result("token gate submit completion probe", submit_command_list(instance, empty_list, 84, 0x55550084),
+                  ASAGIRI_RESULT_OK);
+    expect_true("token gate completion probe done arrives", state.wait_for_done(84));
+    expect_true("old image destroyed after its token completed", fake_image_destroyed(old_image));
+    expect_true("old memory freed after its token completed", fake_memory_freed(old_memory));
+    expect_result("destroy token gate instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_layout_barrier_recorded() {
+    reset_fake_vk();
+    LogState state;
+    state.texture_present = true;
+    set_texture_desc(state, 0x80000, 5, 0x25, 320, 180, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_PRESENT, 0x80000, 5));
+    constexpr uint32_t kExitLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    expect_result("submit barrier present",
+                  submit_command_list_target(instance, list, 91, 0x55550091, ASAGIRI_TARGET_PRESENT,
+                                             VK_IMAGE_LAYOUT_UNDEFINED, kExitLayout),
+                  ASAGIRI_RESULT_OK);
+    expect_true("barrier submission done arrives", state.wait_for_done(91));
+
+    asagiri_target target = make_target(ASAGIRI_TARGET_PRESENT);
+    expect_result("acquire barrier present", asagiri_target_acquire(instance, &target), ASAGIRI_RESULT_OK);
+    expect_true("target layout follows barrier", target.layout == kExitLayout);
+
+    const std::vector<FakeBarrierRecord> records = fake_barrier_records_copy();
+    expect_true("one image barrier recorded", records.size() == 1);
+    if (records.size() == 1) {
+        const FakeBarrierRecord& record = records[0];
+        const asagiri_vulkan_handle barrier_image =
+            static_cast<asagiri_vulkan_handle>(reinterpret_cast<uintptr_t>(record.barrier.image));
+        expect_true("barrier image matches target", barrier_image == target.image);
+        expect_true("barrier old layout is UNDEFINED", record.barrier.oldLayout == VK_IMAGE_LAYOUT_UNDEFINED);
+        expect_true("barrier new layout is TRANSFER_SRC",
+                    record.barrier.newLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        expect_true("barrier aspect is color",
+                    (record.barrier.subresourceRange.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0);
+        const asagiri_vulkan_handle barrier_buffer =
+            static_cast<asagiri_vulkan_handle>(reinterpret_cast<uintptr_t>(record.command_buffer));
+        expect_true("barrier recorded on ready command buffer",
+                    barrier_buffer != 0 && barrier_buffer == state.ready_handle_copy());
+    }
+    target.layout = kExitLayout;
+    expect_result("release barrier present", asagiri_target_release(instance, &target), ASAGIRI_RESULT_OK);
+    expect_result("destroy barrier instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 } // namespace
 
 VulkanLoader::~VulkanLoader() {}
@@ -864,6 +1370,13 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
     beginCommandBuffer = fake_begin_command_buffer;
     endCommandBuffer = fake_end_command_buffer;
     waitForFences = fake_wait_for_fences;
+    createImage = fake_create_image;
+    destroyImage = fake_destroy_image;
+    getImageMemoryRequirements = fake_get_image_memory_requirements;
+    bindImageMemory = fake_bind_image_memory;
+    allocateMemory = fake_allocate_memory;
+    freeMemory = fake_free_memory;
+    cmdPipelineBarrier = fake_cmd_pipeline_barrier;
     return true;
 }
 
@@ -876,5 +1389,10 @@ int main() {
     test_bind_target_and_effect_point();
     test_skipped_list_does_not_shift_target_bindings();
     test_acquire_zero_image_refusal();
+    test_production_image_creation();
+    test_image_creation_failure_cleanup();
+    test_retire_time_image_recycling();
+    test_retire_waits_for_token_completion();
+    test_layout_barrier_recorded();
     return failures == 0 ? 0 : 1;
 }

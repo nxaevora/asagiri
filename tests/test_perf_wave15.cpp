@@ -436,7 +436,33 @@ void overflow_ways() {
     check(reset.extra_ways.empty() && reset.buckets.empty(), "T6 discard overflow ways on reset");
 }
 
+void host_override() {
+    Fixture f;
+    init(f);
+    auto& guest = f.memory[kBase];
+    guest.resize(256);
+    guest[0] = 35;
+    uint8_t value = 77;
+    for (bool fixed : {false, true}) {
+        Commands cmd;
+        if (fixed) { cmd.select(true); }
+        cmd.add(kBase, 256);
+        submit(f, cmd);
+        solid(f, 35);
+        f.host_buffers = {{1, 0, sizeof(value), &value}};
+        submit(f, cmd);
+        solid(f, value);
+        ++value;
+        submit(f, cmd);
+        solid(f, value);
+        f.host_buffers.clear();
+        submit(f, cmd);
+        solid(f, 35);
+    }
+}
+
 void run() {
+    host_override();
     persistence();
     sharing();
     eviction();
