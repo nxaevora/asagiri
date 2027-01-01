@@ -421,20 +421,37 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
         if (batch.plan.profile) { ++counter; }
         return false;
     };
+    auto diag_count = [&](Profile::Counter Profile::*counter) {
+        if (batch.plan.profile && batch.plan.profile->w24_diag) {
+            (batch.plan.profile->*counter).fetch_add(1, std::memory_order_relaxed);
+        }
+    };
     auto matches = [&](const LastStageHit& last) {
         const auto& table = persist_stage_memo_[stage];
         if (last.epoch != batch.stage_memo_epoch || last.memo_gen != persist_memo_gen_ ||
             last.shader_uid != pass.shader->uid ||
             last.memo_index >= table.size()) {
+            diag_count(last.epoch == 0 ? &Profile::w24_first_use : &Profile::w24_uid_collision);
             return miss(batch.prof_lsh_miss_uid);
         }
         const auto& entry = table[last.memo_index];
-        if (entry.id != last.memo_id || entry.validated_serial != batch.plan.serial ||
-            entry.key_words != last.key_words) { return miss(batch.prof_lsh_miss_other); }
+        if (entry.validated_serial != batch.plan.serial) {
+            diag_count(&Profile::w24_serial_mismatch);
+            return miss(batch.prof_lsh_miss_other);
+        }
+        if (entry.id != last.memo_id || entry.key_words != last.key_words) {
+            diag_count(&Profile::w24_other_reject);
+            return miss(batch.prof_lsh_miss_other);
+        }
         if (meta.uses_bank0 && (last.bank0_key != bank0_key || last.ssbo_key != ssbo_key)) { return miss(batch.prof_lsh_miss_other); }
         if (meta.ssbo_mask && last.ssbo_bind_rev != batch.ssbo_bind_rev) { return miss(batch.prof_lsh_miss_other); }
         // Packed texture keys can read CB2 even when the shader has no CB2 descriptor.
-        if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) { return miss(batch.prof_lsh_miss_cb2); }
+        if ((meta.uses_bank2 || meta.uses_tex) && last.cb2_rev != b.cb2_rev[stage]) {
+            diag_count(&Profile::w24_cb2_reject);
+            diag_count(meta.uses_bank2 ? &Profile::w24_cb2_ubo : &Profile::w24_cb2_handle);
+            diag_count(&Profile::w24_cb2_changed);
+            return miss(batch.prof_lsh_miss_cb2);
+        }
         if (meta.uses_tex && (last.tex_gen != tex_gen || last.pool_rev != b.pool_rev)) { return miss(batch.prof_lsh_miss_other); }
         // A dynamic UBO can also supply a handle. Its offset alone may
         // change freely only if the shader reads no handles from it.
@@ -449,12 +466,18 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
             // coverage proves that ownership still holds, even for split handles.
             if (meta.ssbo_mask || entry.has_host_ubo || last.ubo_rev != b.ubo_rev[stage] ||
                 last.ssbo_bind_rev != batch.ssbo_bind_rev || !last.unchanged(batch.plan)) {
+                diag_count(&Profile::w24_write_reject);
+                if (meta.ssbo_mask || entry.has_host_ubo) { diag_count(&Profile::w24_write_ssbo_host_tex); }
+                else if (last.ubo_rev != b.ubo_rev[stage]) { diag_count(&Profile::w24_write_ubo_rev); }
+                else if (!last.unchanged(batch.plan)) { diag_count(&Profile::w24_write_page_overlap); }
                 return miss(batch.prof_lsh_miss_write);
             }
             const auto& arena = entry.persist_ok ? persist_keys_ : transient_keys_;
             for (uint32_t k = 0; k < entry.tex_span_count; ++k) {
                 const auto span = arena.spans[entry.tex_span_begin + k];
                 if (batch.plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
+                    diag_count(&Profile::w24_write_reject);
+                    diag_count(&Profile::w24_write_ssbo_host_tex);
                     return miss(batch.prof_lsh_miss_write);
                 }
             }

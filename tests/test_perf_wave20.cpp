@@ -93,6 +93,22 @@ void dense_binds(Fixture& f) {
           line.find("rec_sets_us=230.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=340.0") != std::string::npos);
     line.clear();
+    profile->w24_first_use = 4;
+    profile->w24_uid_collision = 3;
+    profile->w24_serial_mismatch = 2;
+    profile->w24_cb2_reject = 5;
+    profile->w24_cb2_ubo = 2;
+    profile->w24_cb2_handle = 3;
+    profile->w24_cb2_same = 1;
+    profile->w24_cb2_changed = 4;
+    profile->w24_write_reject = 6;
+    profile->w24_write_ubo_rev = 2;
+    profile->w24_write_page_disjoint = 1;
+    profile->w24_write_page_overlap = 2;
+    profile->w24_write_ssbo_host_tex = 1;
+    profile->tex_run_count = 7;
+    profile->tex_run_ops = 21;
+    profile->tex_run_max = 6;
     profile->rec_access = 120000;
     profile->rec_sets = 230000;
     profile->rec_pipe_draw = 340000;
@@ -110,6 +126,9 @@ void dense_binds(Fixture& f) {
           line.find("rec_sets_us=230.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=340.0") != std::string::npos &&
           line.find("lsh_cb2=") != std::string::npos && line.find("bind_tex=") != std::string::npos &&
+          line.find("first=4.0") != std::string::npos && line.find("cb2_ubo=2.0") != std::string::npos &&
+          line.find("cb2_handle=3.0") != std::string::npos && line.find("write_ubo_rev=2.0") != std::string::npos &&
+          line.find("tex_run_max=6.0") != std::string::npos &&
           line.find("rec_pipe_draw_us=") != std::string::npos);
     CHECK(!profile->prep_ops && !profile->run_binds);
     const auto saved = b.binds.size();

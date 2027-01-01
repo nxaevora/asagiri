@@ -318,7 +318,6 @@ bool Backend::prepare(Batch& batch, QueueState& candidate, CompactOp& compact,
 
 const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, DecodedStream& stream,
                                          DecodedListRange list, std::string& error) {
-    PrepTimer timer(batch, batch.prof_state_ticks);
     auto ops = std::span(stream.ops).subspan(list.op_begin, list.op_count);
     if (batch.plan.profile && batch.plan.profile->w24_diag) {
         size_t i = 0;
@@ -335,6 +334,7 @@ const CompactOp* Backend::prepare_stream(Batch& batch, QueueState& candidate, De
             i = end;
         }
     }
+    PrepTimer timer(batch, batch.prof_state_ticks);
     for (auto& op : ops) {
         if (batch.plan.profile) {
             switch (op.code) {
@@ -801,6 +801,7 @@ void Batch::reset() noexcept {
     prof_stage_hit_ticks = prof_stage_handle_ticks = prof_stage_indexed_ticks = 0;
     prof_validate_ticks = prof_decode_reallocs = 0;
     prof_bind_runs = prof_run_binds = prof_bind_state = prof_bind_program = prof_bind_tex = prof_bind_vertex = 0;
+    prof_tex_run_count = prof_tex_run_ops = prof_tex_run_max = 0;
     prof_lsh_miss_uid = prof_lsh_miss_write = prof_lsh_miss_cb2 = prof_lsh_miss_dyn = prof_lsh_miss_other = 0;
     prof_prep_ops = prof_prep_expanded = 0;
     prof_state_ticks = prof_write_ticks = prof_draw_ticks = prof_stage_buffer_ticks = 0;
