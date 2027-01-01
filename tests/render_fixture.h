@@ -36,6 +36,7 @@ struct Fixture {
     bool split = false;
     uint32_t ready_count = 0;
     uint32_t host_type = UINT32_MAX;
+    uint32_t max_anisotropy = 0;
     std::mutex mutex;
     std::condition_variable cv;
     uint64_t serial = 0, done = 0, frame = 0;
@@ -114,6 +115,7 @@ struct Fixture {
         info.queue_family_index = ctx.queueFamily;
         info.host_memory_type_index = host_type;
         info.host_memory_coherent = 0; // Exercise explicit flush and invalidate even on unified memory.
+        info.max_anisotropy = max_anisotropy;
         info.settings = {sizeof(info.settings), ASAGIRI_INTERFACE_VERSION, 0};
         info.user_data = this;
         auto& cb = info.callbacks;
