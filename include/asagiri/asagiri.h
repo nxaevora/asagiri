@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 // Version of every structure in this header. A caller sets size to sizeof(struct) and version to this value.
-#define ASAGIRI_INTERFACE_VERSION 5u
+#define ASAGIRI_INTERFACE_VERSION 6u
 
 // Vulkan handles cross the interface as 64-bit values. Vulkan enums and flag values cross as uint32_t.
 typedef uint64_t asagiri_vulkan_handle;
@@ -237,6 +237,8 @@ typedef struct asagiri_range {
 #define ASAGIRI_TARGET_GBUFFER_NORMAL "gbuffer_normal"
 #define ASAGIRI_TARGET_GBUFFER_ALBEDO "gbuffer_albedo"
 #define ASAGIRI_TARGET_SHADOW_MASK "shadow_mask"
+#define ASAGIRI_TARGET_SHADOW_CASCADE_0 "shadow_cascade_0"
+#define ASAGIRI_TARGET_SHADOW_CASCADE_1 "shadow_cascade_1"
 
 // Canonical effect point names.
 #define ASAGIRI_EFFECT_POINT_PRE_LIT_AO "pre_lit_ao"
@@ -316,6 +318,10 @@ typedef struct asagiri_create_info {
     void* user_data;
     // Vulkan memory type index for device-local image memory.
     uint32_t device_memory_type_index;
+    // Engine render scale. 1.0 is native resolution. Read during asagiri_create only.
+    float render_scale;
+    // Engine sampler anisotropy override. 0 or 1 means no override. Valid range is 0 to 16.
+    uint32_t max_anisotropy;
 } asagiri_create_info;
 
 // Raw recorded command list bytes. data stays valid for the call.
@@ -341,6 +347,9 @@ typedef struct asagiri_host_buffer_bind {
     uint32_t slot;
     uint64_t size;
     const void* data;
+    // 0 matches every program (v5 behavior). Non-zero matches only draws whose bound program for stage
+    // has id.address == program_address.
+    uint64_t program_address;
 } asagiri_host_buffer_bind;
 
 // One queue submission: command lists, sync token, semaphores, target layouts and frame number.

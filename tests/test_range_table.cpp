@@ -778,7 +778,7 @@ void expect_view_entry(const char* what, const EntryView& got, uint64_t start, u
 }
 
 void test_interface_contract() {
-    expect_true("interface version is 5", ASAGIRI_INTERFACE_VERSION == 5u);
+    expect_true("interface version is 6", ASAGIRI_INTERFACE_VERSION == 6u);
     expect_true("range all address is 0", ASAGIRI_RANGE_ALL_ADDRESS == 0ull);
     expect_true("range all length is UINT64_MAX", ASAGIRI_RANGE_ALL_LENGTH == UINT64_MAX);
 

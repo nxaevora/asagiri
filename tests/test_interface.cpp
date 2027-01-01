@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <type_traits>
 
 static int failures = 0;
@@ -28,8 +29,19 @@ static void check_size(const char* name, size_t size, size_t expected) {
 }
 
 static void check_interface_version() {
-    if (ASAGIRI_INTERFACE_VERSION != 5u) {
-        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 5\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+    if (ASAGIRI_INTERFACE_VERSION != 6u) {
+        std::fprintf(stderr, "ASAGIRI_INTERFACE_VERSION %u is not 6\n", static_cast<unsigned>(ASAGIRI_INTERFACE_VERSION));
+        failures++;
+    }
+}
+
+static void check_target_names() {
+    if (std::strcmp(ASAGIRI_TARGET_SHADOW_CASCADE_0, "shadow_cascade_0") != 0) {
+        std::fprintf(stderr, "ASAGIRI_TARGET_SHADOW_CASCADE_0 mismatch\n");
+        failures++;
+    }
+    if (std::strcmp(ASAGIRI_TARGET_SHADOW_CASCADE_1, "shadow_cascade_1") != 0) {
+        std::fprintf(stderr, "ASAGIRI_TARGET_SHADOW_CASCADE_1 mismatch\n");
         failures++;
     }
 }
@@ -138,18 +150,23 @@ int main() {
     check_struct<asagiri_range>("asagiri_range");
     check_struct<asagiri_target>("asagiri_target");
     check_struct<asagiri_callbacks>("asagiri_callbacks");
-    check_struct_size<asagiri_create_info>("asagiri_create_info", 160);
+    check_struct_size<asagiri_create_info>("asagiri_create_info", 168);
     check_offset("asagiri_create_info::device_memory_type_index",
                  offsetof(asagiri_create_info, device_memory_type_index), 152);
+    check_offset("asagiri_create_info::render_scale", offsetof(asagiri_create_info, render_scale), 156);
+    check_offset("asagiri_create_info::max_anisotropy", offsetof(asagiri_create_info, max_anisotropy), 160);
     check_struct<asagiri_command_list>("asagiri_command_list");
     check_struct<asagiri_submission_target>("asagiri_submission_target");
     check_struct_size<asagiri_submission>("asagiri_submission", 112);
     check_offset("asagiri_submission::host_buffer_count", offsetof(asagiri_submission, host_buffer_count), 100);
     check_offset("asagiri_submission::host_buffers", offsetof(asagiri_submission, host_buffers), 104);
-    check_size("asagiri_host_buffer_bind", sizeof(asagiri_host_buffer_bind), 24);
+    check_size("asagiri_host_buffer_bind", sizeof(asagiri_host_buffer_bind), 32);
     check_offset("asagiri_host_buffer_bind::size", offsetof(asagiri_host_buffer_bind, size), 8);
     check_offset("asagiri_host_buffer_bind::data", offsetof(asagiri_host_buffer_bind, data), 16);
+    check_offset("asagiri_host_buffer_bind::program_address",
+                 offsetof(asagiri_host_buffer_bind, program_address), 24);
     check_interface_version();
+    check_target_names();
     check_create_rejects_wrong_header();
     return failures == 0 ? 0 : 1;
 }
