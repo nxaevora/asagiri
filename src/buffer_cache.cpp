@@ -710,30 +710,30 @@ bool BufferCache::stage_profiled(BufferPlan& plan, BufferPlan::StagedBinding* la
     return true;
 }
 
+template<class... Token>
 bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks,
-                             void* user, std::string& error, StageMiss miss) {
-    // Baseline, diagnostic, invalid and large-write paths still do the original search.
-    if (miss.set == StageMiss::unchecked) {
-        if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
-            error = "invalid device buffer span";
-            return false;
-        }
-        miss.set = static_cast<uint16_t>(BufferPlan::span_index(span));
-        for (uint16_t i = 0; i < 2 && !plan.writes.empty(); ++i) {
-            const auto& way = plan.staged_spans[miss.set][i];
-            if (way.epoch == plan.staged_spans_epoch && way.address == span.address && way.size == span.size) {
-                miss.stale = i;
-                break;
-            }
-        }
+                             void* user, std::string& error, Token... token) {
+    // Ordinary callers pass no token. Invalid spans and large writes bypass the checked lookup.
+    constexpr bool Checked = sizeof...(Token) != 0;
+    const StageMiss miss{token...};
+    if constexpr (Checked) {
+        if (miss.set == StageMiss::unchecked) { return stage_slow(plan, span, role, callbacks, user, error); }
+    } else if (!span.valid() || span.address + span.size > UINT64_MAX - kMask) {
+        error = "invalid device buffer span";
+        return false;
     }
     const auto end = span.address + span.size;
     const auto page = span.address / kPage;
     const bool single = !plan.has_large_write && span.size <= kPage && page == (end - 1) / kPage;
-    auto& ways = plan.staged_spans[miss.set];
-    auto& victim = plan.staged_spans_rr[miss.set];
-    if (miss.stale < 2 && !plan.writes.empty()) {
-        auto& way = ways[miss.stale];
+    const auto span_idx = Checked ? miss.set : BufferPlan::span_index(span);
+    auto& ways = plan.staged_spans[span_idx];
+    auto& victim = plan.staged_spans_rr[span_idx];
+    // The inline lookup exhausted both ways unless a write intervened.
+    for (uint8_t i = Checked ? static_cast<uint8_t>(miss.stale) : 0; i < 2 && !plan.writes.empty(); ++i) {
+        auto& way = ways[i];
+        if constexpr (!Checked) {
+            if (way.epoch != plan.staged_spans_epoch || way.address != span.address || way.size != span.size) { continue; }
+        }
         if (way.writes == plan.batch_writes_rev || !plan.batch_writes.overlaps_gpu_written(span.address, span.size)) {
             if (plan.diag) { ++plan.diag->slow_revalidated; }
             way.writes = plan.batch_writes_rev;
@@ -742,7 +742,8 @@ bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, cons
             if (plan.profile) { ++plan.span_hits; }
             return true;
         }
-        victim = static_cast<uint8_t>(miss.stale);
+        victim = i;
+        break;
     }
     const auto page_start = span.address & ~(kPage - 1);
     const auto page_end = PageRunSet::page_end(end);
@@ -1034,6 +1035,11 @@ bool BufferCache::stage_slow(BufferPlan& plan, Span span, const char* role, cons
     remember(whole_page);
     return true;
 }
+
+// Both entry points are also called from inline wrappers in other translation units.
+template bool BufferCache::stage_slow<>(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&);
+template bool BufferCache::stage_slow<StageMiss>(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*,
+                                                 std::string&, StageMiss);
 
 void BufferCache::defer_pages(BufferPlan& plan, uint64_t address, const uint8_t* bytes, uint64_t length) {
     plan.deferred_runs.push_back({address, bytes, uint32_t(length / kPage)});

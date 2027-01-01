@@ -5,6 +5,7 @@
 #include "textured_fixture.h"
 #include "xfb_shaders.h"
 
+#include <bit>
 #include <cstdlib>
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
@@ -147,6 +148,14 @@ void checked_staging(bool profiled) {
     };
     auto& a = left->plan;
     auto& b = right->plan;
+    // A wrapped byte extent would alias one live write or an empty vector.
+    constexpr auto wrap = (SIZE_MAX >> std::countr_zero(sizeof(BufferPlan::Write))) + 1;
+    CHECK(b.writes.empty() && b.same_revision(0) && !b.same_revision(1) && !b.same_revision(wrap));
+    b.writes.emplace_back();
+    CHECK(b.same_revision(1) && !b.same_revision(0) && !b.same_revision(wrap + 1) && !b.same_revision(SIZE_MAX));
+    b.writes.clear();
+    CHECK(b.same_revision(0) && !b.same_revision(wrap));
+
     auto stage = [&](Span request, bool bind = false, bool expected = true) {
         auto run = [&](Side& s) {
             s.error.clear();

@@ -395,11 +395,12 @@ struct BufferPlan {
         std::array<uint8_t, kRangeInlineMaxBytes> inline_data{};
     };
     std::vector<Write> writes;
-    // Both counts come from this vector. Comparing byte extents avoids
-    // dividing the pointer difference by sizeof(Write) on every hit.
+    // Compare byte extents without dividing by sizeof(Write) on each probe.
     bool same_revision(size_t revision) const {
-        return reinterpret_cast<uintptr_t>(writes.data() + writes.size()) -
-                   reinterpret_cast<uintptr_t>(writes.data()) == revision * sizeof(Write);
+        if (writes.empty()) { return revision == 0; }
+        if (revision > SIZE_MAX / sizeof(Write)) { return false; }
+        const auto end = reinterpret_cast<uintptr_t>(std::to_address(writes.end()));
+        return end - reinterpret_cast<uintptr_t>(writes.data()) == revision * sizeof(Write);
     }
     std::vector<Buffer> pins;
     std::vector<Buffer> original;
@@ -678,8 +679,8 @@ private:
     size_t next_job_ = 0, active_workers_ = 0;
     bool stopping_ = false;
     bool stage_observed(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&);
-    bool stage_slow(BufferPlan& plan, Span span, const char* role, const asagiri_callbacks& callbacks, void* user,
-                    std::string& error, StageMiss miss = {});
+    template<class... Token>
+    bool stage_slow(BufferPlan&, Span, const char*, const asagiri_callbacks&, void*, std::string&, Token...);
     void hash_worker();
     bool queue_job(HashJob job);
     void hash_job(HashJob job);
