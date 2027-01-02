@@ -270,6 +270,79 @@ void pipelines(bool dynamic) {
     check(capture.destroy == capture.create - 1 && capture.destroyed_caches == 1, "pipeline lifetime");
 }
 
+void scaling() {
+    VulkanLoader vk;
+    VkMock mock;
+    setup(vk, mock);
+    std::string error;
+    auto t = targets();
+    t.color[1].extent = {3840, 2160};
+    t.color[2].extent = {3840, 2160};
+    t.depth.extent = {3840, 2160};
+    GraphicsPipelineCache cache;
+    cache.init(vk, device, 2.0f);
+    VkRecordState state;
+    auto vs = std::make_unique<CachedShader>();
+    GraphicsShaders shaders{vs.get()};
+    vs->stage = VK_SHADER_STAGE_VERTEX_BIT;
+    vs->module = reinterpret_cast<VkShaderModule>(8);
+    vs->uid = 1;
+    asagiri_op::Draw draw;
+    draw.kind = 0;
+    draw.mode = 5;
+    VertexBindings used;
+    state.viewports[0] = {true, 0, 0, 1920, 1080, 0, 1};
+    state.has_scissor[0] = true;
+    state.scissors[0] = {{0, 0}, {1920, 1080}};
+    auto bind = [&] { return cache.bind(cb, t, state, draw, shaders, layout, used, error); };
+    check(bind(), "scaled bind");
+    const auto& vp = mock.viewports.back().values[0];
+    const auto& sc = mock.scissors.back().values[0];
+    check(vp.x == 0 && vp.y == 2160 && vp.width == 3840 && vp.height == -2160, "scaled viewport");
+    check(sc.offset.x == 0 && sc.offset.y == 0 && sc.extent.width == 3840 && sc.extent.height == 2160,
+          "scaled scissor");
+    state.viewports[0] = {true, 100, 50, 1920, 1080, 0, 1};
+    state.scissors[0] = {{100, 50}, {1000, 500}};
+    check(bind(), "scaled offset bind");
+    const auto& offset_vp = mock.viewports.back().values[0];
+    const auto& offset_sc = mock.scissors.back().values[0];
+    check(offset_vp.x == 200 && offset_vp.y == 2260 && offset_vp.width == 3840 && offset_vp.height == -2160,
+          "scaled offset viewport");
+    check(offset_sc.offset.x == 200 && offset_sc.offset.y == 100 && offset_sc.extent.width == 2000 &&
+              offset_sc.extent.height == 1000,
+          "scaled offset scissor");
+    asagiri_op::ClearColor clear{2, 15, {}};
+    RenderPassController pass;
+    check(pass.clear_color(vk, cb, t, state, clear, cache, error), "scaled clear");
+    check(capture.rect.rect.offset.x == 200 && capture.rect.rect.offset.y == 100 &&
+              capture.rect.rect.extent.width == 2000 && capture.rect.rect.extent.height == 1000,
+          "scaled clear rect");
+    pass.end(vk, cb);
+
+    GraphicsPipelineCache plain;
+    plain.init(vk, device, 1.0f);
+    t.color[1].extent = {1920, 1080};
+    t.color[2].extent = {1920, 1080};
+    t.depth.extent = {1920, 1080};
+    state.viewports[0] = {true, 100, 50, 1920, 1080, 0, 1};
+    state.scissors[0] = {{100, 50}, {1000, 500}};
+    used = {};
+    check(plain.bind(cb, t, state, draw, shaders, layout, used, error), "unit scale bind");
+    const auto& unit_vp = mock.viewports.back().values[0];
+    const auto& unit_sc = mock.scissors.back().values[0];
+    check(unit_vp.x == 100 && unit_vp.y == 1130 && unit_vp.width == 1920 && unit_vp.height == -1080,
+          "unit scale viewport");
+    check(unit_sc.offset.x == 100 && unit_sc.offset.y == 50 && unit_sc.extent.width == 1000 &&
+              unit_sc.extent.height == 500,
+          "unit scale scissor");
+    RenderPassController unit_pass;
+    check(unit_pass.clear_color(vk, cb, t, state, clear, plain, error), "unit scale clear");
+    check(capture.rect.rect.offset.x == 100 && capture.rect.rect.offset.y == 50 &&
+              capture.rect.rect.extent.width == 1000 && capture.rect.rect.extent.height == 500,
+          "unit scale clear rect");
+    unit_pass.end(vk, cb);
+}
+
 } // namespace
 
 int main() {
@@ -277,4 +350,5 @@ int main() {
     passes();
     pipelines(false);
     pipelines(true);
+    scaling();
 }
