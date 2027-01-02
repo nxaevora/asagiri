@@ -375,8 +375,9 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     const auto& meta = pass.shader->bindings;
     // Host bytes are submission-local and never part of a persistent descriptor key.
     const bool overridden = !batch.host_overrides.empty() &&
-        std::any_of(batch.host_overrides.begin(), batch.host_overrides.end(),
-                    [stage](const auto& bind) { return bind.stage == stage; });
+        std::any_of(batch.host_overrides.begin(), batch.host_overrides.end(), [stage, &id](const auto& bind) {
+            return bind.stage == stage && (bind.program_address == 0 || bind.program_address == id.address);
+        });
     const bool eligible = !overridden && stage < 2 && meta.memo_eligible && (!meta.uses_bank0 || draw);
     if (!eligible && batch.plan.profile) {
         batch.plan.profile->memo_ineligible.fetch_add(1, std::memory_order_relaxed);
@@ -412,7 +413,7 @@ bool Backend::prepare_stage(Batch& batch, Work& work, const State& state, uint32
     auto host_override = [&](uint32_t bank) -> const HostBufferOverride* {
         // NVN UBO banks 3..17 map directly to engine buffer slots 0..14.
         if (bank < 3 || bank > 17) { return nullptr; }
-        return find_host_override(batch.host_overrides, stage, bank - 3);
+        return find_host_override(batch.host_overrides, stage, bank - 3, id.address);
     };
     auto padded = [&](Span span, uint32_t& slot, uint32_t& epoch) {
         // Dynamic and static paths (including memo replay) only reach here
