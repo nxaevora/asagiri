@@ -610,6 +610,8 @@ struct RecordContext {
         uint8_t color_count = 0;
         std::array<const TextureImage*, 8> colors{};
         bool depth_ro = false, uses_dynamic_image = false;
+        uint64_t scaled_mask = 0, aspect_mask = 0;
+        uint32_t aspect_target_w = 0, aspect_target_h = 0;
         VkDescriptorSet set{};
     };
     StageSetEntry pending_way; // Recorder scratch until a cacheable overflow build succeeds.
@@ -727,6 +729,7 @@ struct SlotStageSetCache {
 
 class Backend {
     friend struct PrepareTest;
+    friend struct LibScaleTest;
     friend struct Wave24Cb2Test;
     friend struct Wave13Test;
     friend struct Wave14Test;
@@ -737,7 +740,7 @@ class Backend {
     // Engine sampler anisotropy override from asagiri_create_info. 0 or 1 means no override.
     // Set once in Backend::init and immutable for the instance lifetime.
     uint32_t max_anisotropy_ = 0;
-    // Engine render scale from asagiri_create_info. 0.0f is normalized to 1.0f.
+    // Engine render scale from asagiri_create_info. Invalid input is normalized to 1.0f.
     // Set once in Backend::init and immutable for the instance lifetime.
     float render_scale_ = 1.0f;
 public:
@@ -771,7 +774,9 @@ public:
     bool begin(Batch& batch, VkCommandBuffer cb, std::string& error);
     bool record(Batch& batch, VkCommandBuffer cb, State& state, const asagiri_op::DecodedStream& stream,
                 asagiri_op::DecodedListRange list, std::string& error);
-    bool prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out, std::string& error);
+    // Default Target serves the present upload call; other callers pass an explicit mode.
+    bool prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out, std::string& error,
+                        ScaleMode mode = ScaleMode::Target);
     bool upload_image(Batch& batch, VkCommandBuffer cb, const Image& image, std::span<const UploadLevel> upload,
                       std::string& error);
     bool display(Batch& batch, VkCommandBuffer cb, std::string& error);
@@ -873,6 +878,8 @@ private:
     VkDeviceMemory constants_memory_{};
     bool init_constants(std::string& error);
     bool hoist_uploads(Batch&, VkCommandBuffer, std::string&);
+    bool upload_levels(Batch&, VkCommandBuffer, const Image&, std::span<const UploadLevel>, uint32_t,
+                       std::string&);
     asagiri_vk::GraphicsPipelineCache pipelines_;
     void bind_target(Batch& batch, const asagiri_op::BindTargetName& op);
     void fire_effect_point(Batch& batch, VkCommandBuffer cb, const asagiri_op::EffectPoint& op);
@@ -932,7 +939,8 @@ private:
     void flush_ssbo_writebacks(VkCommandBuffer, bool compute);
     bool bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                    const Image& depth, bool& read_only, std::span<const Image> attachments,
-                   uint8_t& color_general_mask, std::string& error);
+                   uint8_t& color_general_mask, std::string& error, uint64_t* scaled_mask = nullptr,
+                   uint64_t* aspect_mask = nullptr);
     bool sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Image& depth, bool& read_only,
                  std::span<const Image> attachments, uint8_t& color_general_mask,
                  VkDescriptorImageInfo& out, std::string& error, Image* out_image = nullptr,
@@ -941,7 +949,8 @@ private:
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
-    Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error, bool scale_target = false);
+    Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error,
+                  ScaleMode mode = ScaleMode::Unscaled);
     static SubresourceState sampled_state(VkImageLayout layout) {
         SubresourceState next{layout, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT};

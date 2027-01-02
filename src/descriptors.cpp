@@ -2,11 +2,13 @@
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
 #include "guest_memory.h"
+#include "scale.h"
 
 #include <algorithm>
 #include <bit>
 #include <cstring>
 #include <type_traits>
+#include <utility>
 
 namespace asagiri_res {
 
@@ -245,6 +247,7 @@ namespace {
 constexpr uint32_t kSharedBinding = 1u << 22;
 constexpr uint32_t kRs = 106, kFmt = 107, kSmap = 108;
 constexpr uint32_t kArray = 117, kFuncs = 118, kDepth = 119, kMap = 120;
+constexpr uint32_t kTexFirst = 34, kTexLimit = 98;
 using asagiri_vk::kStorageBase;
 
 Span binding(const State& state, uint32_t stage, uint32_t kind, uint32_t slot) {
@@ -1383,12 +1386,32 @@ struct Backend::StageSetBuild {
     VkDescriptorSet set;
     bool compute, read_only;
     uint8_t color_general;
+    uint64_t scaled_mask = 0, aspect_mask = 0;
 };
+
+static std::pair<uint32_t, uint32_t> target_aspect_extent(std::span<const Image> attachments, const Image& depth) {
+    const TextureImage* target = nullptr;
+    for (const auto& attachment : attachments) {
+        if (attachment) {
+            target = attachment.get();
+            break;
+        }
+    }
+    if (!target) { target = depth.get(); }
+    return target ? std::pair<uint32_t, uint32_t>{target->width, target->height}
+                  : std::pair<uint32_t, uint32_t>{0u, 0u};
+}
 
 bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, const Image& depth,
                               std::span<const Image> attachments, RecordContext::StageSetBucket* bucket,
                               StageSetBuild& build, std::string& error) {
-    auto& [resolved_dyn, offsets, set, compute, stage_ro, stage_color_general] = build;
+    auto& [resolved_dyn, offsets, set, compute, stage_ro, stage_color_general, build_scaled_mask, build_aspect_mask] =
+        build;
+    const bool build_masks = stage.shader->key.stage == 1 && render_scale_ != 1.0f;
+    const auto [target_w, target_h] =
+        build_masks ? target_aspect_extent(attachments, depth) : std::pair<uint32_t, uint32_t>{0u, 0u};
+    build_scaled_mask = 0;
+    build_aspect_mask = 0;
     const auto& meta = stage.shader->bindings;
     RecordContext::StageSetEntry* cached = nullptr;
     if (bucket) {
@@ -1452,9 +1475,18 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
                 Image image;
                 Sampler sampler;
                 RecordContext::TrackedView view;
+                const bool track_masks = build_masks && e.binding >= kTexFirst && e.binding < kTexLimit;
                 if (!sampled(batch, cb, sample, depth, stage_ro, attachments, stage_color_general, binding.image,
-                             error, cached ? &image : nullptr, cached ? &sampler : nullptr, cached ? &view : nullptr)) {
+                             error, (cached || track_masks) ? &image : nullptr,
+                             cached ? &sampler : nullptr, cached ? &view : nullptr)) {
                     return false;
+                }
+                if (track_masks && image && image->is_scaled) {
+                    const uint32_t slot = e.binding - kTexFirst;
+                    build_scaled_mask |= uint64_t{1} << slot;
+                    if (same_aspect(image->width, image->height, target_w, target_h)) {
+                        build_aspect_mask |= uint64_t{1} << slot;
+                    }
                 }
                 if (cached) {
                     // A read-only image this frame may become an attachment next frame.
@@ -1555,6 +1587,10 @@ bool Backend::build_stage_set(Batch& batch, Stage& stage, VkCommandBuffer cb, co
         cached->shader_uid = stage.shader->uid;
         cached->depth = depth.get();
         cached->depth_ro = stage_ro;
+        cached->scaled_mask = build_scaled_mask;
+        cached->aspect_mask = build_aspect_mask;
+        cached->aspect_target_w = build_masks ? target_w : 0;
+        cached->aspect_target_h = build_masks ? target_h : 0;
         cached->uses_dynamic_image = cached->dyn_image_count || cached->dyn_image_overflow;
         cached->effect_rev = record_.effect_point_rev;
         cached->dyn_count = meta.dyn_cb_count;
@@ -1663,9 +1699,13 @@ bool Backend::bounce_ssbos(Batch& batch, Work& work, VkCommandBuffer cb, bool co
 
 bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipelineLayout layout, bool compute,
                         const Image& depth, bool& read_only, std::span<const Image> attachments,
-                        uint8_t& color_general_mask, std::string& error) {
+                        uint8_t& color_general_mask, std::string& error, uint64_t* scaled_mask,
+                        uint64_t* aspect_mask) {
     auto& shadow = record_.shadow;
     BatchTimer timer(batch.plan.profile != nullptr, record_.sets_ticks);
+    if (scaled_mask) { *scaled_mask = 0; }
+    if (aspect_mask) { *aspect_mask = 0; }
+    const auto [target_w, target_h] = target_aspect_extent(attachments, depth);
     record_.pending_ssbo_bounces.clear();
     if (work.has_unaligned_ssbo && !bounce_ssbos(batch, work, cb, compute, error)) { return false; }
     uint32_t dirty = 0;
@@ -1761,6 +1801,15 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                     layout_miss = true;
                     return false;
                 }
+                if (way.scaled_mask != 0) {
+                    const bool stored_empty = way.aspect_target_w == 0 && way.aspect_target_h == 0;
+                    const bool current_empty = target_w == 0 && target_h == 0;
+                    if (stored_empty != current_empty) { return false; }
+                    if (!stored_empty &&
+                        !same_aspect(way.aspect_target_w, way.aspect_target_h, target_w, target_h)) {
+                        return false;
+                    }
+                }
                 auto reason = Mismatch::None;
                 for (uint8_t d = 0; d < meta.dyn_cb_count; ++d) {
                     if (!stage.dynamic(d)) { offsets[d] = way.dyn_static_off[d]; continue; }
@@ -1802,6 +1851,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
                 }
                 if (batch.plan.profile) { ++batch.prof_set_hit; }
                 read_only |= cached->depth_ro;
+                if (stage.shader->key.stage == 1) {
+                    if (scaled_mask) { *scaled_mask = cached->scaled_mask; }
+                    if (aspect_mask) { *aspect_mask = cached->aspect_mask; }
+                }
                 bind(meta.header.descriptor_set, cached->set, offsets, meta.dyn_cb_count);
                 continue;
             }
@@ -1828,6 +1881,10 @@ bool Backend::bind_sets(Batch& batch, Work& work, VkCommandBuffer cb, VkPipeline
         if (!build_stage_set(batch, stage, cb, depth, attachments, bucket, build, error)) { return false; }
         read_only |= build.read_only;
         color_general_mask |= build.color_general;
+        if (stage.shader->key.stage == 1) {
+            if (scaled_mask) { *scaled_mask = build.scaled_mask; }
+            if (aspect_mask) { *aspect_mask = build.aspect_mask; }
+        }
         bind(meta.header.descriptor_set, build.set, offsets, meta.dyn_cb_count);
     }
     if (dirty == 3) {

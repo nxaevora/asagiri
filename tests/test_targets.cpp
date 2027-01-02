@@ -1,15 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "asagiri/asagiri.h"
+#include "backend.h"
+#include "op_decode.h"
+#include "profile.h"
 #include "vulkan_loader.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,6 +26,14 @@ extern "C" asagiri_result asagiri_test_target_register(asagiri* instance, const 
                                                        asagiri_vulkan_handle image,
                                                        asagiri_vulkan_handle semaphore, uint32_t layout,
                                                        uint32_t width, uint32_t height);
+const asagiri_res::Backend& asagiri_test_backend(asagiri* instance);
+VulkanLoader& asagiri_test_loader(asagiri* instance);
+
+namespace asagiri_res {
+struct LibScaleTest {
+    static bool run(asagiri* instance);
+};
+} // namespace asagiri_res
 
 namespace {
 
@@ -107,6 +121,11 @@ struct LogState {
     uint64_t texture_b_address = 0;
     uint32_t texture_b_generation = 0;
     asagiri_texture_desc texture_b_desc{};
+    bool texture_c_present = false;
+    uint64_t texture_c_address = 0;
+    uint32_t texture_c_generation = 0;
+    asagiri_texture_desc texture_c_desc{};
+    std::map<uint64_t, std::vector<uint8_t>> memory;
 
     int error_count() {
         std::lock_guard<std::mutex> lock(mutex);
@@ -169,6 +188,24 @@ void* dummy_memory_find_run(void*, uint64_t, uint64_t, uint64_t* out_length) {
     return nullptr;
 }
 
+void* test_memory_find(void* user_data, uint64_t address, uint64_t length) {
+    LogState* state = static_cast<LogState*>(user_data);
+    if (state == nullptr || length == 0) { return nullptr; }
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto it = state->memory.upper_bound(address);
+    if (it == state->memory.begin()) { return nullptr; }
+    --it;
+    const uint64_t offset = address - it->first;
+    if (offset > it->second.size() || length > it->second.size() - offset) { return nullptr; }
+    return it->second.data() + offset;
+}
+
+void* test_memory_find_run(void* user_data, uint64_t address, uint64_t max_length, uint64_t* out_length) {
+    void* host = test_memory_find(user_data, address, max_length);
+    if (out_length != nullptr) { *out_length = host != nullptr ? max_length : 0; }
+    return host;
+}
+
 bool test_object_find(void* user_data, uint64_t address, uint64_t generation, asagiri_object_desc* out) {
     LogState* state = static_cast<LogState*>(user_data);
     if (state == nullptr || out == nullptr) { return false; }
@@ -179,6 +216,9 @@ bool test_object_find(void* user_data, uint64_t address, uint64_t generation, as
     } else if (state->texture_b_present && address == state->texture_b_address &&
                generation == state->texture_b_generation) {
         data = &state->texture_b_desc;
+    } else if (state->texture_c_present && address == state->texture_c_address &&
+               generation == state->texture_c_generation) {
+        data = &state->texture_c_desc;
     }
     if (data == nullptr) { return false; }
     out->size = sizeof(*out);
@@ -307,6 +347,14 @@ struct FakeAllocation {
     uint32_t memory_type_index = 0;
 };
 
+struct FakeBuffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    VkBufferUsageFlags usage = 0;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool destroyed = false;
+};
+
 struct FakeBarrierRecord {
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     VkImageMemoryBarrier barrier{};
@@ -315,44 +363,78 @@ struct FakeBarrierRecord {
 std::mutex g_fake_vk_mutex;
 std::vector<FakeCreatedImage> g_created_images;
 std::vector<FakeAllocation> g_allocations;
+std::vector<FakeBuffer> g_created_buffers;
 std::vector<VkImage> g_destroyed_images;
 std::vector<VkDeviceMemory> g_freed_memories;
 std::vector<std::pair<VkImage, VkDeviceMemory>> g_image_memory;
 std::vector<FakeBarrierRecord> g_barrier_records;
+std::map<uint64_t, VkDeviceSize> g_memory_sizes;
+std::map<uint64_t, std::vector<uint8_t>> g_memory_bytes;
+std::vector<asagiri_vk::ScarletPushConstants> g_push_constants;
 uint64_t g_next_fake_image = 0x110000;
 uint64_t g_next_fake_buffer = 0x180000;
 uint64_t g_next_fake_memory = 0x210000;
+uint64_t g_next_fake_handle = 0x400000;
 std::atomic<int> g_fail_allocate_memory{0};
 std::atomic<int> g_fail_bind_image_memory{0};
+std::atomic<uint32_t> g_copy_buffer_to_image_calls{0};
+
+template <typename T> uint64_t fake_handle_value(T handle) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(handle));
+}
 
 void reset_fake_vk() {
     std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
     g_created_images.clear();
     g_allocations.clear();
+    g_created_buffers.clear();
     g_destroyed_images.clear();
     g_freed_memories.clear();
     g_image_memory.clear();
     g_barrier_records.clear();
+    g_memory_sizes.clear();
+    g_memory_bytes.clear();
+    g_push_constants.clear();
     g_next_fake_image = 0x110000;
     g_next_fake_buffer = 0x180000;
     g_next_fake_memory = 0x210000;
+    g_next_fake_handle = 0x400000;
     g_fail_allocate_memory.store(0);
     g_fail_bind_image_memory.store(0);
+    g_copy_buffer_to_image_calls.store(0);
     g_hold_completions.store(false);
 }
 
-VkResult VKAPI_CALL fake_create_buffer(VkDevice, const VkBufferCreateInfo*, const VkAllocationCallbacks*, VkBuffer* out) {
-    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+VkResult VKAPI_CALL fake_create_buffer(VkDevice, const VkBufferCreateInfo* info, const VkAllocationCallbacks*,
+                                       VkBuffer* out) {
+    if (!out || !info) { return VK_ERROR_INITIALIZATION_FAILED; }
     std::lock_guard lock(g_fake_vk_mutex);
-    *out = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(g_next_fake_buffer++));
+    FakeBuffer record;
+    record.buffer = reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(g_next_fake_buffer++));
+    record.size = info->size;
+    record.usage = info->usage;
+    g_created_buffers.push_back(record);
+    *out = record.buffer;
     return VK_SUCCESS;
 }
 
-void VKAPI_CALL fake_destroy_buffer(VkDevice, VkBuffer, const VkAllocationCallbacks*) {}
+void VKAPI_CALL fake_destroy_buffer(VkDevice, VkBuffer buffer, const VkAllocationCallbacks*) {
+    std::lock_guard lock(g_fake_vk_mutex);
+    for (auto& record : g_created_buffers) {
+        if (record.buffer == buffer) { record.destroyed = true; }
+    }
+}
 
-void VKAPI_CALL fake_get_buffer_memory_requirements(VkDevice, VkBuffer, VkMemoryRequirements* out) {
+void VKAPI_CALL fake_get_buffer_memory_requirements(VkDevice, VkBuffer buffer, VkMemoryRequirements* out) {
     if (!out) { return; }
+    std::lock_guard lock(g_fake_vk_mutex);
     out->size = 0x1000;
+    for (const auto& record : g_created_buffers) {
+        if (record.buffer == buffer) {
+            out->size = std::max<VkDeviceSize>(record.size, 0x1000);
+            break;
+        }
+    }
     out->alignment = 0x1000;
     out->memoryTypeBits = 0xffu;
 }
@@ -395,6 +477,7 @@ VkResult VKAPI_CALL fake_allocate_memory(VkDevice, const VkMemoryAllocateInfo* i
     record.memory = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(g_next_fake_memory++));
     record.memory_type_index = info->memoryTypeIndex;
     g_allocations.push_back(record);
+    g_memory_sizes[fake_handle_value(record.memory)] = info->allocationSize;
     *out_memory = record.memory;
     return VK_SUCCESS;
 }
@@ -402,6 +485,9 @@ VkResult VKAPI_CALL fake_allocate_memory(VkDevice, const VkMemoryAllocateInfo* i
 void VKAPI_CALL fake_free_memory(VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
     std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
     g_freed_memories.push_back(memory);
+    const auto key = fake_handle_value(memory);
+    g_memory_sizes.erase(key);
+    g_memory_bytes.erase(key);
 }
 
 VkResult VKAPI_CALL fake_bind_image_memory(VkDevice, VkImage image, VkDeviceMemory memory, VkDeviceSize) {
@@ -410,6 +496,177 @@ VkResult VKAPI_CALL fake_bind_image_memory(VkDevice, VkImage image, VkDeviceMemo
     g_image_memory.emplace_back(image, memory);
     return VK_SUCCESS;
 }
+
+VkResult VKAPI_CALL fake_bind_buffer_memory(VkDevice, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize offset) {
+    if (offset != 0) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    for (auto& record : g_created_buffers) {
+        if (record.buffer == buffer) {
+            record.memory = memory;
+            return VK_SUCCESS;
+        }
+    }
+    return VK_ERROR_INITIALIZATION_FAILED;
+}
+
+VkResult VKAPI_CALL fake_map_memory(VkDevice, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize,
+                                    VkMemoryMapFlags, void** out_data) {
+    if (!out_data) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    const auto key = fake_handle_value(memory);
+    const auto size = g_memory_sizes.find(key);
+    if (size == g_memory_sizes.end() || offset > size->second) { return VK_ERROR_MEMORY_MAP_FAILED; }
+    auto [it, inserted] = g_memory_bytes.try_emplace(key);
+    if (inserted) { it->second.assign(static_cast<size_t>(size->second), 0); }
+    *out_data = it->second.data() + offset;
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_unmap_memory(VkDevice, VkDeviceMemory) {}
+
+VkResult VKAPI_CALL fake_flush_mapped_memory_ranges(VkDevice, uint32_t, const VkMappedMemoryRange*) {
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL fake_create_image_view(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*,
+                                           VkImageView* out) {
+    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkImageView>(static_cast<uintptr_t>(g_next_fake_handle++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_image_view(VkDevice, VkImageView, const VkAllocationCallbacks*) {}
+
+VkResult VKAPI_CALL fake_create_sampler(VkDevice, const VkSamplerCreateInfo*, const VkAllocationCallbacks*,
+                                        VkSampler* out) {
+    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkSampler>(static_cast<uintptr_t>(g_next_fake_handle++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_sampler(VkDevice, VkSampler, const VkAllocationCallbacks*) {}
+
+VkResult VKAPI_CALL fake_create_descriptor_pool(VkDevice, const VkDescriptorPoolCreateInfo*,
+                                                const VkAllocationCallbacks*, VkDescriptorPool* out) {
+    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkDescriptorPool>(static_cast<uintptr_t>(g_next_fake_handle++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_descriptor_pool(VkDevice, VkDescriptorPool, const VkAllocationCallbacks*) {}
+
+VkResult VKAPI_CALL fake_reset_descriptor_pool(VkDevice, VkDescriptorPool, VkDescriptorPoolResetFlags) {
+    return VK_SUCCESS;
+}
+
+VkResult VKAPI_CALL fake_allocate_descriptor_sets(VkDevice, const VkDescriptorSetAllocateInfo* info,
+                                                  VkDescriptorSet* out) {
+    if (!info || !out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(g_next_fake_handle++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_update_descriptor_sets(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t,
+                                            const VkCopyDescriptorSet*) {}
+
+void VKAPI_CALL fake_cmd_bind_descriptor_sets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t,
+                                              uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*) {}
+
+void VKAPI_CALL fake_cmd_push_constants(VkCommandBuffer, VkPipelineLayout, VkShaderStageFlags, uint32_t offset,
+                                        uint32_t size, const void* values) {
+    if (offset != 0 || size != sizeof(asagiri_vk::ScarletPushConstants) || !values) { return; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    asagiri_vk::ScarletPushConstants pc{};
+    std::memcpy(&pc, values, sizeof(pc));
+    g_push_constants.push_back(pc);
+}
+
+void VKAPI_CALL fake_cmd_clear_color_image(VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*,
+                                           uint32_t, const VkImageSubresourceRange*) {}
+
+void VKAPI_CALL fake_cmd_clear_depth_stencil_image(VkCommandBuffer, VkImage, VkImageLayout,
+                                                   const VkClearDepthStencilValue*, uint32_t,
+                                                   const VkImageSubresourceRange*) {}
+
+void VKAPI_CALL fake_cmd_copy_image(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+                                    const VkImageCopy*) {}
+
+void VKAPI_CALL fake_cmd_blit_image(VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout, uint32_t,
+                                    const VkImageBlit*, VkFilter) {}
+
+void VKAPI_CALL fake_cmd_copy_buffer(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*) {}
+
+void VKAPI_CALL fake_cmd_copy_buffer_to_image(VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t,
+                                              const VkBufferImageCopy*) {
+    g_copy_buffer_to_image_calls.fetch_add(1);
+}
+
+void VKAPI_CALL fake_cmd_copy_image_to_buffer(VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t,
+                                              const VkBufferImageCopy*) {}
+
+void VKAPI_CALL fake_cmd_fill_buffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t) {}
+
+void VKAPI_CALL fake_cmd_update_buffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) {}
+
+void VKAPI_CALL fake_cmd_bind_pipeline(VkCommandBuffer, VkPipelineBindPoint, VkPipeline) {}
+
+void VKAPI_CALL fake_cmd_bind_vertex_buffers(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
+                                             const VkDeviceSize*) {}
+
+void VKAPI_CALL fake_cmd_bind_index_buffer(VkCommandBuffer, VkBuffer, VkDeviceSize, VkIndexType) {}
+
+void VKAPI_CALL fake_cmd_dispatch(VkCommandBuffer, uint32_t, uint32_t, uint32_t) {}
+
+void VKAPI_CALL fake_cmd_begin_rendering(VkCommandBuffer, const VkRenderingInfo*) {}
+
+void VKAPI_CALL fake_cmd_end_rendering(VkCommandBuffer) {}
+
+void VKAPI_CALL fake_cmd_noop_viewport(VkCommandBuffer, uint32_t, uint32_t, const VkViewport*) {}
+
+void VKAPI_CALL fake_cmd_noop_scissor(VkCommandBuffer, uint32_t, uint32_t, const VkRect2D*) {}
+
+void VKAPI_CALL fake_cmd_noop_blend_constants(VkCommandBuffer, const float*) {}
+
+void VKAPI_CALL fake_cmd_noop_depth_bounds(VkCommandBuffer, float, float) {}
+
+void VKAPI_CALL fake_cmd_noop_stencil(VkCommandBuffer, VkStencilFaceFlags, uint32_t) {}
+
+void VKAPI_CALL fake_cmd_noop_u32(VkCommandBuffer, uint32_t) {}
+
+void VKAPI_CALL fake_cmd_noop_bool(VkCommandBuffer, VkBool32) {}
+
+void VKAPI_CALL fake_cmd_noop_float(VkCommandBuffer, float) {}
+
+void VKAPI_CALL fake_cmd_noop_depth_bias(VkCommandBuffer, float, float, float) {}
+
+void VKAPI_CALL fake_cmd_noop_stencil_op(VkCommandBuffer, VkStencilFaceFlags, VkStencilOp, VkStencilOp, VkStencilOp,
+                                         VkCompareOp) {}
+
+void VKAPI_CALL fake_cmd_noop_compare_op(VkCommandBuffer, VkCompareOp) {}
+
+void VKAPI_CALL fake_cmd_noop_front_face(VkCommandBuffer, VkFrontFace) {}
+
+void VKAPI_CALL fake_cmd_noop_topology(VkCommandBuffer, VkPrimitiveTopology) {}
+
+void VKAPI_CALL fake_cmd_noop_draw(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t) {}
+
+void VKAPI_CALL fake_cmd_noop_draw_indexed(VkCommandBuffer, uint32_t, uint32_t, uint32_t, int32_t, uint32_t) {}
+
+VkResult VKAPI_CALL fake_create_fence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*,
+                                      VkFence* out) {
+    if (!out) { return VK_ERROR_INITIALIZATION_FAILED; }
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    *out = reinterpret_cast<VkFence>(static_cast<uintptr_t>(g_next_fake_handle++));
+    return VK_SUCCESS;
+}
+
+void VKAPI_CALL fake_destroy_fence(VkDevice, VkFence, const VkAllocationCallbacks*) {}
+
+VkResult VKAPI_CALL fake_reset_fences(VkDevice, uint32_t, const VkFence*) { return VK_SUCCESS; }
 
 void VKAPI_CALL fake_cmd_pipeline_barrier(VkCommandBuffer command_buffer, VkPipelineStageFlags, VkPipelineStageFlags,
                                           VkDependencyFlags, uint32_t memory_barrier_count,
@@ -483,6 +740,28 @@ bool fake_memory_freed(VkDeviceMemory memory) {
     return std::find(g_freed_memories.begin(), g_freed_memories.end(), memory) != g_freed_memories.end();
 }
 
+std::vector<uint8_t> fake_buffer_bytes(VkDeviceSize size) {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    for (auto it = g_created_buffers.rbegin(); it != g_created_buffers.rend(); ++it) {
+        if (it->destroyed || it->size != size || it->memory == VK_NULL_HANDLE) { continue; }
+        const auto bytes = g_memory_bytes.find(fake_handle_value(it->memory));
+        if (bytes == g_memory_bytes.end()) { return {}; }
+        const size_t count = std::min<size_t>(static_cast<size_t>(size), bytes->second.size());
+        return std::vector<uint8_t>(bytes->second.begin(), bytes->second.begin() + count);
+    }
+    return {};
+}
+
+size_t fake_push_count() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_push_constants.size();
+}
+
+asagiri_vk::ScarletPushConstants fake_last_push() {
+    std::lock_guard<std::mutex> lock(g_fake_vk_mutex);
+    return g_push_constants.empty() ? asagiri_vk::ScarletPushConstants{} : g_push_constants.back();
+}
+
 asagiri* create_instance(LogState& state, uint32_t device_memory_type = kTestDeviceMemoryType,
                          asagiri_result expected = ASAGIRI_RESULT_OK) {
     asagiri_create_info info{};
@@ -500,8 +779,8 @@ asagiri* create_instance(LogState& state, uint32_t device_memory_type = kTestDev
     info.settings.flags = 0;
     info.callbacks.size = sizeof(info.callbacks);
     info.callbacks.version = ASAGIRI_INTERFACE_VERSION;
-    info.callbacks.memory_find = dummy_memory_find;
-    info.callbacks.memory_find_run = dummy_memory_find_run;
+    info.callbacks.memory_find = test_memory_find;
+    info.callbacks.memory_find_run = test_memory_find_run;
     info.callbacks.object_find = test_object_find;
     info.callbacks.shader_get = dummy_shader_get;
     info.callbacks.submission_done = on_submission_done;
@@ -641,6 +920,93 @@ void set_texture_desc(LogState& state, uint64_t address, uint32_t generation, ui
     state.texture_desc.levels = 1;
     state.texture_desc.samples = 1;
     state.texture_desc.depth_stencil = depth_stencil;
+}
+
+void configure_surface(asagiri_texture_desc& desc, uint64_t address, uint32_t generation, uint32_t width,
+                       uint32_t height) {
+    desc = asagiri_texture_desc{};
+    desc.size = sizeof(desc);
+    desc.version = ASAGIRI_INTERFACE_VERSION;
+    desc.address = address;
+    desc.pool_generation = generation;
+    desc.target = 1;
+    desc.format = 0x25;
+    desc.width = width;
+    desc.height = height;
+    desc.depth = desc.levels = desc.samples = 1;
+    desc.block_width = desc.block_height = 1;
+    desc.bytes_per_block = 4;
+    desc.dim = 2;
+    desc.linear_stride = width * 4;
+    desc.layer_stride = desc.storage_size = uint64_t(width) * height * 4;
+    for (uint32_t i = 0; i < 4; ++i) { desc.swizzle[i] = 2 + i; }
+}
+
+void append_words_entry(std::vector<uint8_t>& list, uint32_t code, const std::vector<uint32_t>& words) {
+    append_u32_le(list, code);
+    append_u32_le(list, static_cast<uint32_t>(words.size() * 4));
+    append_u32_le(list, static_cast<uint32_t>(words.size() * 4));
+    append_u32_le(list, 0u);
+    for (uint32_t word : words) { append_u32_le(list, word); }
+}
+
+std::vector<uint32_t> target_words(uint64_t texture, uint32_t generation) {
+    std::vector<uint32_t> words(14, 0);
+    words[0] = static_cast<uint32_t>(texture & 0xffffffffu);
+    words[1] = static_cast<uint32_t>(texture >> 32);
+    words[2] = generation;
+    return words;
+}
+
+std::vector<uint32_t> clear_texture_body(uint64_t texture, uint32_t generation, uint32_t width, uint32_t height) {
+    auto words = target_words(texture, generation);
+    words.push_back(0); // kind
+    words.push_back(15); // mask
+    words.insert(words.end(), {0, 0, 0, width, height, 1});
+    const uint32_t one = std::bit_cast<uint32_t>(1.0f);
+    words.insert(words.end(), {one, 0, 0, one});
+    return words;
+}
+
+std::vector<uint32_t> copy_texture_body(uint64_t dst, uint32_t dst_generation, uint64_t src, uint32_t src_generation,
+                                        uint32_t width, uint32_t height) {
+    auto words = target_words(dst, dst_generation);
+    const auto source = target_words(src, src_generation);
+    words.insert(words.end(), source.begin(), source.end());
+    words.insert(words.end(), {0, 0});
+    words.insert(words.end(), {0, 0, 0, width, height, 1});
+    words.insert(words.end(), {0, 0, 0, width, height, 1});
+    return words;
+}
+
+asagiri_result submit_present_list(asagiri* instance, const std::vector<uint8_t>& bytes, uint64_t token,
+                                   const char* name, uint64_t semaphore) {
+    asagiri_command_list list{};
+    list.size = sizeof(list);
+    list.version = ASAGIRI_INTERFACE_VERSION;
+    list.data = bytes.empty() ? nullptr : bytes.data();
+    list.length = bytes.size();
+    asagiri_submission_target target{};
+    target.size = sizeof(target);
+    target.version = ASAGIRI_INTERFACE_VERSION;
+    target.name = name;
+    target.entry_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    target.exit_layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    asagiri_submission submission{};
+    submission.size = sizeof(submission);
+    submission.version = ASAGIRI_INTERFACE_VERSION;
+    submission.command_lists = bytes.empty() ? nullptr : &list;
+    submission.command_list_count = bytes.empty() ? 0u : 1u;
+    submission.sync_token = token;
+    submission.frame_number = token;
+    submission.completion_fence = token + 0x55550000;
+    submission.signal_semaphores = &semaphore;
+    submission.signal_semaphore_count = 1;
+    submission.targets = &target;
+    submission.target_count = 1;
+    submission.is_frame_last = 1;
+    const char* reason = nullptr;
+    return asagiri_submission_submit(instance, &submission, &reason);
 }
 
 void test_bind_target_and_effect_point() {
@@ -1571,6 +1937,83 @@ void test_unit_render_scale_target_dimensions() {
     expect_result("destroy unit scale instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
 }
 
+void test_scaled_transfer_and_present_reuse() {
+    reset_fake_vk();
+    LogState state;
+    state.render_scale = 2.0f;
+    state.texture_present = true;
+    state.texture_address = 0x40000;
+    state.texture_generation = 9;
+    configure_surface(state.texture_desc, 0x40000, 9, 1920, 1080);
+    state.texture_b_present = true;
+    state.texture_b_address = 0x50000;
+    state.texture_b_generation = 10;
+    configure_surface(state.texture_b_desc, 0x50000, 10, 1920, 1080);
+    state.texture_c_present = true;
+    state.texture_c_address = 0x1000000;
+    state.texture_c_generation = 11;
+    configure_surface(state.texture_c_desc, 0x1000000, 11, 32, 18);
+    state.memory[0x50000].assign(1920u * 1080u * 4u, 0x80);
+    state.memory[0x1000000].assign(32u * 18u * 4u, 0x40);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+
+    std::vector<uint8_t> bind;
+    append_synthetic_entry(bind, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x40000, 9));
+    append_synthetic_entry(bind, kOpEffectPoint, make_effect_point_payload("post_lit_ao"));
+    expect_result("scaled bind target", submit_command_list(instance, bind, 201, 0x55550201), ASAGIRI_RESULT_OK);
+    expect_true("scaled bind target done", state.wait_for_done(201));
+    expect_true("bind target creates one scaled image", fake_image_count(3840, 2160) == 1);
+
+    std::vector<uint8_t> clear_list;
+    append_words_entry(clear_list, asagiri_op::kNvnOpClearTexture,
+                       clear_texture_body(0x40000, 9, 1920, 1080));
+    expect_result("scaled clear submit", submit_command_list(instance, clear_list, 202, 0x55550202),
+                  ASAGIRI_RESULT_OK);
+    expect_true("scaled clear done", state.wait_for_done(202));
+    expect_true("scaled clear reuses image", fake_image_count(3840, 2160) == 1);
+
+    std::vector<uint8_t> copy_list;
+    append_words_entry(copy_list, asagiri_op::kNvnOpCopyTexture,
+                       copy_texture_body(0x1000000, 11, 0x1000000, 11, 32, 18));
+    expect_result("unscaled self copy submit", submit_command_list(instance, copy_list, 203, 0x55550203),
+                  ASAGIRI_RESULT_OK);
+    expect_true("unscaled self copy done", state.wait_for_done(203));
+    expect_true("scaled count unchanged by copy", fake_image_count(3840, 2160) == 1);
+
+    const std::string present_name = "present:0000000000050000:0000000a";
+    expect_result("scaled present frame 1", submit_present_list(instance, {}, 204, present_name.c_str(), 0x7777),
+                  ASAGIRI_RESULT_OK);
+    expect_true("scaled present frame 1 done", state.wait_for_done(204));
+    const size_t scaled_after_present = fake_image_count(3840, 2160);
+    expect_true("present creates only target scaled image", scaled_after_present == 3);
+    asagiri_target present = make_target(present_name.c_str());
+    expect_result("acquire scaled present frame 1", asagiri_target_acquire(instance, &present), ASAGIRI_RESULT_OK);
+    expect_true("present extent uses scaled size", present.width == 3840u && present.height == 2160u);
+    present.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    expect_result("release scaled present frame 1", asagiri_target_release(instance, &present), ASAGIRI_RESULT_OK);
+
+    const uint32_t copies_before_frame2 = g_copy_buffer_to_image_calls.load();
+    expect_result("scaled present frame 2", submit_present_list(instance, {}, 205, present_name.c_str(), 0x7778),
+                  ASAGIRI_RESULT_OK);
+    expect_true("scaled present frame 2 done", state.wait_for_done(205));
+    expect_true("present frame 2 reuses scaled images", fake_image_count(3840, 2160) == scaled_after_present);
+    expect_true("display upload stages no bytes on frame 2",
+                g_copy_buffer_to_image_calls.load() == copies_before_frame2);
+    expect_result("destroy scaled transfer instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_scaled_fragment_masks() {
+    reset_fake_vk();
+    LogState state;
+    state.render_scale = 2.0f;
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    expect_true("scaled fragment masks and RS UBO", asagiri_res::LibScaleTest::run(instance));
+    expect_result("destroy scaled fragment instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 void test_invalid_device_memory_type() {
     reset_fake_vk();
     LogState state;
@@ -1579,6 +2022,165 @@ void test_invalid_device_memory_type() {
 }
 
 } // namespace
+
+namespace asagiri_res {
+bool LibScaleTest::run(asagiri* instance) {
+    bool ok = true;
+    auto check = [&](bool condition, const char* name) {
+        if (!condition) {
+            std::fprintf(stderr, "scaled fragment test: %s\n", name);
+            ok = false;
+        }
+    };
+    Backend& backend = const_cast<Backend&>(asagiri_test_backend(instance));
+    auto& loader = asagiri_test_loader(instance);
+    std::string error;
+    check(backend.init_constants(error), "constant buffer initialized");
+    if (!ok) { return false; }
+    const auto constants = fake_buffer_bytes(kConstTotalBytes);
+    check(constants.size() >= kConstRsOffset + 16, "constant buffer bytes readable");
+    if (constants.size() >= kConstRsOffset + 16) {
+        float rs[4]{};
+        std::memcpy(rs, constants.data() + kConstRsOffset, sizeof(rs));
+        check(rs[0] == 0.5f && rs[1] == 0.5f && rs[2] == 2.0f && rs[3] == 0.0f, "RS UBO scale bytes");
+    }
+
+    auto make_desc = [](uint64_t address, uint32_t width, uint32_t height) {
+        asagiri_texture_desc desc{};
+        desc.size = sizeof(desc);
+        desc.version = ASAGIRI_INTERFACE_VERSION;
+        desc.address = address;
+        desc.pool_generation = 1;
+        desc.target = 1;
+        desc.format = 0x25;
+        desc.width = width;
+        desc.height = height;
+        desc.depth = desc.levels = desc.samples = 1;
+        desc.block_width = desc.block_height = 1;
+        desc.bytes_per_block = 4;
+        desc.dim = 2;
+        desc.linear_stride = width * 4;
+        desc.layer_stride = desc.storage_size = uint64_t(width) * height * 4;
+        for (uint32_t i = 0; i < 4; ++i) { desc.swizzle[i] = 2 + i; }
+        return desc;
+    };
+    const auto desc_scaled = make_desc(0x1100000, 32, 18);
+    const auto desc_unscaled = make_desc(0x1200000, 32, 18);
+    const auto desc_same = make_desc(0x1300000, 32, 18);
+    const auto desc_diff = make_desc(0x1400000, 16, 16);
+    auto scaled_image = backend.textures_.resolve(desc_scaled, error, 1, ScaleMode::Target);
+    auto unscaled_image = backend.textures_.resolve(desc_unscaled, error, 1, ScaleMode::Unscaled);
+    auto same_target = backend.textures_.resolve(desc_same, error, 1, ScaleMode::Target);
+    auto diff_target = backend.textures_.resolve(desc_diff, error, 1, ScaleMode::Target);
+    check(scaled_image && scaled_image->is_scaled && scaled_image->scaled_width == 64 &&
+              scaled_image->scaled_height == 36, "scaled sampled target created");
+    check(unscaled_image && !unscaled_image->is_scaled, "unscaled sampled texture created");
+    check(same_target && same_target->width == 32 && same_target->height == 18, "same aspect target created");
+    check(diff_target && diff_target->width == 16 && diff_target->height == 16, "different aspect target created");
+    if (!scaled_image || !unscaled_image || !same_target || !diff_target) { return false; }
+
+    constexpr uint32_t kRgba8 = 0x08u | (2u << 7) | (2u << 10) | (2u << 13) | (2u << 16);
+    Sample scaled_sample{};
+    scaled_sample.type = scaled_sample.shader_type = VK_IMAGE_VIEW_TYPE_2D;
+    scaled_sample.tic.gva = desc_scaled.address;
+    scaled_sample.tic.header_version = 3;
+    scaled_sample.tic.tic0 = kRgba8;
+    scaled_sample.tic.width = 32;
+    scaled_sample.tic.height = 18;
+    scaled_sample.tic.depth = 1;
+    scaled_sample.tic.levels = 1;
+    scaled_sample.tic.tex_type = 1;
+    scaled_sample.tic.swizzle[0] = 2;
+    scaled_sample.tic.swizzle[1] = 3;
+    scaled_sample.tic.swizzle[2] = 4;
+    scaled_sample.tic.swizzle[3] = 5;
+    Sample unscaled_sample = scaled_sample;
+    unscaled_sample.tic.gva = desc_unscaled.address;
+
+    asagiri_vk::CachedShader shader{};
+    shader.uid = 7;
+    shader.key.stage = 1;
+    shader.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    shader.set_layout = reinterpret_cast<VkDescriptorSetLayout>(uintptr_t{0x4100});
+    shader.bindings.header = {sizeof(asagiri_binding_layout), ASAGIRI_INTERFACE_VERSION, 1, 1, 3,
+                              sizeof(asagiri_binding_entry), 0, 0};
+    shader.bindings.entries = {
+        {34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX, 0, 0, 0, 0},
+        {35, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, ASAGIRI_BINDING_TEX, 0, 0, 0, 0},
+        {106, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_AUX, 0, 0, 0, 0},
+    };
+
+    Batch batch{};
+    batch.plan.serial = 1;
+    Profile profile{};
+    batch.plan.profile = &profile;
+    DescriptorPoolArena arena{};
+    batch.arena = &arena;
+    SlotStageSetCache cache{};
+    cache.destroy_gen = backend.resource_destroy_gen();
+    cache.tex_gen = backend.textures_.generation();
+    cache.buckets.resize(2);
+    batch.slot_stage_sets = &cache;
+    batch.max_persist_memo_id = 1;
+    batch.desc_samples.push_back(scaled_sample);
+    batch.desc_samples.push_back(unscaled_sample);
+    batch.descriptors.resize(3);
+    batch.descriptors[0].sample_index = 0;
+    batch.descriptors[1].sample_index = 1;
+    batch.stages.emplace_back();
+    Stage& stage = batch.stages.back();
+    stage.shader = &shader;
+    stage.memo_id = 1;
+    stage.descriptors.begin = 0;
+    stage.descriptors.count = 3;
+    Work work{};
+    work.stages.begin = 0;
+    work.stages.count = 1;
+    Image depth{};
+    const std::array<Image, 1> same_targets{same_target};
+    const std::array<Image, 1> diff_targets{diff_target};
+    const VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(uintptr_t{0x9000});
+    const VkPipelineLayout layout = reinterpret_cast<VkPipelineLayout>(uintptr_t{0x4200});
+    bool read_only = false;
+    uint8_t color_general = 0;
+    uint64_t scaled_mask = 0, aspect_mask = 0;
+    check(backend.bind_sets(batch, work, cb, layout, false, depth, read_only,
+                            std::span<const Image>(same_targets), color_general, error, &scaled_mask, &aspect_mask),
+          "first fragment bind");
+    check(scaled_mask == 1 && aspect_mask == 1, "same aspect masks");
+    check(cache.buckets[1].ways[0].set != VK_NULL_HANDLE && cache.buckets[1].ways[0].scaled_mask == 1 &&
+              cache.buckets[1].ways[0].aspect_mask == 1 && cache.buckets[1].ways[0].aspect_target_w == 32 &&
+              cache.buckets[1].ways[0].aspect_target_h == 18, "stage set stores masks and aspect");
+    asagiri_vk::PipelineKey key{};
+    asagiri_op::Draw draw{};
+    asagiri_vk::PushState push_state{};
+    asagiri_vk::push_constants(loader, cb, layout, key, draw, push_state, scaled_mask, aspect_mask);
+    check(fake_push_count() == 1 && fake_last_push().scaled_mask_lo == 1 && fake_last_push().scaled_mask_hi == 0 &&
+              fake_last_push().aspect_mask_lo == 1 && fake_last_push().aspect_mask_hi == 0,
+          "same aspect push constants");
+
+    uint64_t hit_scaled = 0, hit_aspect = 0;
+    check(backend.bind_sets(batch, work, cb, layout, false, depth, read_only,
+                            std::span<const Image>(same_targets), color_general, error, &hit_scaled, &hit_aspect),
+          "cache hit bind");
+    check(batch.prof_set_hit == 1 && hit_scaled == 1 && hit_aspect == 1, "cache hit reuses masks");
+    asagiri_vk::push_constants(loader, cb, layout, key, draw, push_state, hit_scaled, hit_aspect);
+    check(fake_push_count() == 1, "unchanged masks are not pushed again");
+
+    uint64_t diff_scaled = 0, diff_aspect = 0;
+    check(backend.bind_sets(batch, work, cb, layout, false, depth, read_only,
+                            std::span<const Image>(diff_targets), color_general, error, &diff_scaled, &diff_aspect),
+          "aspect change bind");
+    check(batch.prof_set_miss == 2 && diff_scaled == 1 && diff_aspect == 0, "aspect change clears aspect mask");
+    check(cache.buckets[1].ways[1].set != VK_NULL_HANDLE && cache.buckets[1].ways[1].scaled_mask == 1 &&
+              cache.buckets[1].ways[1].aspect_mask == 0 && cache.buckets[1].ways[1].aspect_target_w == 16 &&
+              cache.buckets[1].ways[1].aspect_target_h == 16, "aspect change builds a new way");
+    asagiri_vk::push_constants(loader, cb, layout, key, draw, push_state, diff_scaled, diff_aspect);
+    check(fake_push_count() == 2 && fake_last_push().scaled_mask_lo == 1 && fake_last_push().aspect_mask_lo == 0 &&
+              fake_last_push().aspect_mask_hi == 0, "aspect change pushes new masks");
+    return ok;
+}
+} // namespace asagiri_res
 
 VulkanLoader::~VulkanLoader() {}
 
@@ -1599,13 +2201,82 @@ bool VulkanLoader::loadDevice(VkDevice, std::string&) {
     createBuffer = fake_create_buffer;
     destroyBuffer = fake_destroy_buffer;
     getBufferMemoryRequirements = fake_get_buffer_memory_requirements;
+    bindBufferMemory = fake_bind_buffer_memory;
     createImage = fake_create_image;
     destroyImage = fake_destroy_image;
     getImageMemoryRequirements = fake_get_image_memory_requirements;
     bindImageMemory = fake_bind_image_memory;
     allocateMemory = fake_allocate_memory;
     freeMemory = fake_free_memory;
+    mapMemory = fake_map_memory;
+    unmapMemory = fake_unmap_memory;
+    flushMappedMemoryRanges = fake_flush_mapped_memory_ranges;
+    invalidateMappedMemoryRanges = fake_flush_mapped_memory_ranges;
+    createImageView = fake_create_image_view;
+    destroyImageView = fake_destroy_image_view;
+    createSampler = fake_create_sampler;
+    destroySampler = fake_destroy_sampler;
+    createDescriptorPool = fake_create_descriptor_pool;
+    destroyDescriptorPool = fake_destroy_descriptor_pool;
+    resetDescriptorPool = fake_reset_descriptor_pool;
+    allocateDescriptorSets = fake_allocate_descriptor_sets;
+    updateDescriptorSets = fake_update_descriptor_sets;
+    createFence = fake_create_fence;
+    destroyFence = fake_destroy_fence;
+    resetFences = fake_reset_fences;
     cmdPipelineBarrier = fake_cmd_pipeline_barrier;
+    cmdCopyImage = fake_cmd_copy_image;
+    cmdBlitImage = fake_cmd_blit_image;
+    cmdClearColorImage = fake_cmd_clear_color_image;
+    cmdClearDepthStencilImage = fake_cmd_clear_depth_stencil_image;
+    cmdCopyBuffer = fake_cmd_copy_buffer;
+    cmdCopyBufferToImage = fake_cmd_copy_buffer_to_image;
+    cmdCopyImageToBuffer = fake_cmd_copy_image_to_buffer;
+    cmdFillBuffer = fake_cmd_fill_buffer;
+    cmdUpdateBuffer = fake_cmd_update_buffer;
+    cmdBindDescriptorSets = fake_cmd_bind_descriptor_sets;
+    cmdPushConstants = fake_cmd_push_constants;
+    cmdBindPipeline = fake_cmd_bind_pipeline;
+    cmdBindVertexBuffers = fake_cmd_bind_vertex_buffers;
+    cmdBindIndexBuffer = fake_cmd_bind_index_buffer;
+    cmdDispatch = fake_cmd_dispatch;
+    cmdBeginRendering = fake_cmd_begin_rendering;
+    cmdEndRendering = fake_cmd_end_rendering;
+    cmdSetCullMode = fake_cmd_noop_u32;
+    cmdSetFrontFace = fake_cmd_noop_front_face;
+    cmdSetPrimitiveTopology = fake_cmd_noop_topology;
+    cmdSetDepthTestEnable = fake_cmd_noop_bool;
+    cmdSetDepthWriteEnable = fake_cmd_noop_bool;
+    cmdSetDepthCompareOp = fake_cmd_noop_compare_op;
+    cmdSetDepthBoundsTestEnable = fake_cmd_noop_bool;
+    cmdSetStencilTestEnable = fake_cmd_noop_bool;
+    cmdSetStencilOp = fake_cmd_noop_stencil_op;
+    cmdSetRasterizerDiscardEnable = fake_cmd_noop_bool;
+    cmdSetDepthBiasEnable = fake_cmd_noop_bool;
+    cmdSetPrimitiveRestartEnable = fake_cmd_noop_bool;
+    cmdSetLineWidth = fake_cmd_noop_float;
+    cmdSetDepthBias = fake_cmd_noop_depth_bias;
+    commands.set_viewport = fake_cmd_noop_viewport;
+    commands.set_scissor = fake_cmd_noop_scissor;
+    commands.set_blend_constants = fake_cmd_noop_blend_constants;
+    commands.set_depth_bounds = fake_cmd_noop_depth_bounds;
+    commands.set_stencil_reference = fake_cmd_noop_stencil;
+    commands.set_stencil_compare_mask = fake_cmd_noop_stencil;
+    commands.set_stencil_write_mask = fake_cmd_noop_stencil;
+    commands.draw = fake_cmd_noop_draw;
+    commands.draw_indexed = fake_cmd_noop_draw_indexed;
+    commands.pipeline_barrier = fake_cmd_pipeline_barrier;
+    commands.copy_buffer = fake_cmd_copy_buffer;
+    commands.fill_buffer = fake_cmd_fill_buffer;
+    commands.update_buffer = fake_cmd_update_buffer;
+    commands.copy_buffer_to_image = fake_cmd_copy_buffer_to_image;
+    commands.copy_image_to_buffer = fake_cmd_copy_image_to_buffer;
+    commands.copy_image = fake_cmd_copy_image;
+    commands.blit_image = fake_cmd_blit_image;
+    commands.clear_color_image = fake_cmd_clear_color_image;
+    commands.clear_depth_stencil_image = fake_cmd_clear_depth_stencil_image;
+    commands.begin_rendering = fake_cmd_begin_rendering;
+    commands.end_rendering = fake_cmd_end_rendering;
     return true;
 }
 
@@ -1627,6 +2298,8 @@ int main() {
     test_shared_target_image_and_removal();
     test_scaled_target_dimensions();
     test_unit_render_scale_target_dimensions();
+    test_scaled_transfer_and_present_reuse();
+    test_scaled_fragment_masks();
     test_invalid_device_memory_type();
     return failures == 0 ? 0 : 1;
 }

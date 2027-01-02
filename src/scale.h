@@ -12,4 +12,10 @@ inline uint32_t scale_dim(uint32_t v, float scale) {
     return scaled < 1u ? 1u : scaled;
 }
 
+// Match the engine vk_scale_same_aspect predicate: zero dimensions never match.
+inline bool same_aspect(uint32_t tex_w, uint32_t tex_h, uint32_t target_w, uint32_t target_h) {
+    if (!tex_w || !tex_h || !target_w || !target_h) { return false; }
+    return uint64_t(target_w) * tex_h == uint64_t(target_h) * tex_w;
+}
+
 } // namespace asagiri_res

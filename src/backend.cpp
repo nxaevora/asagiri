@@ -5,6 +5,7 @@
 #include <bit>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace asagiri_res {
@@ -50,7 +51,7 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     user_ = info.user_data;
     callbacks_ = info.callbacks;
     max_anisotropy_ = info.max_anisotropy;
-    render_scale_ = info.render_scale > 0.0f ? info.render_scale : 1.0f;
+    render_scale_ = std::isfinite(info.render_scale) && info.render_scale > 0.0f ? info.render_scale : 1.0f;
     objects_ = &cache;
     memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent, info.device_memory_type_index);
     staging.init(device, &vk, &memory_, &resource_destroy_gen_);
@@ -528,14 +529,24 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
         const auto* region = copy ? copy->dst_region : std::get<ClearTexture>(op.value).region;
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, dest.texture, dest.generation};
         if (!id.address || (copy && !copy->src.texture)) { return fail(error, "missing transfer texture"); }
+        asagiri_objects::Identity source{};
         if (copy) {
-            const asagiri_objects::Identity src{ASAGIRI_OBJECT_TEXTURE, copy->src.texture, copy->src.generation};
-            if (!prepare_upload(batch, src, work.upload, error)) { return false; }
-            batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*batch.objects.at(src)).address);
+            source = {ASAGIRI_OBJECT_TEXTURE, copy->src.texture, copy->src.generation};
+            if (!prepare_upload(batch, source, work.upload, error, ScaleMode::Preserve)) { return false; }
+            batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*batch.objects.at(source)).address);
         }
         const auto& desc = std::get<asagiri_texture_desc>(*batch.objects.at(id));
+        auto dst_mode = ScaleMode::PreserveOrTarget;
+        if (copy) {
+            const auto src_image = submit_tex_init_.resolve(
+                std::get<asagiri_texture_desc>(*batch.objects.at(source)), error, copy->src.generation,
+                ScaleMode::Preserve);
+            if (!src_image) { return false; }
+            dst_mode = src_image->is_scaled ? ScaleMode::PreserveOrTarget : ScaleMode::Preserve;
+        }
         if ((region[0] || region[1] || region[2] || region[3] != desc.width || region[4] != desc.height ||
-             region[5] != std::max(1u, desc.depth)) && !prepare_upload(batch, id, work.dst_upload, error)) {
+             region[5] != std::max(1u, desc.depth)) &&
+            !prepare_upload(batch, id, work.dst_upload, error, dst_mode)) {
             return false;
         }
         if (!validate_transfer(batch, op, error)) { return false; }
@@ -695,7 +706,8 @@ bool Backend::init_constants(std::string& error) {
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (!map_constants(kConstTotalBytes, usage, buffer, memory, bytes, error)) { return false; }
     constexpr uint32_t vertex[] = {0, 0, 0, 0x3f800000, 0, 0, 0, 1};
-    constexpr float rs[] = {1.f, 1.f, 1.f, 0.f};
+    // RS layout matches engine frame_consts: xy = 1 / scale, z = scale, w = 0.
+    const float rs[] = {1.0f / render_scale_, 1.0f / render_scale_, render_scale_, 0.0f};
     std::memcpy(bytes + kConstVertexOffset, vertex, sizeof(vertex));
     std::memcpy(bytes + kConstRsOffset, rs, sizeof(rs));
     std::memset(bytes + kConstSmapOffset, 0xff, 64);

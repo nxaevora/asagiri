@@ -194,11 +194,11 @@ ImageViewKey sample_view(const Sample& sample, const Image& image, uint32_t base
 } // namespace
 
 bool Backend::prepare_upload(Batch& batch, asagiri_objects::Identity id, Slice<UploadLevel>& out,
-                             std::string& error) {
+                             std::string& error, ScaleMode mode) {
     const auto* payload = pin_payload(batch, id, error);
     if (!payload) { return false; }
     const auto& desc = std::get<asagiri_texture_desc>(*payload);
-    auto image = submit_tex_init_.resolve(desc, error, id.generation);
+    auto image = submit_tex_init_.resolve(desc, error, id.generation, mode);
     if (!image) { return false; }
     if (submit_tex_init_.initialized(desc, id.generation)) { return true; }
     ImageViewKey all;
@@ -505,14 +505,70 @@ bool record_upload(const VulkanLoader& vk, VkCommandBuffer cb, const Image& imag
 
 } // namespace
 
+bool Backend::upload_levels(Batch& batch, VkCommandBuffer cb, const Image& image,
+                            std::span<const UploadLevel> upload, uint32_t base_layer, std::string& error) {
+    if (upload.empty()) { return true; }
+    if (!image || !image->is_scaled) {
+        auto transition = [&](const ImageViewKey& key) {
+            return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
+        };
+        return record_upload(*vk_, cb, image, upload, base_layer, transition, error);
+    }
+    bool any = false;
+    for (const auto& level : upload) {
+        if (base_layer >= image->array_layers || level.layer >= image->array_layers - base_layer ||
+            level.mip >= image->levels) {
+            return fail(error, "texture upload subresource out of range");
+        }
+        if (image->layout.state(level.mip, base_layer + level.layer)->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
+            any = true;
+        }
+    }
+    if (!any) { return true; }
+    auto temp = textures_.create_private_unscaled(*image, error);
+    if (!temp) { return false; }
+    batch.pin(temp);
+    auto temp_transition = [&](const ImageViewKey& key) {
+        return move(batch, cb, temp, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
+    };
+    if (!record_upload(*vk_, cb, temp, upload, 0, temp_transition, error)) { return false; }
+    for (const auto& level : upload) {
+        const uint32_t layer = base_layer + level.layer;
+        if (image->layout.state(level.mip, layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED) { continue; }
+        ImageViewKey key;
+        key.aspect = image->format.aspect;
+        key.base_mip = level.mip;
+        key.mip_count = 1;
+        key.layer_count = 1;
+        key.base_layer = level.layer;
+        if (!move(batch, cb, temp, key, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, error)) { return false; }
+        key.base_layer = layer;
+        if (!move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error)) { return false; }
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level.mip, level.layer, 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level.mip, layer, 1};
+        blit.srcOffsets[1] = {static_cast<int32_t>(level.extent.width), static_cast<int32_t>(level.extent.height),
+                              static_cast<int32_t>(level.extent.depth)};
+        blit.dstOffsets[1] = {static_cast<int32_t>(std::max(1u, image->scaled_width >> level.mip)),
+                              static_cast<int32_t>(std::max(1u, image->scaled_height >> level.mip)),
+                              static_cast<int32_t>(level.extent.depth)};
+        for (auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+            if (!(image->format.aspect & aspect)) { continue; }
+            blit.srcSubresource.aspectMask = aspect;
+            blit.dstSubresource.aspectMask = aspect;
+            vk_->cmdBlitImage(cb, temp->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image->image,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        }
+    }
+    return true;
+}
+
 bool Backend::upload_image(Batch& batch, VkCommandBuffer cb, const Image& image,
                            std::span<const UploadLevel> upload, std::string& error) {
     if (!image) { return fail(error, "missing upload destination"); }
     if (upload.empty()) { return true; }
     batch.pin(image);
-    return record_upload(*vk_, cb, image, upload, 0, [&](const ImageViewKey& key) {
-        return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
-    }, error);
+    return upload_levels(batch, cb, image, upload, 0, error);
 }
 
 bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error) {
@@ -523,10 +579,7 @@ bool Backend::hoist_uploads(Batch& batch, VkCommandBuffer cb, std::string& error
         auto image = textures_.resolve(tic, layer, error);
         if (!image) { return false; }
         batch.pin(image);
-        auto transfer = [&](const ImageViewKey& key) {
-            return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
-        };
-        if (!record_upload(*vk_, cb, image, *levels, layer, transfer, error)) { return false; }
+        if (!upload_levels(batch, cb, image, *levels, layer, error)) { return false; }
         auto key = sampled_range(tic, layer, image->levels);
         key.aspect = image->format.aspect;
         if (!move(batch, cb, image, key, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, error)) { return false; }
@@ -578,10 +631,7 @@ bool Backend::sampled(Batch& batch, VkCommandBuffer cb, Sample& sample, const Im
     if (!image) { return false; }
     batch.pin(image);
     if (sample.upload) {
-        auto transfer = [&](const ImageViewKey& key) {
-            return move(batch, cb, image, key, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error);
-        };
-        if (!record_upload(*vk_, cb, image, *sample.upload, base_layer, transfer, error)) { return false; }
+        if (!upload_levels(batch, cb, image, *sample.upload, base_layer, error)) { return false; }
     }
 
     const auto key = sample_view(sample, image, base_layer, memory_.d24s8_supported());

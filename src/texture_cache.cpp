@@ -66,6 +66,10 @@ bool cube(VkImageViewType view) {
     return view == VK_IMAGE_VIEW_TYPE_CUBE || view == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
 }
 
+bool compressed_block(const FormatInfo& f) {
+    return f.block_w > 1 && !f.is_astc && !f.is_etc;
+}
+
 uint32_t layer_count(const asagiri_texture_desc& desc) {
     if (desc.target == 2) { return 1; }
     return std::max(cube(nvn_view_type(desc.target)) ? 6u : 1u, desc.depth);
@@ -175,9 +179,9 @@ void TextureInitTracker::remember(uint64_t address) {
 }
 
 std::shared_ptr<TextureImage> TextureInitTracker::resolve(const asagiri_texture_desc& desc, std::string& error,
-                                                          uint64_t generation, bool scale_target) {
+                                                          uint64_t generation, ScaleMode mode) {
     remember(desc.address);
-    return TextureCache::resolve(desc, error, generation, scale_target);
+    return TextureCache::resolve(desc, error, generation, mode);
 }
 
 std::shared_ptr<TextureImage> TextureInitTracker::resolve(const DecodedTic& tic, uint32_t& layer, std::string& error) {
@@ -371,6 +375,21 @@ std::shared_ptr<TextureImage> TextureCache::create_private(const asagiri_texture
     return create_image(desc, map_nvn_format(desc.format, allocator_->d24s8_supported()), error, scale_target);
 }
 
+std::shared_ptr<TextureImage> TextureCache::create_private_unscaled(const TextureImage& source, std::string& error) {
+    if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }
+    asagiri_texture_desc desc{};
+    desc.address = source.gva;
+    desc.storage_size = source.storage_size;
+    desc.layer_stride = source.layer_stride;
+    desc.width = source.width;
+    desc.height = source.height;
+    desc.depth = source.type == VK_IMAGE_TYPE_3D ? source.depth : source.array_layers;
+    desc.levels = source.levels;
+    desc.target = source.type == VK_IMAGE_TYPE_3D ? 2 : source.type == VK_IMAGE_TYPE_1D ? 0 :
+                  (source.array_layers > 1 ? 4 : 1);
+    return create_image(desc, source.format, error, false);
+}
+
 bool TextureCache::Entry::matches(const asagiri_texture_desc& desc, uint64_t gen, const FormatInfo& format) const {
     const auto type = image_type(nvn_view_type(desc.target));
     if (descriptor.format && (gen != generation || descriptor.format != desc.format || descriptor.pool != desc.pool ||
@@ -400,21 +419,32 @@ std::shared_ptr<TextureImage> TextureCache::existing(const asagiri_texture_desc&
 }
 
 std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& desc, std::string& error,
-                                                    uint64_t generation, bool scale_target) {
+                                                    uint64_t generation, ScaleMode mode) {
     if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }
     const auto format = map_nvn_format(desc.format, allocator_->d24s8_supported());
     const auto [begin, end] = by_gva_.equal_range(desc.address);
-    const float scale = scale_target ? render_scale_ : 1.0f;
+    auto accepts = [&](const TextureImage& image) {
+        switch (mode) {
+            case ScaleMode::Unscaled:
+                return !image.is_scaled;
+            case ScaleMode::Target:
+                return image.is_scaled == effective_extent(image.width, image.height, render_scale_).scaled;
+            case ScaleMode::Preserve:
+            case ScaleMode::PreserveOrTarget:
+                return true;
+        }
+        return false;
+    };
     for (auto it = begin; it != end; ++it) {
         auto& entry = it->second;
         if (!entry.matches(desc, generation, format)) { continue; }
-        const auto& image = *entry.image;
-        if (image.is_scaled == effective_extent(image.width, image.height, scale).scaled) {
-            entry.generation = generation;
-            entry.descriptor = desc;
-            return entry.image;
-        }
+        if (!accepts(*entry.image)) { continue; }
+        entry.generation = generation;
+        entry.descriptor = desc;
+        return entry.image;
     }
+    const bool scale_target = mode == ScaleMode::Target ||
+                              (mode == ScaleMode::PreserveOrTarget && !compressed_block(format));
     auto image = create_image(desc, format, error, scale_target);
     if (image) {
         by_gva_.emplace(desc.address, Entry{generation, image, desc});

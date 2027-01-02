@@ -30,7 +30,8 @@ static bool valid_display(const TextureImage& source, std::string& error) {
 }
 
 bool Backend::validate_present(Batch& batch, asagiri_objects::Identity id, std::string& error) {
-    auto source = submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)), error, id.generation);
+    auto source = submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)), error, id.generation,
+                                           ScaleMode::Target);
     if (!source || !valid_display(*source, error)) { return false; }
     if (source->layout.state(0, 0)->layout == VK_IMAGE_LAYOUT_UNDEFINED) {
         error = "uninitialized display surface";
@@ -42,7 +43,7 @@ bool Backend::validate_present(Batch& batch, asagiri_objects::Identity id, std::
 bool Backend::display(Batch& batch, VkCommandBuffer cb, std::string& error) {
     auto& lease = batch.present.front();
     // The present source is a render target; resolve it at scaled dimensions so display() sees scaled extents.
-    auto source = texture(batch, lease.id, error, true);
+    auto source = texture(batch, lease.id, error, ScaleMode::Target);
     if (!source) { return false; }
     if (!valid_display(*source, error)) { return false; }
     if (!upload_image(batch, cb, source, batch.display_upload.view(batch.upload_levels), error)) { return false; }
@@ -215,7 +216,7 @@ void Backend::refresh_targets(Batch& batch) {
             auto image = textures_.existing(*desc, entry.id.generation);
             if (!image) {
                 std::string error;
-                image = textures_.resolve(*desc, error, entry.id.generation, true);
+                image = textures_.resolve(*desc, error, entry.id.generation, ScaleMode::Target);
                 if (!image && callbacks_.log) {
                     callbacks_.log(user_, ASAGIRI_LOG_ERROR,
                                    error.empty() ? "target image resolution failed" : error.c_str());

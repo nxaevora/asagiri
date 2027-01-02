@@ -236,7 +236,7 @@ bool Backend::validate_transfer(Batch& batch, const Op& op, std::string& error) 
     Region from, to;
     if (const auto* clear = std::get_if<asagiri_op::ClearTexture>(&op.value)) {
         const auto& t = clear->target;
-        auto dst = submit_tex_init_.resolve(desc(t), error, t.generation);
+        auto dst = submit_tex_init_.resolve(desc(t), error, t.generation, ScaleMode::PreserveOrTarget);
         if (!dst || !region(*dst, t, desc(t).target, clear->region, to, error)) { return false; }
         const auto aspects = clear_aspects(dst->format.aspect, clear->mask);
         if (!aspects || to.empty()) { return true; }
@@ -254,8 +254,9 @@ bool Backend::validate_transfer(Batch& batch, const Op& op, std::string& error) 
         return true;
     }
     const auto& copy = std::get<asagiri_op::CopyTexture>(op.value);
-    auto src = submit_tex_init_.resolve(desc(copy.src), error, copy.src.generation);
-    auto dst = submit_tex_init_.resolve(desc(copy.dst), error, copy.dst.generation);
+    auto src = submit_tex_init_.resolve(desc(copy.src), error, copy.src.generation, ScaleMode::Preserve);
+    auto dst = submit_tex_init_.resolve(desc(copy.dst), error, copy.dst.generation,
+                                        src && src->is_scaled ? ScaleMode::PreserveOrTarget : ScaleMode::Preserve);
     if (!src || !dst || !region(*src, copy.src, desc(copy.src).target, copy.src_region, from, error) ||
         !region(*dst, copy.dst, desc(copy.dst).target, copy.dst_region, to, error)) { return false; }
     if (from.empty() || to.empty()) { return true; }
@@ -270,7 +271,7 @@ bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& o
     };
     if (op.code == asagiri_op::kNvnOpClearTexture) {
         const auto& clear = std::get<asagiri_op::ClearTexture>(op.value);
-        auto img = texture(batch, identity(clear.target), error);
+        auto img = texture(batch, identity(clear.target), error, ScaleMode::PreserveOrTarget);
         if (!img) { return false; }
         if (!(clear.mask & 15)) { return true; }
         Region r;
@@ -303,9 +304,10 @@ bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& o
     }
 
     const auto& copy = std::get<asagiri_op::CopyTexture>(op.value);
-    auto src = texture(batch, identity(copy.src), error);
+    auto src = texture(batch, identity(copy.src), error, ScaleMode::Preserve);
     if (!src) { return false; }
-    auto dst = texture(batch, identity(copy.dst), error);
+    auto dst = texture(batch, identity(copy.dst), error,
+                       src->is_scaled ? ScaleMode::PreserveOrTarget : ScaleMode::Preserve);
     if (!dst) { return false; }
     Region from, to;
     if (!region(*src, copy.src, desc(copy.src).target, copy.src_region, from, error) ||
@@ -317,7 +319,7 @@ bool Backend::transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& o
     if (!move(batch, cb, src, from.view, kSrc, error)) { return false; }
     if (src == dst) {
         // GENERAL alone cannot legalize overlapping copy regions. Pin a snapshot through the batch fence.
-        auto snapshot = textures_.create_private(desc(copy.src), error);
+        auto snapshot = textures_.create_private(desc(copy.src), error, src->is_scaled);
         if (!snapshot) { return false; }
         batch.pin(snapshot);
         if (!move(batch, cb, snapshot, from.view, kDst, error) ||

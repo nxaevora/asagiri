@@ -291,11 +291,16 @@ void retry_and_push() {
     asagiri_op::Draw draw{};
     draw.base_instance = 7;
     PushState state{};
-    auto emit = [&] { push_constants(f.vk, reinterpret_cast<VkCommandBuffer>(&f), layout, key, draw, state); };
+    uint64_t scaled_mask = 0, aspect_mask = 0;
+    auto emit = [&] {
+        push_constants(f.vk, reinterpret_cast<VkCommandBuffer>(&f), layout, key, draw, state, scaled_mask,
+                       aspect_mask);
+    };
     emit();
     emit();
     check(f.pushes == 1 && f.push.base_instance == 0 && f.push.depth_mode_fix == 1 &&
-              !f.push.alpha_test_enable && f.push.alpha_test_func == 7, "defaults and push reuse");
+              !f.push.alpha_test_enable && f.push.alpha_test_func == 7 && !f.push.scaled_mask_lo &&
+              !f.push.scaled_mask_hi && !f.push.aspect_mask_lo && !f.push.aspect_mask_hi, "defaults and push reuse");
     draw.kind = 4;
     key.has_bind_state[0] = true;
     key.bind_state[0].alpha_test = 5;
@@ -314,6 +319,22 @@ void retry_and_push() {
     key.bind_state[0].alpha_test = 0x207;
     emit();
     check(f.pushes == 4 && !f.push.alpha_test_enable && f.push.alpha_test_func == 7, "GL always disabled");
+
+    scaled_mask = (uint64_t{1} << 0) | (uint64_t{1} << 33) | (uint64_t{1} << 63);
+    aspect_mask = (uint64_t{1} << 31) | (uint64_t{1} << 32);
+    emit();
+    check(f.pushes == 5 && f.push.scaled_mask_lo == 0x1u && f.push.scaled_mask_hi == 0x80000002u &&
+              f.push.aspect_mask_lo == 0x80000000u && f.push.aspect_mask_hi == 0x1u, "mask halves");
+    emit();
+    check(f.pushes == 5, "mask push reuse");
+    scaled_mask |= uint64_t{1} << 40;
+    emit();
+    check(f.pushes == 6 && f.push.scaled_mask_lo == 0x1u && f.push.scaled_mask_hi == 0x80000102u &&
+              f.push.aspect_mask_lo == 0x80000000u && f.push.aspect_mask_hi == 0x1u, "mask bit re-emits");
+    aspect_mask |= uint64_t{1} << 5;
+    emit();
+    check(f.pushes == 7 && f.push.scaled_mask_hi == 0x80000102u && f.push.aspect_mask_lo == 0x80000020u,
+          "aspect mask bit re-emits");
 }
 
 } // namespace
