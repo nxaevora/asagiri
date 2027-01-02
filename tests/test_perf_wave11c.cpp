@@ -66,7 +66,7 @@ struct PrepareTest {
     asagiri_vk::CachedShader* program(uint64_t address) {
         asagiri_program_desc desc{};
         desc.stage_mask = desc.set_ns = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, address, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, address, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         shader->key = {address, 1, 0, 1};
         shader->uid = address;

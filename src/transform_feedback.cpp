@@ -29,12 +29,12 @@ void counters_ready(const VulkanLoader& vk, VkCommandBuffer cb) {
                           0, 1, &ready, 0, nullptr, 0, nullptr);
 }
 
-void counters_to_transfer(const VulkanLoader& vk, VkCommandBuffer cb) {
+void counters_to_transfer(const VulkanLoader& vk, VkCommandBuffer cb, VkPipelineStageFlags extra = 0) {
     VkMemoryBarrier ready{};
     ready.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     ready.srcAccessMask = VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
     ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-    vk.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+    vk.cmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT | extra, VK_PIPELINE_STAGE_TRANSFER_BIT,
                           0, 1, &ready, 0, nullptr, 0, nullptr);
 }
 } // namespace
@@ -125,9 +125,15 @@ void RecordContext::flush_xfb_control(const VulkanLoader& vk, VkCommandBuffer cb
         return;
     }
     pass.end(vk, cb);
+    // Deferred writes bypass before_transfer(). Their guest spans are disjoint,
+    // but an indexed vertex binding can extend over them in the same VkBuffer.
+    // WAR only needs execution ordering, once for the entire pending batch.
+    const auto vertex = sources & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
     if (std::any_of(pending_xfb_copies.begin(), pending_xfb_copies.end(),
                     [](const auto& copy) { return copy.need_xfb_barrier; })) {
-        counters_to_transfer(vk, cb);
+        counters_to_transfer(vk, cb, vertex);
+    } else if (vertex) {
+        vk.cmdPipelineBarrier(cb, vertex, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
     }
     for (const auto& u : pending_xfb_updates) {
         vk.cmdUpdateBuffer(cb, u.dst, u.offset, u.size, u.words);

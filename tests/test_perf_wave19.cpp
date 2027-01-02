@@ -5,6 +5,7 @@
 #include "textured_fixture.h"
 #include "xfb_shaders.h"
 
+#include <bit>
 #include <cstdlib>
 
 const asagiri_res::Profile* asagiri_test_profile(asagiri*);
@@ -107,7 +108,126 @@ void coverage() {
     cache->end_prepare();
 }
 
+// Compare publication, ownership revalidation and errors after each edit.
+// Expire page hints to exercise both exact ways even on fully mapped pages.
+void checked_staging(bool profiled) {
+    constexpr uint64_t base = 0x800000, region = 65536;
+    constexpr Span span{base + 64, 32}, adjacent{base + 128, 16};
+    struct Guest {
+        Fixture f;
+        std::vector<std::pair<uint64_t, uint64_t>> reads;
+    };
+    asagiri_callbacks cb{};
+    cb.memory_find = [](void* data, uint64_t a, uint64_t n) {
+        auto& guest = *static_cast<Guest*>(data);
+        guest.reads.emplace_back(a, n);
+        return Fixture::find(&guest.f, a, n);
+    };
+    struct Side {
+        Guest guest;
+        BufferCache cache;
+        BufferPlan plan;
+        BufferPlan::StagedBinding binding{};
+        std::string error;
+    };
+    auto left = std::make_unique<Side>(), right = std::make_unique<Side>();
+    auto profile = std::make_unique<Profile>();
+    for (auto* s : {left.get(), right.get()}) {
+        s->guest.f.memory[base].resize(2 * region);
+        s->cache.begin_prepare();
+    }
+    auto reset = [&](uint64_t serial) {
+        for (auto* s : {left.get(), right.get()}) {
+            s->plan.reset();
+            CHECK(!s->plan.stage_fast);
+            s->plan.stage_fast = s == right.get();
+            s->plan.profile = profiled ? profile.get() : nullptr;
+            s->plan.serial = serial;
+            s->plan.defer_subpages = true;
+        }
+    };
+    auto& a = left->plan;
+    auto& b = right->plan;
+    // A wrapped byte extent would alias one live write or an empty vector.
+    constexpr auto wrap = (SIZE_MAX >> std::countr_zero(sizeof(BufferPlan::Write))) + 1;
+    CHECK(b.writes.empty() && b.same_revision(0) && !b.same_revision(1) && !b.same_revision(wrap));
+    b.writes.emplace_back();
+    CHECK(b.same_revision(1) && !b.same_revision(0) && !b.same_revision(wrap + 1) && !b.same_revision(SIZE_MAX));
+    b.writes.clear();
+    CHECK(b.same_revision(0) && !b.same_revision(wrap));
+
+    auto stage = [&](Span request, bool bind = false, bool expected = true) {
+        auto run = [&](Side& s) {
+            s.error.clear();
+            return bind ? s.cache.stage_binding(s.plan, s.binding, request, "VB", cb, &s.guest, s.error)
+                        : s.cache.stage(s.plan, request, "UBO", cb, &s.guest, s.error);
+        };
+        CHECK(run(*left) == expected && run(*right) == expected);
+        CHECK(left->error == right->error && left->guest.reads == right->guest.reads);
+        CHECK(a.span_hits == b.span_hits && a.hash_page_total == b.hash_page_total &&
+              a.deferred_subpages.size() == b.deferred_subpages.size());
+        CHECK((b.prof_buffer_stage_ticks != 0) == profiled);
+        const auto& x = left->binding;
+        const auto& y = right->binding;
+        CHECK(x.span.address == y.span.address && x.span.size == y.span.size && x.serial == y.serial &&
+              x.write_rev == y.write_rev && x.stamp == y.stamp);
+        const auto set = BufferPlan::span_index(request);
+        CHECK(a.staged_spans_rr[set] == b.staged_spans_rr[set]);
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto& l = a.staged_spans[set][i];
+            const auto& r = b.staged_spans[set][i];
+            CHECK(l.address == r.address && l.size == r.size && l.epoch == r.epoch && l.stamp == r.stamp &&
+                  l.write_rev == r.write_rev && l.writes == r.writes);
+        }
+    };
+    auto write = [&](Span w) {
+        CHECK(a.write(w, left->error) && b.write(w, right->error));
+    };
+    reset(1);
+    stage(span, true);
+    stage(span, true);
+    stage(adjacent);
+    stage(adjacent, true);
+    stage({base + 256, 16}, true);
+    stage({base + 256, 8}, true);
+    stage(span, true);
+    reset(2);
+    stage(span, true);
+    for (uint8_t way : {0, 1}) {
+        reset(3 + way);
+        for (auto* plan : {&a, &b}) { plan->staged_spans_rr[BufferPlan::span_index(span)] = way; }
+        stage(span);
+        a.last_staged_page.fill({});
+        b.last_staged_page.fill({});
+        stage(span);
+        write({base + region, 8});
+        stage(span, true); // unchanged stamp
+        write(adjacent);
+        stage(span, true); // changed stamp, disjoint write
+        write(adjacent);
+        stage(span); // repeated write, unchanged union
+        a.write_stamp_gen_ = b.write_stamp_gen_ = UINT32_MAX;
+        write(span);
+        stage(span, true); // exact overlap must reuse this way
+        write({base + 4 * region, 65 * 4096});
+        stage(span, true); // large write still permits exact slow revalidation
+        stage(span);
+        stage({base + region - 8, 16});
+    }
+    reset(7);
+    stage(span, true);
+    stage({base, 0}, true, false);
+    stage({UINT64_MAX - 7, 16}, false, false);
+    stage({UINT64_MAX - 32, 8}, true, false);
+    cb.memory_find = nullptr;
+    stage({base + 8 * region, 16}, true, false);
+    left->cache.end_prepare();
+    right->cache.end_prepare();
+}
+
 void run() {
+    checked_staging(false);
+    checked_staging(true);
     coverage();
     hash_fixture::run();
 }

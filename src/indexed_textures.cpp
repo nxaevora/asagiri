@@ -23,9 +23,9 @@ VkImageViewType indexed_type(uint32_t flags) {
 Span indexed_bank(const Batch& batch, const Stage& stage, const State& state, uint32_t bank) {
     const auto& key = stage.shader->key;
     if (bank == 1) {
-        const auto it = batch.objects.find({ASAGIRI_OBJECT_PROGRAM, key.program, key.generation});
-        if (it == batch.objects.end()) { return {}; }
-        const auto& program = std::get<asagiri_program_desc>(*it->second);
+        const auto* pin = batch.objects.pinned({ASAGIRI_OBJECT_PROGRAM, key.program, key.generation});
+        if (!pin) { return {}; }
+        const auto& program = std::get<asagiri_program_desc>(**pin);
         const auto off = program.stage_cb_offset[key.stage];
         if (!off) { return {}; }
         return {program.shader_base <= UINT64_MAX - off ? program.shader_base + off : 0, 65536};
@@ -51,9 +51,9 @@ bool Backend::prepare_indexed(Batch& batch, Stage& stage, const State& state,
     size_t count = 0;
     auto remember = [&](const asagiri_op::Target& target) {
         if (!target.texture) { return; }
-        const auto it = batch.objects.find({ASAGIRI_OBJECT_TEXTURE, target.texture, target.generation});
-        if (it == batch.objects.end()) { return; }
-        const auto& desc = std::get<asagiri_texture_desc>(*it->second);
+        const auto* pin = batch.objects.pinned({ASAGIRI_OBJECT_TEXTURE, target.texture, target.generation});
+        if (!pin) { return; }
+        const auto& desc = std::get<asagiri_texture_desc>(**pin);
         active[count++] = {desc.address, desc.storage_size};
     };
     remember(state.framebuffer.depth);

@@ -101,19 +101,105 @@ void Backend::apply_invalidations(const Batch& batch) {
 }
 
 const asagiri_objects::Payload* Backend::pin_payload(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    if (batch.wide_pins) { return pin_wide(batch, id, error); }
     const size_t idx = (((id.address * 0x9e3779b185ebca87ull) ^
                          (id.generation * 0xbf58476d1ce4e5b9ull) ^
                          uint64_t(id.kind)) >> 56) & (Batch::kPinCacheSlots - 1);
     auto& slot = batch.pin_cache[idx];
     if (slot.epoch == batch.pin_cache_epoch && slot.payload && slot.id == id) {
+        if (auto& d = batch.pin_diag) {
+            ++d->kinds[id.kind].hit;
+            d->history[idx].last = ++d->sequence;
+        }
         return slot.payload;
     }
     const asagiri_objects::Payload* payload = nullptr;
-    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload)) {
+    asagiri_objects::PinCounts* counts = nullptr;
+    if (auto& d = batch.pin_diag) {
+        ++d->sequence;
+        counts = &d->kinds[id.kind];
+        if (!slot.epoch) { ++counts->empty; }
+        else if (slot.epoch != batch.pin_cache_epoch) { ++counts->stale; }
+        else { ++counts->replacement; }
+    }
+    const auto snapshots = counts ? counts->snapshot : 0;
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload, counts)) {
         error = reason;
         return nullptr;
     }
+    if (counts && payload) {
+        auto& d = *batch.pin_diag;
+        auto& h = d.history[idx];
+        if (slot.epoch == batch.pin_cache_epoch) {
+            if (counts->snapshot != snapshots) {
+                ++counts->replaced_snapshot;
+                if (h.victim_last && h.victim == id) {
+                    const auto gap = d.sequence - h.victim_last;
+                    ++(gap <= 8 ? counts->recent : gap <= 64 ? counts->medium_gap : counts->long_gap);
+                }
+            }
+            h.victim = slot.id;
+            h.victim_last = h.last;
+        }
+        h.last = d.sequence;
+    }
     if (payload) { slot = {id, payload, batch.pin_cache_epoch}; }
+    return payload;
+}
+
+const asagiri_objects::Payload* Backend::pin_wide(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+    auto& cache = *batch.wide_pins;
+    const auto set = PinCache::index(id);
+    auto& ways = cache.sets[set].ways;
+    const auto epoch = batch.pin_cache_epoch;
+    auto* diag = batch.pin_diag.get();
+    auto* counts = diag ? &diag->kinds[id.kind] : nullptr;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!ways[i].matches(id, epoch)) { continue; }
+        cache.victim[set] = i ^ 1;
+        if (counts) {
+            ++counts->hit;
+            (*cache.history)[2 * set + i].last = ++diag->sequence;
+        }
+        return ways[i].payload;
+    }
+
+    // Stale ways always win over a live victim. Only a successful pin
+    // installs a hint, so a failed callback cannot displace either way.
+    const unsigned i = ways[0].epoch != epoch ? 0 : ways[1].epoch != epoch ? 1 : cache.victim[set];
+    auto& slot = ways[i];
+    if (counts) {
+        ++diag->sequence;
+        if (!slot.epoch) { ++counts->empty; }
+        else if (slot.epoch != epoch) { ++counts->stale; }
+        else { ++counts->replacement; }
+    }
+    const auto snapshots = counts ? counts->snapshot : 0;
+    const asagiri_objects::Payload* payload = nullptr;
+    if (const char* reason = objects_->pin(id, callbacks_, user_, batch.objects, &payload, counts)) {
+        error = reason;
+        return nullptr;
+    }
+    if (!payload) { return nullptr; }
+    if (counts) {
+        auto& history = (*cache.history)[2 * set + i];
+        if (slot.epoch == epoch) {
+            if (counts->snapshot != snapshots) {
+                ++counts->replaced_snapshot;
+                if (history.victim_last && history.victim == id) {
+                    const auto gap = diag->sequence - history.victim_last;
+                    ++(gap <= 8 ? counts->recent : gap <= 64 ? counts->medium_gap : counts->long_gap);
+                }
+            }
+            history.victim = {slot.kind, slot.address, slot.generation};
+            history.victim_last = history.last;
+        } else {
+            history.victim_last = 0;
+        }
+        history.last = diag->sequence;
+    }
+    slot = {id.address, id.generation, payload, id.kind, epoch};
+    cache.victim[set] = i ^ 1;
     return payload;
 }
 
@@ -185,8 +271,9 @@ bool Backend::capture_program(Batch& batch, const ProgramBinding& bind, std::str
     const auto* payload = pin_payload(batch, {ASAGIRI_OBJECT_PROGRAM, bind.program, bind.generation}, error);
     if (!payload) { return false; }
     const auto& desc = std::get<asagiri_program_desc>(*payload);
-    return (desc.set_ns == bind.set_ns && desc.stage_mask == bind.program_mask) ||
-           fail(error, "recorded program revision or stage mask mismatch");
+    if (desc.set_ns == bind.set_ns && desc.stage_mask == bind.program_mask) { return true; }
+    if (batch.pin_diag) { ++batch.pin_diag->kinds[ASAGIRI_OBJECT_PROGRAM].program_reject; }
+    return fail(error, "recorded program revision or stage mask mismatch");
 }
 
 static BindBuffer compact_binding(const CompactOp& op) {
@@ -409,7 +496,8 @@ bool Backend::prepare_expanded(Batch& batch, QueueState& candidate, CompactOp& c
         if (bind.texture) {
             const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, bind.texture, bind.generation};
             const asagiri_objects::Payload* payload = nullptr;
-            work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload) &&
+            work.target_resolved = !objects_->pin(id, callbacks_, user_, batch.objects, &payload,
+                                                   batch.bypass_pin(id.kind)) &&
                                    payload && std::holds_alternative<asagiri_texture_desc>(*payload);
             if (work.target_resolved) {
                 batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*payload).address);
@@ -722,6 +810,10 @@ void Batch::flush_profile_ticks() const {
         p.w24_cb2_ubo.fetch_add(w24_cb2_ubo, std::memory_order_relaxed);
         p.w24_cb2_handle.fetch_add(w24_cb2_handle, std::memory_order_relaxed);
         p.w24_cb2_changed.fetch_add(w24_cb2_changed, std::memory_order_relaxed);
+        p.w24_global_ssbo_rev.fetch_add(w24_global_ssbo_rev, std::memory_order_relaxed);
+        p.w24_device_inputs_ineligible.fetch_add(w24_device_inputs_ineligible, std::memory_order_relaxed);
+        p.w24_ubo_binding_changed.fetch_add(w24_ubo_binding_changed, std::memory_order_relaxed);
+        p.w24_page_stamp_failed.fetch_add(w24_page_stamp_failed, std::memory_order_relaxed);
         p.w24_write_ubo_rev.fetch_add(w24_write_ubo_rev, std::memory_order_relaxed);
         p.w24_write_page_overlap.fetch_add(w24_write_page_overlap, std::memory_order_relaxed);
         p.w24_write_ssbo_host_tex.fetch_add(w24_write_ssbo_host_tex, std::memory_order_relaxed);
@@ -792,6 +884,16 @@ void Backend::rollback_textures(Profile* profile) noexcept {
 }
 
 void Batch::reset() noexcept {
+    // The epoch invalidates ordinary hits. Only enabled batches own W24 snapshots.
+    if (w24_cb2 || w24_writes) {
+        for (auto& hits : last_stage_hit) {
+            for (auto& last : hits.entries) {
+                last.cb2_valid = last.device_inputs = false;
+                last.cb2_count = last.sequence = last.write_serial = 0;
+            }
+        }
+    }
+    w24_cb2 = w24_writes = false;
     prep_cache = {};
     max_persist_memo_id = next_sample_id = 0;
     transient_memo_id = kMaxPersistMemoIds + 1;
@@ -817,8 +919,11 @@ void Batch::reset() noexcept {
     plan.reset();
     for (auto& stage : staged_ubo) { for (auto& binding : stage) { binding = {}; } }
     for (auto& binding : staged_vb) { binding = {}; }
+    if (decode_diag) { *decode_diag = {}; }
+    if (pin_diag) { *pin_diag = {}; }
     if (++pin_cache_epoch == 0) {
         pin_cache.fill({});
+        if (wide_pins) { wide_pins->sets.fill({}); }
         pin_cache_epoch = 1;
     }
     objects.clear();
@@ -857,6 +962,7 @@ void Batch::reset() noexcept {
     w24_first_use = w24_uid_collision = w24_serial_mismatch = 0;
     w24_cb2_reject = w24_write_reject = w24_other_reject = 0;
     w24_cb2_ubo = w24_cb2_handle = w24_cb2_changed = 0;
+    w24_global_ssbo_rev = w24_device_inputs_ineligible = w24_ubo_binding_changed = w24_page_stamp_failed = 0;
     w24_write_ubo_rev = w24_write_page_overlap = w24_write_ssbo_host_tex = 0;
     prof_lsh_miss_uid = prof_lsh_miss_write = prof_lsh_miss_cb2 = prof_lsh_miss_dyn = prof_lsh_miss_other = 0;
     prof_prep_ops = prof_prep_expanded = 0;
@@ -888,8 +994,8 @@ bool Backend::begin(Batch& batch, VkCommandBuffer cb, std::string& error) {
             if (target.owned_image) { batch.mark_layout_mutated(target.owned_image->gva); }
             // refresh_targets can acquire a previously unresolved image at an effect point.
             if (target.id.address) {
-                if (auto it = batch.objects.find(target.id); it != batch.objects.end()) {
-                    batch.mark_layout_mutated(std::get<asagiri_texture_desc>(*it->second).address);
+                if (const auto* pin = batch.objects.pinned(target.id)) {
+                    batch.mark_layout_mutated(std::get<asagiri_texture_desc>(**pin).address);
                 }
             }
         }
@@ -1054,6 +1160,7 @@ bool Backend::record(Batch& batch, VkCommandBuffer cb, State& state, const Decod
 
 bool Backend::record_expanded(Batch& batch, VkCommandBuffer cb, State& state, const CompactOp& compact,
                               const DecodedStream& stream, std::string& error) {
+    if (batch.decode_diag) { ++batch.decode_diag->record_expanded; }
     Op op;
     compact.expand(stream, op);
     if (compact.work_index == kNoWorkIndex) {

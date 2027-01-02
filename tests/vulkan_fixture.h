@@ -115,6 +115,7 @@ struct TestContext {
     bool transformFeedback = false;
     bool dualSrcBlend = false;
     bool depthBiasClamp = false;
+    bool samplerAnisotropy = false;
     bool vertexStores = false, fragmentStores = false;
 };
 
@@ -144,6 +145,7 @@ inline bool queryOptionalFeatures(TestContext& ctx, std::string& error) {
     ctx.transformFeedback = feedback.transformFeedback;
     ctx.dualSrcBlend = available.features.dualSrcBlend;
     ctx.depthBiasClamp = available.features.depthBiasClamp;
+    ctx.samplerAnisotropy = available.features.samplerAnisotropy;
     ctx.vertexStores = available.features.vertexPipelineStoresAndAtomics;
     ctx.fragmentStores = available.features.fragmentStoresAndAtomics;
     return true;
@@ -227,6 +229,7 @@ inline bool createTestContext(TestContext& ctx, std::string& error) {
     core.independentBlend = VK_TRUE;
     core.dualSrcBlend = ctx.dualSrcBlend;
     core.depthBiasClamp = ctx.depthBiasClamp;
+    core.samplerAnisotropy = ctx.samplerAnisotropy;
     core.vertexPipelineStoresAndAtomics = ctx.vertexStores;
     core.fragmentStoresAndAtomics = ctx.fragmentStores;
     VkPhysicalDeviceTransformFeedbackFeaturesEXT feedback{};

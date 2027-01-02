@@ -282,6 +282,132 @@ void dynamic_ubo(bool templates) {
 
 namespace asagiri_res {
 struct PrepareTest {
+    static void pin_hints() {
+        using namespace asagiri_objects;
+        struct Engine {
+            std::vector<std::pair<uint64_t, uint64_t>> calls;
+            asagiri_texture_desc desc{};
+            uint64_t reject = 0;
+        };
+        auto exercise = [](bool wide, bool diagnose, uint64_t stride) {
+            Engine engine;
+            Cache objects;
+            auto backend = std::make_unique<Backend>();
+            backend->objects_ = &objects;
+            backend->user_ = &engine;
+            backend->callbacks_.object_find = [](void* user, uint64_t address, uint64_t gen, asagiri_object_desc* out) {
+                auto& e = *static_cast<Engine*>(user);
+                e.calls.emplace_back(address, gen);
+                if (address == e.reject) { return false; }
+                e.desc.size = sizeof(e.desc);
+                e.desc.version = ASAGIRI_INTERFACE_VERSION;
+                e.desc.address = address;
+                e.desc.pool = 0x7000;
+                e.desc.pool_generation = 1;
+                e.desc.width = uint32_t(e.calls.size());
+                out->kind = ASAGIRI_OBJECT_TEXTURE;
+                out->data = &e.desc;
+                out->data_size = sizeof(e.desc);
+                return true;
+            };
+            auto storage = std::make_unique<Batch>();
+            auto& b = *storage;
+            const auto bytes = b.arena_bytes();
+            if (wide) { b.wide_pins = std::make_unique<PinCache>(); }
+            check(b.arena_bytes() == bytes + (wide ? sizeof(PinCache) : 0), "pin arena charge");
+            if (diagnose) {
+                b.pin_diag = std::make_unique<PinDiag>();
+                if (wide) { b.wide_pins->history = std::make_unique<PinCache::History>(); }
+            }
+            std::string error;
+            auto pin = [&](Identity id) {
+                error.clear();
+                const auto* p = backend->pin_payload(b, id, error);
+                if (p) { check(b.objects.contains(id) && p == b.objects.at(id).get(), "exact snapshot identity"); }
+                return p;
+            };
+            constexpr Identity a{ASAGIRI_OBJECT_TEXTURE, 0x100000, 1};
+            for (unsigned pass = 0; pass < 3; ++pass) {
+                for (unsigned i = 0; i < 803; ++i) {
+                    const Identity id{a.kind, a.address + stride * i, 1};
+                    const auto* p = pin(id);
+                    check(p && std::get<asagiri_texture_desc>(*p).width == i + 1, "stable payload");
+                }
+            }
+            check(engine.calls.size() == 803 && b.objects.size() == 803, "one lookup per identity");
+            if (diagnose) {
+                const auto& c = b.pin_diag->kinds[a.kind];
+                check(c.reconciled() && c.lookup == 803 && c.attempts() == 2409, "pin traffic reconciles");
+                check(wide ? c.hit == 1606 && !c.snapshot : c.replaced_snapshot > 1500, "working set reuse");
+            }
+            auto retained = b.objects.at(a);
+            objects.notify({sizeof(asagiri_object_event), ASAGIRI_INTERFACE_VERSION,
+                            ASAGIRI_OBJECT_POOL, 0x7000, 1}, true);
+            check(pin(a) == retained.get(), "in-flight snapshot survives pool notification");
+            b.reset();
+            check(pin(a) != retained.get() && engine.calls.size() == 804, "pool revision after recycle");
+            check(std::get<asagiri_texture_desc>(*retained).width == 1, "retained payload unchanged");
+            b.reset();
+
+            // Three keys deliberately share a set. A failed third lookup must
+            // not evict either resident. A successful one replaces the LRU.
+            auto collision = [&](Identity id) {
+                while (PinCache::index(id) != PinCache::index(a)) { ++id.address; }
+                return id;
+            };
+            const auto second = collision({a.kind, a.address + 1, 1});
+            const auto third = collision({a.kind, second.address + 1, 1});
+            check(pin(a) && pin(second) && pin(a), "colliding identities");
+            engine.reject = third.address;
+            check(!pin(third) && error == "object_find failed", "first failure");
+            check(pin(second) && pin(a), "both residents survive failed lookup");
+            engine.reject = 0;
+            check(pin(third) && pin(a) && pin(second), "replacement and snapshot recovery");
+            if (wide && diagnose) {
+                const auto& c = b.pin_diag->kinds[a.kind];
+                check(c.hit == 4 && c.failure == 1 && c.replaced_snapshot == 1 && c.reconciled(), "LRU accounting");
+            }
+            check(!pin({a.kind, 0, 1}) && error == "missing object address or generation", "invalid address");
+            check(!pin({a.kind, a.address, 0}) && error == "missing object address or generation", "invalid generation");
+            if (wide) {
+                auto& slot = b.wide_pins->sets[PinCache::index(a)].ways[0];
+                const auto other = b.objects.at(second).get();
+                for (const auto wrong : {Identity{a.kind, a.address, 2}, Identity{ASAGIRI_OBJECT_SYNC, a.address, 1}}) {
+                    slot = {wrong.address, wrong.generation, other, wrong.kind, b.pin_cache_epoch};
+                    check(pin(a) == b.objects.at(a).get(), "kind and generation checked on collision");
+                }
+            }
+            asagiri_program_desc program{};
+            program.stage_mask = 1;
+            const Identity key{ASAGIRI_OBJECT_PROGRAM, 1, 1};
+            b.objects.sparse[key] = std::make_shared<Payload>(program);
+            check(pin(key) && !backend->capture_program(b, {1, 42, 1, 1, 1}, error) &&
+                  error == "recorded program revision or stage mask mismatch", "program revision after hit");
+            auto before = b.objects.at(key);
+            if (wide) {
+                const auto& slot = b.wide_pins->sets[PinCache::index(key)].ways[0];
+                const auto epoch = slot.epoch;
+                b.reset();
+                check(epoch && slot.epoch == epoch && b.pin_cache_epoch != epoch, "no clear on ordinary recycle");
+            }
+            b.pin_cache_epoch = UINT32_MAX;
+            b.reset();
+            if (wide) {
+                for (const auto& set : b.wide_pins->sets) {
+                    check(!set.ways[0].epoch && !set.ways[1].epoch, "both ways cleared on epoch wrap");
+                }
+            }
+            b.objects.sparse[key] = std::make_shared<Payload>(program);
+            check(pin(key) != before.get(), "fresh payload after wrap");
+            return engine.calls;
+        };
+        for (uint64_t stride : {256u, 4096u, 8192u}) {
+            const auto baseline = exercise(false, true, stride);
+            check(baseline == exercise(true, true, stride) && baseline == exercise(true, false, stride),
+                  "identical callback order");
+        }
+    }
+
     static void bank0(Fixture& f) {
         asagiri_create_info info{};
         info.host_memory_type_index = f.host_type;
@@ -296,7 +422,7 @@ struct PrepareTest {
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.uses_bank0 = shader->bindings.memo_eligible = true;
@@ -316,12 +442,27 @@ struct PrepareTest {
         };
         const asagiri_objects::Identity key{ASAGIRI_OBJECT_PROGRAM, 1, 1};
         const auto original = b.objects.at(key);
+        check(!b.pin_diag, "pin diagnostics default off");
+        b.pin_diag = std::make_unique<asagiri_objects::PinDiag>();
         std::string error;
         check(backend.pin_payload(b, key, error) == original.get() &&
               backend.pin_payload(b, key, error) == original.get(), "repeated pin");
         check(std::any_of(b.pin_cache.begin(), b.pin_cache.end(), [&](const auto& slot) {
             return slot.epoch == b.pin_cache_epoch && slot.payload == original.get();
         }), "pin cached");
+        // Kind is in the low bits of the hash. Same address and generation
+        // across kinds exercise replacement without probing for a collision.
+        const asagiri_objects::Identity sync{ASAGIRI_OBJECT_SYNC, key.address, key.generation};
+        b.objects.sparse[sync] = std::make_shared<asagiri_objects::Payload>(asagiri_sync_desc{});
+        check(backend.pin_payload(b, sync, error) == b.objects.at(sync).get() &&
+              backend.pin_payload(b, key, error) == original.get(), "alternating collision");
+        const auto& pins = b.pin_diag->kinds[key.kind];
+        check(pins.empty == 1 && pins.hit == 1 && pins.replacement == 1 && pins.snapshot == 2 &&
+              pins.recent == 1 && pins.replaced_snapshot == 1 && pins.reconciled(), "program hint counts");
+        check(b.pin_diag->kinds[sync.kind].replacement == 1 && b.pin_diag->sequence == 4, "sync hint counts");
+        check(!backend.capture_program(b, {1, 42, 1, 1, 1}, error) && pins.program_reject == 1,
+              "revision mismatch after hint hit");
+        error.clear();
         auto id = issue(4);
         check(id && issue(4) == id && issue(8) != id, "base vertex memo key");
         // Find two draw bases in one set without assuming a particular hash value.
@@ -348,8 +489,10 @@ struct PrepareTest {
         b.reset();
         check(b.stage_memo_epoch == 1 && backend.persist_stage_memo_[0].empty(), "memo epoch wrap");
         auto replacement = std::make_shared<asagiri_objects::Payload>(program);
-        b.objects[key] = replacement;
+        b.objects.sparse[key] = replacement;
         check(backend.pin_payload(b, key, error) == replacement.get(), "pin refreshed after reset");
+        check(b.pin_diag->sequence == 1 && b.pin_diag->kinds[key.kind].stale == 1 &&
+              b.pin_diag->kinds[key.kind].attempts() == 1, "reset clears counts but records stale hint");
         b.pin_cache_epoch = UINT32_MAX;
         b.reset();
         check(b.pin_cache_epoch == 1 && std::none_of(b.pin_cache.begin(), b.pin_cache.end(),
@@ -364,6 +507,7 @@ int main() {
 #else
     setenv("ASAGIRI_PROFILE", "1", 1);
 #endif
+    asagiri_res::PrepareTest::pin_hints();
     VkDeviceSize base;
     uint32_t offset;
     asagiri_res::split_dynamic_offset(0x200000100ull, base, offset);

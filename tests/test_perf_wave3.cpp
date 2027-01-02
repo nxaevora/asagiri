@@ -45,6 +45,40 @@ void control_reader() {
     check(copies == 1 && barriers == 1 && record.pending_xfb_spans.empty(), "pending control UBO");
 }
 
+void deferred_writes() {
+    static unsigned barriers, updates, copies;
+    static VkPipelineStageFlags expected;
+    VulkanLoader vk;
+    vk.cmdPipelineBarrier = [](VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags dst,
+                               VkDependencyFlags, uint32_t n, const VkMemoryBarrier* m, uint32_t,
+                               const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*) {
+        check(!updates && !copies && !barriers && src == expected && dst == VK_PIPELINE_STAGE_TRANSFER_BIT,
+              "one dependency before all deferred transfers");
+        if (src & VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT) {
+            check(n == 1 && (m->srcAccessMask & VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT) &&
+                  m->dstAccessMask == VK_ACCESS_TRANSFER_READ_BIT, "preserve counter visibility");
+        } else {
+            check(!n && !m, "vertex WAR needs execution ordering only");
+        }
+        ++barriers;
+    };
+    vk.cmdUpdateBuffer = [](VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, const void*) { ++updates; };
+    vk.cmdCopyBuffer = [](VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy*) { ++copies; };
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        RecordContext record;
+        barriers = updates = copies = 0;
+        expected = (mask & 1 ? VK_PIPELINE_STAGE_VERTEX_INPUT_BIT : 0) |
+                   (mask & 2 ? VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT : 0);
+        record.sources = VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT | (expected & VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+        record.flush_xfb_control(vk, {});
+        check(!barriers, "no dependency without pending transfers");
+        record.pending_xfb_updates.resize(8);
+        record.pending_xfb_copies.push_back({{}, {}, 0, 4, bool(mask & 2)});
+        record.flush_xfb_control(vk, {});
+        check(barriers == unsigned(mask != 0) && updates == 8 && copies == 1, "deferred transfer batch");
+    }
+}
+
 void owned() {
     RangeTable table;
     auto buffer = std::make_shared<DeviceBuffer>();
@@ -141,7 +175,7 @@ struct PrepareTest {
         QueueState candidate{};
         auto& state = candidate.state;
         auto desc = surface(0x10000);
-        b.objects[{ASAGIRI_OBJECT_TEXTURE, 1, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
+        b.objects.sparse[{ASAGIRI_OBJECT_TEXTURE, 1, 1}] = std::make_shared<asagiri_objects::Payload>(desc);
         state.framebuffer.count = 1;
         state.framebuffer.color[0].texture = state.framebuffer.color[0].generation = 1;
         asagiri_op::Draw draw{};
@@ -198,7 +232,7 @@ struct PrepareTest {
         auto& color = state.framebuffer.color[0];
         color.texture = color.generation = 1;
         for (unsigned i : {1, 2}) {
-            b.objects[{ASAGIRI_OBJECT_TEXTURE, i, 1}] =
+            b.objects.sparse[{ASAGIRI_OBJECT_TEXTURE, i, 1}] =
                 std::make_shared<asagiri_objects::Payload>(surface(i * 65536));
         }
         std::string error;
@@ -208,10 +242,10 @@ struct PrepareTest {
         const auto first = m.images[0];
         check(first && !m.targets.color[0].defined, "new attachment");
         check(first->layout.set_external_layout(0, 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), "define");
-        auto node = b.objects.extract({ASAGIRI_OBJECT_TEXTURE, 1, 1});
+        auto node = b.objects.sparse.extract({ASAGIRI_OBJECT_TEXTURE, 1, 1});
         resolve();
         check(m.images[0] == first && m.targets.color[0].defined, "refresh defined on memo hit");
-        b.objects.insert(std::move(node));
+        b.objects.sparse.insert(std::move(node));
         backend.textures_.invalidate(65536, 1);
         resolve();
         check(m.images[0] != first, "record generation changed");
@@ -247,7 +281,7 @@ struct PrepareTest {
         state.bindings.active_program[0] = {1, 0, 1, 1, 1};
         asagiri_program_desc program{};
         program.stage_mask = 1;
-        b.objects[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
+        b.objects.sparse[{ASAGIRI_OBJECT_PROGRAM, 1, 1}] = std::make_shared<asagiri_objects::Payload>(program);
         auto shader = std::make_shared<asagiri_vk::CachedShader>();
         b.shaders[{1, 1, 0, 0}] = shader;
         shader->bindings.entries = {{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, ASAGIRI_BINDING_CB, 0, 2048, 0, 0},
@@ -303,6 +337,7 @@ int main() {
     using namespace asagiri_res;
     owned();
     control_reader();
+    deferred_writes();
     render_test::Fixture f;
     check(f.init(), "fixture");
     asagiri_objects::Cache objects;

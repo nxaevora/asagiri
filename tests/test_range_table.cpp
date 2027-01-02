@@ -567,6 +567,7 @@ struct TestState {
     int log_count = 0;
     int warning_count = 0;
     int error_count = 0;
+    std::string last_error;
     std::string last_message;
     std::vector<MemoryFindCall> finds;
     bool find_null = false;
@@ -650,7 +651,10 @@ void on_log(void* user_data, asagiri_log_level level, const char* message) {
     std::lock_guard<std::mutex> lock(state->mutex);
     state->log_count++;
     if (level == ASAGIRI_LOG_WARNING) { state->warning_count++; }
-    if (level == ASAGIRI_LOG_ERROR) { state->error_count++; }
+    if (level == ASAGIRI_LOG_ERROR) {
+        state->error_count++;
+        state->last_error = message ? message : "";
+    }
     if (message != nullptr) { state->last_message = message; }
 }
 
@@ -1043,8 +1047,9 @@ void test_failed_command_buffers(bool fail_begin) {
     expect_result("drain failed recording", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
     expect_true("failed buffers not submitted", state.ready_counts == std::vector<uint32_t>{0});
     const char* operation = fail_begin ? "vkBeginCommandBuffer" : "vkEndCommandBuffer";
+    // Completion diagnostics can follow the recording error at shutdown.
     expect_true("recording errors logged",
-                state.error_count == 1 && state.last_message.find(operation) != std::string::npos);
+                state.error_count == 1 && state.last_error.find(operation) != std::string::npos);
     expect_true("pool owns the primary", g_loader_state.freed_command_buffers.empty());
 }
 

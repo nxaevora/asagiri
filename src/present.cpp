@@ -192,8 +192,8 @@ void Backend::refresh_targets(Batch& batch) {
         if (std::find(batch.failed_target_resolves.begin(), batch.failed_target_resolves.end(), entry.id) !=
             batch.failed_target_resolves.end()) { continue; }
         const asagiri_texture_desc* desc = nullptr;
-        if (auto it = batch.objects.find(entry.id); it != batch.objects.end()) {
-            desc = &std::get<asagiri_texture_desc>(*it->second);
+        if (const auto* pin = batch.objects.pinned(entry.id)) {
+            desc = &std::get<asagiri_texture_desc>(**pin);
         } else if (entry.has_descriptor) {
             desc = &entry.descriptor;
         }
