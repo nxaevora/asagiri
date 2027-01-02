@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 
 #include "blocklinear.h"
+#include "scale.h"
 #include "texture_cache.h"
 #include "vulkan_fixture.h"
 
@@ -281,7 +282,7 @@ void target_pixel(render_test::TestContext& ctx, TextureCache& cache, float scal
     std::string error;
     auto desc = surface(0x25);
     desc.width = desc.height = 1;
-    auto image = cache.resolve(desc, error, 7, true);
+    auto image = cache.resolve(desc, error, 7, ScaleMode::Target);
     const uint32_t extent = scale == 2.0f ? 2 : 1;
     check(image && image->scaled_width == extent && image->scaled_height == extent &&
               image->is_scaled == (extent != 1), "rounded target extent", error);
@@ -294,7 +295,7 @@ void target_pixel(render_test::TestContext& ctx, TextureCache& cache, float scal
     const VkClearColorValue red{{1.f, 0.f, 0.f, 1.f}};
     vk.cmdClearColorImage(cb, handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &range);
 
-    auto again = cache.resolve(desc, error, 7, true);
+    auto again = cache.resolve(desc, error, 7, ScaleMode::Target);
     check(again && again->image == handle && cache.generation() == generation, "repeated target resolve at scale", std::to_string(scale));
     DecodedTic tic;
     tic.header_version = 3;
@@ -304,9 +305,9 @@ void target_pixel(render_test::TestContext& ctx, TextureCache& cache, float scal
     auto sampled = cache.resolve(tic, layer, error);
     check(sampled && sampled->image == handle && layer == 0, "sampled target alias", error);
     if (extent == 1) {
-        check(cache.resolve(desc, error, 7, false) == image, "same-size unscaled alias", error);
+        check(cache.resolve(desc, error, 7, ScaleMode::Unscaled) == image, "same-size unscaled alias", error);
     }
-    auto target = cache.resolve(desc, error, 7, true);
+    auto target = cache.resolve(desc, error, 7, ScaleMode::Target);
     check(target && target->image == handle && cache.generation() == generation, "target after sampling", error);
     check(target->layout.transition(cb, vk.cmdPipelineBarrier, handle, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
                                     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
@@ -472,19 +473,68 @@ void scaling(render_test::TestContext& ctx, DeviceMemoryAllocator& allocator, Te
     check(present_width == 32 && present_height == 16, "unscaled present source uses guest extent", error);
 
     target.address = 0x800000;
-    auto cached = scaled_cache.resolve(target, error, 5, true);
+    auto cached = scaled_cache.resolve(target, error, 5, ScaleMode::Target);
     check(cached && cached->is_scaled && cached->width == 32 && cached->height == 16 &&
               cached->scaled_width == 64 && cached->scaled_height == 32 &&
-              scaled_cache.resolve(target, error, 5, true) == cached && scaled_cache.existing(target, 5) == cached,
+              scaled_cache.resolve(target, error, 5, ScaleMode::Target) == cached &&
+              scaled_cache.existing(target, 5) == cached,
           "scaled target cache match", error);
 
-    auto same = cache.resolve(target, error, 6, true);
+    auto preserve_desc = target;
+    preserve_desc.address = 0xA00000;
+    auto preserve_scaled = scaled_cache.resolve(preserve_desc, error, 9, ScaleMode::Target);
+    check(preserve_scaled && preserve_scaled->is_scaled && preserve_scaled->scaled_width == 64 &&
+              preserve_scaled->scaled_height == 32,
+          "preserve source scaled image", error);
+    const auto preserve_generation = scaled_cache.generation();
+    auto preserved = scaled_cache.resolve(preserve_desc, error, 9, ScaleMode::Preserve);
+    check(preserved && preserved == preserve_scaled && preserved->is_scaled &&
+              scaled_cache.generation() == preserve_generation,
+          "preserve reuses scaled image without eviction", error);
+    auto preserve_miss = preserve_desc;
+    preserve_miss.address = 0xB00000;
+    auto preserve_unscaled = scaled_cache.resolve(preserve_miss, error, 9, ScaleMode::Preserve);
+    check(preserve_unscaled && !preserve_unscaled->is_scaled && preserve_unscaled->width == 32 &&
+              preserve_unscaled->height == 16 && preserve_unscaled->scaled_width == 32 &&
+              preserve_unscaled->scaled_height == 16,
+          "preserve miss creates unscaled", error);
+
+    auto or_desc = preserve_desc;
+    or_desc.address = 0xC00000;
+    auto or_scaled = scaled_cache.resolve(or_desc, error, 9, ScaleMode::PreserveOrTarget);
+    check(or_scaled && or_scaled->is_scaled && or_scaled->scaled_width == 64 && or_scaled->scaled_height == 32,
+          "preserve-or-target uncompressed miss is scaled", error);
+    check(scaled_cache.resolve(or_desc, error, 9, ScaleMode::PreserveOrTarget) == or_scaled,
+          "preserve-or-target reuses scaled image", error);
+    check(scaled_cache.resolve(preserve_miss, error, 9, ScaleMode::PreserveOrTarget) == preserve_unscaled,
+          "preserve-or-target reuses unscaled image", error);
+    auto compressed_desc = target;
+    compressed_desc.address = 0xD00000;
+    compressed_desc.format = 0x4d;
+    compressed_desc.linear_stride = 0;
+    compressed_desc.layer_stride = 0;
+    compressed_desc.storage_size = 0;
+    auto compressed_or = scaled_cache.resolve(compressed_desc, error, 9, ScaleMode::PreserveOrTarget);
+    check(compressed_or && !compressed_or->is_scaled && compressed_or->width == 32 && compressed_or->height == 16 &&
+              compressed_or->scaled_width == 32 && compressed_or->scaled_height == 16,
+          "preserve-or-target compressed miss is unscaled", error);
+
+    auto same = cache.resolve(target, error, 6, ScaleMode::Target);
     check(same && !same->is_scaled && same->width == 32 && same->height == 16 && same->scaled_width == 32 &&
               same->scaled_height == 16 && g_captured_extent.width == 32 && g_captured_extent.height == 16,
           "unit render scale is a no-op", error);
 
     scaled_cache.shutdown();
     ctx.vk.loader.createImage = g_real_create_image;
+}
+
+void same_aspect_ratios() {
+    check(asagiri_res::same_aspect(1920, 1080, 1280, 720), "matching 16:9 aspect");
+    check(!asagiri_res::same_aspect(1920, 1080, 1024, 1024), "non-matching aspect");
+    check(!asagiri_res::same_aspect(0, 1080, 1280, 720) && !asagiri_res::same_aspect(1920, 0, 1280, 720) &&
+              !asagiri_res::same_aspect(1920, 1080, 0, 720) && !asagiri_res::same_aspect(1920, 1080, 1280, 0) &&
+              !asagiri_res::same_aspect(0, 0, 0, 0),
+          "zero dimensions never match");
 }
 
 void gpu_checks(render_test::TestContext& ctx) {
@@ -518,6 +568,7 @@ int main() {
     formats();
     descriptors();
     block_layouts();
+    same_aspect_ratios();
     std::string error;
     render_test::TestContext ctx;
     check(render_test::createTestContext(ctx, error), "Vulkan startup", error);

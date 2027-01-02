@@ -134,9 +134,10 @@ struct PushState {
     bool valid = false;
 };
 
-ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw);
+ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw,
+                                         uint64_t scaled_mask, uint64_t aspect_mask);
 void push_constants(const VulkanLoader& loader, VkCommandBuffer cb, VkPipelineLayout layout, const PipelineKey& pipeline,
-                    const asagiri_op::Draw& draw, PushState& state);
+                    const asagiri_op::Draw& draw, PushState& state, uint64_t scaled_mask, uint64_t aspect_mask);
 
 class ShaderCache {
 public:

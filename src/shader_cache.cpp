@@ -481,7 +481,8 @@ void ShaderCache::shutdown() {
     loader_ = nullptr;
 }
 
-ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw) {
+ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asagiri_op::Draw& draw,
+                                         uint64_t scaled_mask, uint64_t aspect_mask) {
     ScarletPushConstants pc{};
     if (draw.kind == 1 || draw.kind == 4) { pc.base_instance = draw.base_instance; }
     pc.depth_mode_fix = pipeline.depth_range_mode == 1 ? 0.0f : 1.0f;
@@ -493,12 +494,16 @@ ScarletPushConstants make_push_constants(const PipelineKey& pipeline, const asag
         pc.alpha_test_func = static_cast<float>(fn >= 1 && fn <= 8 ? fn - 1 : 7);
     }
     pc.alpha_ref = pipeline.alpha_ref;
+    pc.scaled_mask_lo = static_cast<uint32_t>(scaled_mask);
+    pc.scaled_mask_hi = static_cast<uint32_t>(scaled_mask >> 32);
+    pc.aspect_mask_lo = static_cast<uint32_t>(aspect_mask);
+    pc.aspect_mask_hi = static_cast<uint32_t>(aspect_mask >> 32);
     return pc;
 }
 
 void push_constants(const VulkanLoader& loader, VkCommandBuffer cb, VkPipelineLayout layout, const PipelineKey& pipeline,
-                    const asagiri_op::Draw& draw, PushState& state) {
-    const auto pc = make_push_constants(pipeline, draw);
+                    const asagiri_op::Draw& draw, PushState& state, uint64_t scaled_mask, uint64_t aspect_mask) {
+    const auto pc = make_push_constants(pipeline, draw, scaled_mask, aspect_mask);
     if (state.valid && state.layout == layout && std::memcmp(&pc, &state.constants, sizeof(pc)) == 0) { return; }
     loader.cmdPushConstants(cb, layout, kGraphicsPushStages, 0, sizeof(pc), &pc);
     state = {layout, pc, true};

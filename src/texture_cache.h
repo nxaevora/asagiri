@@ -91,6 +91,9 @@ private:
 // The device, loader and allocator must outlive all leases.
 struct Span;
 
+// Unscaled/Target require the scale state; Preserve reuses any match and PreserveOrTarget scales misses.
+enum class ScaleMode { Unscaled, Target, Preserve, PreserveOrTarget };
+
 class TextureCache {
 public:
     std::shared_ptr<TextureImage> existing(const asagiri_texture_desc& desc, uint64_t generation);
@@ -100,8 +103,9 @@ public:
 
     std::shared_ptr<TextureImage> create_private(const asagiri_texture_desc& desc, std::string& error,
                                                  bool scale_target = false);
+    std::shared_ptr<TextureImage> create_private_unscaled(const TextureImage& source, std::string& error);
     std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error,
-                                          uint64_t generation = 0, bool scale_target = false);
+                                          uint64_t generation = 0, ScaleMode mode = ScaleMode::Unscaled);
     std::shared_ptr<TextureImage> resolve(const asagiri_tex::DecodedTic& tic, uint32_t& alias_base_layer,
                                           std::string& error);
     bool initialized(const asagiri_texture_desc& desc, uint64_t generation) const;
@@ -167,7 +171,7 @@ public:
     using TextureCache::view;
     void set_render_scale(float scale) { render_scale_ = scale; }
     std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation,
-                                          bool scale_target = false);
+                                          ScaleMode mode = ScaleMode::Unscaled);
     std::shared_ptr<TextureImage> resolve(const asagiri_tex::DecodedTic& tic, uint32_t& layer, std::string& error);
     void define(const std::shared_ptr<TextureImage>& image, ImageViewKey range);
     void finish(bool accepted) noexcept;

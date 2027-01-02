@@ -289,10 +289,10 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     });
 }
 
-Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error, bool scale_target) {
+Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error, ScaleMode mode) {
     const auto* found = batch.objects.pinned(id);
     if (!found) { error = "missing texture descriptor"; return {}; }
-    auto image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, id.generation, scale_target);
+    auto image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, id.generation, mode);
     if (image) { batch.pin(image); }
     return image;
 }
@@ -357,11 +357,12 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation};
         if (preparing) {
             image = submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)), error,
-                                             t.generation, true);
+                                             t.generation, ScaleMode::Target);
         } else {
             const auto* found = batch.objects.pinned(id);
             if (!found) { error = "missing texture descriptor"; return false; }
-            image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, t.generation, true);
+            image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, t.generation,
+                                      ScaleMode::Target);
             if (image) { batch.pin(image); }
         }
         if (!image) { return false; }
@@ -549,6 +550,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
     auto& shadow = record_.shadow;
     const auto clears = pass.clear_serial();
     VkPipelineLayout layout{};
+    uint64_t scaled_mask = 0, aspect_mask = 0;
     const auto* draw = op.draw;
     if (draw) {
         apply_draw(state, *draw);
@@ -631,7 +633,8 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
         // Resolve descriptors first. Each image transition or scratch copy closes an
         // open scope before recording commands. This also establishes depth_read_only.
         if (!bind_sets(batch, work, cb, layout, false, images[8], targets.depth_read_only,
-                       {images.data(), targets.color_count}, targets.color_general_mask, error)) { return false; }
+                       {images.data(), targets.color_count}, targets.color_general_mask, error,
+                       &scaled_mask, &aspect_mask)) { return false; }
     }
     BatchTimer pipe_timer(batch.plan.profile != nullptr, record_.pipe_draw_ticks);
     VertexBindings bindings;
@@ -738,7 +741,7 @@ bool Backend::render(Batch& batch, Work& work, VkCommandBuffer cb, State& state,
                      draw->type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
             }
         }
-        push_constants(*vk_, cb, layout, state.pipeline, *draw, shadow.push);
+        push_constants(*vk_, cb, layout, state.pipeline, *draw, shadow.push, scaled_mask, aspect_mask);
         if (!pass.begin(*vk_, cb, targets, error)) { return false; }
         if (work.feedback_mask) {
             if (!feedback_counters_) { error = "missing capture counters"; return false; }
