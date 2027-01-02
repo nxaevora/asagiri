@@ -1,12 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "backend.h"
+#include "scale.h"
 #include "target_image.h"
 
 #include <algorithm>
 #include <cstring>
 
 namespace asagiri_res {
+
+void present_image_extent(const TextureImage& image, uint32_t& width, uint32_t& height) {
+    width = image.is_scaled ? image.scaled_width : image.width;
+    height = image.is_scaled ? image.scaled_height : image.height;
+}
+
+std::shared_ptr<TextureImage> create_present_image(TextureCache& textures, const asagiri_texture_desc& display,
+                                                   std::string& error) {
+    // The display descriptor is already scaled; scaling again would double the extent.
+    return textures.create_private(display, error, false);
+}
 
 static bool valid_display(const TextureImage& source, std::string& error) {
     if (source.format.aspect != VK_IMAGE_ASPECT_COLOR_BIT || source.type != VK_IMAGE_TYPE_2D ||
@@ -29,7 +41,8 @@ bool Backend::validate_present(Batch& batch, asagiri_objects::Identity id, std::
 
 bool Backend::display(Batch& batch, VkCommandBuffer cb, std::string& error) {
     auto& lease = batch.present.front();
-    auto source = texture(batch, lease.id, error);
+    // The present source is a render target; resolve it at scaled dimensions so display() sees scaled extents.
+    auto source = texture(batch, lease.id, error, true);
     if (!source) { return false; }
     if (!valid_display(*source, error)) { return false; }
     if (!upload_image(batch, cb, source, batch.display_upload.view(batch.upload_levels), error)) { return false; }
@@ -41,8 +54,7 @@ bool Backend::display(Batch& batch, VkCommandBuffer cb, std::string& error) {
     // The engine can still be reading the previous frame when the guest reuses its render target.
     asagiri_texture_desc display{};
     display.format = 0x25;
-    display.width = source->width;
-    display.height = source->height;
+    present_image_extent(*source, display.width, display.height);
     display.target = display.depth = display.levels = 1;
     std::array<Image, 4> stale;
     {
@@ -54,7 +66,7 @@ bool Backend::display(Batch& batch, VkCommandBuffer cb, std::string& error) {
             else if (!lease.image) { lease.image = std::move(image); }
         }
     }
-    if (!lease.image) { lease.image = textures_.create_private(display, error); }
+    if (!lease.image) { lease.image = create_present_image(textures_, display, error); }
     if (!lease.image || !move(batch, cb, source, {}, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, error) ||
         !move(batch, cb, lease.image, {}, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, error)) { return false; }
     const VkImageSubresourceLayers plane{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -156,8 +168,10 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
     }
     const auto format = nvn_format_to_vk(desc.format, desc.depth_stencil != 0);
     const auto aspect = target_image_aspect_mask(format);
+    const uint32_t scaled_width = scale_dim(desc.width, render_scale_);
+    const uint32_t scaled_height = scale_dim(desc.height, render_scale_);
     if (entry->acquired || entry->released) {
-        entry->pending_external = PendingTargetImage{0, 0, VK_IMAGE_LAYOUT_UNDEFINED, desc.width, desc.height,
+        entry->pending_external = PendingTargetImage{0, 0, VK_IMAGE_LAYOUT_UNDEFINED, scaled_width, scaled_height,
                                                      id, desc, aspect, true, true};
         entry->pending_remove = false;
         return;
@@ -172,8 +186,8 @@ void Backend::bind_target(Batch& batch, const asagiri_op::BindTargetName& op) {
     }
     if (entry->owned_image && entry->id != id) { entry->owned_image.reset(); }
     entry->id = id;
-    entry->width = desc.width;
-    entry->height = desc.height;
+    entry->width = scaled_width;
+    entry->height = scaled_height;
     entry->aspect = aspect;
     entry->descriptor = desc;
     entry->has_descriptor = true;
@@ -201,7 +215,7 @@ void Backend::refresh_targets(Batch& batch) {
             auto image = textures_.existing(*desc, entry.id.generation);
             if (!image) {
                 std::string error;
-                image = textures_.resolve(*desc, error, entry.id.generation);
+                image = textures_.resolve(*desc, error, entry.id.generation, true);
                 if (!image && callbacks_.log) {
                     callbacks_.log(user_, ASAGIRI_LOG_ERROR,
                                    error.empty() ? "target image resolution failed" : error.c_str());
@@ -209,6 +223,10 @@ void Backend::refresh_targets(Batch& batch) {
             }
             if (image) {
                 entry.owned_image = std::move(image);
+                if (entry.owned_image->is_scaled) {
+                    entry.width = entry.owned_image->scaled_width;
+                    entry.height = entry.owned_image->scaled_height;
+                }
                 entry.image = reinterpret_cast<uintptr_t>(entry.owned_image->image);
                 entry.aspect = entry.owned_image->format.aspect;
                 entry.layout = entry.owned_image->layout.state(0, 0)->layout;
@@ -316,8 +334,7 @@ asagiri_result Backend::acquire(asagiri_target& target, const char*& reason) {
         lease.acquired = true;
         target.image = reinterpret_cast<uintptr_t>(lease.image->image);
         target.semaphore = lease.semaphore;
-        target.width = lease.image->width;
-        target.height = lease.image->height;
+        present_image_extent(*lease.image, target.width, target.height);
         target.layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         return ASAGIRI_RESULT_OK;
     }

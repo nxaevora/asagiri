@@ -12,6 +12,12 @@
 #include <cstring>
 #include <vector>
 
+namespace asagiri_res {
+void present_image_extent(const TextureImage& image, uint32_t& width, uint32_t& height);
+std::shared_ptr<TextureImage> create_present_image(TextureCache& textures, const asagiri_texture_desc& display,
+                                                   std::string& error);
+}
+
 namespace {
 
 using namespace asagiri_res;
@@ -378,6 +384,37 @@ void scaling(render_test::TestContext& ctx, DeviceMemoryAllocator& allocator, Te
               scaled->scaled_width == 64 && scaled->scaled_height == 32 && g_captured_extent.width == 64 &&
               g_captured_extent.height == 32,
           "scaled target extent", error);
+
+    uint32_t present_width = 0, present_height = 0;
+    present_image_extent(*scaled, present_width, present_height);
+    check(present_width == 64 && present_height == 32, "scaled present source uses scaled extent", error);
+    asagiri_texture_desc display{};
+    display.format = 0x25;
+    display.width = present_width;
+    display.height = present_height;
+    display.target = display.depth = display.levels = 1;
+    display.address = 0x900000;
+    auto lease = create_present_image(scaled_cache, display, error);
+    check(lease && lease->width == 64 && lease->height == 32 && !lease->is_scaled &&
+              lease->scaled_width == 64 && lease->scaled_height == 32 && g_captured_extent.width == 64 &&
+              g_captured_extent.height == 32,
+          "present display is not double scaled", error);
+    TextureImage scaled_lease;
+    scaled_lease.width = 32;
+    scaled_lease.height = 16;
+    scaled_lease.scaled_width = 64;
+    scaled_lease.scaled_height = 32;
+    scaled_lease.is_scaled = true;
+    present_image_extent(scaled_lease, present_width, present_height);
+    check(present_width == 64 && present_height == 32, "scaled lease image uses scaled extent", error);
+    TextureImage plain_source;
+    plain_source.width = 32;
+    plain_source.height = 16;
+    plain_source.scaled_width = 64;
+    plain_source.scaled_height = 32;
+    plain_source.is_scaled = false;
+    present_image_extent(plain_source, present_width, present_height);
+    check(present_width == 32 && present_height == 16, "unscaled present source uses guest extent", error);
 
     target.address = 0x800000;
     auto cached = scaled_cache.resolve(target, error, 5, true);

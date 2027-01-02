@@ -941,7 +941,7 @@ private:
     bool render(Batch& batch, Work& work, VkCommandBuffer cb, State& state, const asagiri_vk::GraphicsOp& op,
                 std::string& error);
     bool transfer(Batch& batch, Work& work, VkCommandBuffer cb, const Op& op, std::string& error);
-    Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error);
+    Image texture(Batch& batch, asagiri_objects::Identity id, std::string& error, bool scale_target = false);
     static SubresourceState sampled_state(VkImageLayout layout) {
         SubresourceState next{layout, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT};
