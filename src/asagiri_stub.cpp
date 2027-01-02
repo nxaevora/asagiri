@@ -14,6 +14,7 @@
 #include <atomic>
 #include <charconv>
 #include <cinttypes>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -273,6 +274,8 @@ constexpr const char* kReadbackWaitError = "asagiri_range_need_read: readback vk
 constexpr const char* kCreateInvalidArgument = "asagiri_create: invalid argument";
 constexpr const char* kCreateMaxAnisotropy = "asagiri_create: max_anisotropy is out of range";
 constexpr uint32_t kMaxAnisotropy = 16u;
+constexpr const char* kCreateRenderScale = "asagiri_create: render_scale is out of range";
+constexpr float kMaxRenderScale = 4.0f;
 constexpr const char* kCreateOutOfMemory = "asagiri_create: out of memory";
 constexpr const char* kCreateThreadFailed = "asagiri_create: thread start failed";
 constexpr const char* kSubmissionInstanceNull = "asagiri_submission_submit: instance is NULL";
@@ -1581,6 +1584,12 @@ extern "C" asagiri_result asagiri_create(const asagiri_create_info* info, asagir
     }
     if (info->max_anisotropy > kMaxAnisotropy) {
         log_refusal(&info->callbacks, info->user_data, true, kCreateMaxAnisotropy);
+        return ASAGIRI_RESULT_INVALID_ARGUMENT;
+    }
+    // 0.0f means unset for v5 callers. Otherwise the value must be finite and in (0, 4].
+    if (!std::isfinite(info->render_scale) || info->render_scale < 0.0f ||
+        info->render_scale > kMaxRenderScale) {
+        log_refusal(&info->callbacks, info->user_data, true, kCreateRenderScale);
         return ASAGIRI_RESULT_INVALID_ARGUMENT;
     }
     if (info->device == 0 || info->queue == 0) {

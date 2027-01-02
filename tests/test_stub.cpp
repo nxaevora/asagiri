@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 
 extern "C" const char* asagiri_validate_object_event(const asagiri_object_event* object);
 
@@ -12,6 +13,7 @@ namespace {
 
 constexpr const char* kInvalidArgumentMessage = "asagiri_create: invalid argument";
 constexpr const char* kMaxAnisotropyMessage = "asagiri_create: max_anisotropy is out of range";
+constexpr const char* kRenderScaleMessage = "asagiri_create: render_scale is out of range";
 
 struct LogState {
     int count = 0;
@@ -262,6 +264,36 @@ void test_create_max_anisotropy() {
     }
 }
 
+void test_create_render_scale() {
+    const float rejected[] = {4.1f, -1.0f, std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity()};
+    for (float value : rejected) {
+        LogState state;
+        asagiri_create_info info = make_valid_info(&state);
+        info.render_scale = value;
+        info.device = 0;
+        expect_create_rejected("create(rejected render_scale)", info);
+        expect_true("render_scale refusal names the field",
+                    state.last_message != nullptr && std::strcmp(state.last_message, kRenderScaleMessage) == 0);
+    }
+
+    const float accepted[] = {0.0f, 1.0f, 2.0f, 4.0f};
+    for (float value : accepted) {
+        LogState accepted_state;
+        asagiri_create_info accepted_info = make_valid_info(&accepted_state);
+        accepted_info.render_scale = value;
+        // device 0 reaches the handle check, so acceptance is visible before the Vulkan loader runs.
+        accepted_info.device = 0;
+        asagiri* out = nullptr;
+        expect_result("create(accepted render_scale)", asagiri_create(&accepted_info, &out),
+                      ASAGIRI_RESULT_INVALID_ARGUMENT);
+        expect_true("accepted render_scale leaves out NULL", out == nullptr);
+        expect_true("accepted render_scale passes validation",
+                    accepted_state.last_message != nullptr &&
+                        std::strcmp(accepted_state.last_message, kInvalidArgumentMessage) == 0);
+    }
+}
+
 void test_object_event_validation() {
     asagiri_object_event event{};
     event.size = sizeof(event);
@@ -341,6 +373,7 @@ int main() {
     test_create_rejects_bad_host_memory_coherent();
     test_create_rejects_zero_handles();
     test_create_max_anisotropy();
+    test_create_render_scale();
     test_object_event_validation();
     test_object_events_reject_null_instance();
     test_range_events_reject_null_instance();

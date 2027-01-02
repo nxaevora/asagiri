@@ -50,6 +50,7 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     user_ = info.user_data;
     callbacks_ = info.callbacks;
     max_anisotropy_ = info.max_anisotropy;
+    render_scale_ = info.render_scale > 0.0f ? info.render_scale : 1.0f;
     objects_ = &cache;
     memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent, info.device_memory_type_index);
     staging.init(device, &vk, &memory_, &resource_destroy_gen_);

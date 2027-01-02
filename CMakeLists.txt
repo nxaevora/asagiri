@@ -95,6 +95,12 @@ if(ASAGIRI_BUILD_TESTS)
     target_compile_options(asagiri_test_stub PRIVATE -Wall -Wextra)
     add_test(NAME asagiri_test_stub COMMAND asagiri_test_stub)
 
+    add_executable(asagiri_test_scale tests/test_scale.cpp)
+    target_link_libraries(asagiri_test_scale PRIVATE asagiri)
+    target_include_directories(asagiri_test_scale PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_options(asagiri_test_scale PRIVATE -Wall -Wextra)
+    add_test(NAME asagiri_test_scale COMMAND asagiri_test_scale)
+
     add_executable(asagiri_test_object_decode tests/test_object_decode.cpp)
     target_link_libraries(asagiri_test_object_decode PRIVATE asagiri)
     target_compile_options(asagiri_test_object_decode PRIVATE -Wall -Wextra)
