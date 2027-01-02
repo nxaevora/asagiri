@@ -53,6 +53,8 @@ struct TextureImage {
     VkImageUsageFlags usage = 0;
     VkImageCreateFlags flags = 0;
     uint32_t width = 1, height = 1, depth = 1, levels = 1, array_layers = 1;
+    uint32_t scaled_width = 1, scaled_height = 1;
+    bool is_scaled = false;
     uint64_t gva = 0, storage_size = 0, layer_stride = 0;
     ImageLayoutTracker layout;
 
@@ -93,11 +95,13 @@ class TextureCache {
 public:
     std::shared_ptr<TextureImage> existing(const asagiri_texture_desc& desc, uint64_t generation);
     void init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
-              std::atomic<uint64_t>* destroy_gen = nullptr);
+              std::atomic<uint64_t>* destroy_gen = nullptr, float render_scale = 1.0f);
     void shutdown();
 
-    std::shared_ptr<TextureImage> create_private(const asagiri_texture_desc& desc, std::string& error);
-    std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation = 0);
+    std::shared_ptr<TextureImage> create_private(const asagiri_texture_desc& desc, std::string& error,
+                                                 bool scale_target = false);
+    std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error,
+                                          uint64_t generation = 0, bool scale_target = false);
     std::shared_ptr<TextureImage> resolve(const asagiri_tex::DecodedTic& tic, uint32_t& alias_base_layer,
                                           std::string& error);
     bool initialized(const asagiri_texture_desc& desc, uint64_t generation) const;
@@ -129,13 +133,14 @@ private:
     std::shared_ptr<TextureImage> find_tic(const asagiri_tex::DecodedTic& tic, const asagiri_tex::FormatInfo& format,
                                            uint32_t& alias_base_layer) const;
     std::shared_ptr<TextureImage> create_image(const asagiri_texture_desc& desc, asagiri_tex::FormatInfo format,
-                                               std::string& error);
+                                               std::string& error, bool scale_target = false);
     VkDevice device_ = VK_NULL_HANDLE;
     const VulkanLoader* loader_ = nullptr;
     DeviceMemoryAllocator* allocator_ = nullptr;
     std::multimap<uint64_t, Entry> by_gva_;
     std::atomic<uint64_t>* destroy_gen_ = nullptr;
     uint64_t max_storage_size_ = 0, generation_ = 0;
+    float render_scale_ = 1.0f;
     std::map<std::pair<VkFormat, VkImageType>, std::shared_ptr<TextureImage>> fallbacks_;
     std::map<asagiri_tex::SamplerKey, std::shared_ptr<TextureSampler>> samplers_;
     std::shared_ptr<TextureSampler> default_sampler_, shadow_sampler_;
@@ -160,7 +165,9 @@ public:
     using TextureCache::generation;
     using TextureCache::initialized;
     using TextureCache::view;
-    std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation);
+    void set_render_scale(float scale) { render_scale_ = scale; }
+    std::shared_ptr<TextureImage> resolve(const asagiri_texture_desc& desc, std::string& error, uint64_t generation,
+                                          bool scale_target = false);
     std::shared_ptr<TextureImage> resolve(const asagiri_tex::DecodedTic& tic, uint32_t& layer, std::string& error);
     void define(const std::shared_ptr<TextureImage>& image, ImageViewKey range);
     void finish(bool accepted) noexcept;

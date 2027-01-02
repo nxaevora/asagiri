@@ -17,6 +17,18 @@ namespace {
 using namespace asagiri_res;
 using namespace asagiri_tex;
 
+struct CapturedExtent {
+    uint32_t width = 0, height = 0;
+};
+CapturedExtent g_captured_extent;
+PFN_vkCreateImage g_real_create_image = nullptr;
+
+VKAPI_ATTR VkResult VKAPI_CALL capture_create_image(VkDevice device, const VkImageCreateInfo* info,
+                                                    const VkAllocationCallbacks* callbacks, VkImage* image) {
+    g_captured_extent = {info->extent.width, info->extent.height};
+    return g_real_create_image(device, info, callbacks, image);
+}
+
 void check(bool ok, const char* message, const std::string& detail = {}) {
     if (ok) { return; }
     std::fprintf(stderr, "texture test failed: %s %s\n", message, detail.c_str());
@@ -341,6 +353,48 @@ void fallback_clear(render_test::TestContext& ctx, DeviceMemoryAllocator& alloca
     vk.destroyCommandPool(ctx.device, pool, nullptr);
 }
 
+void scaling(render_test::TestContext& ctx, DeviceMemoryAllocator& allocator, TextureCache& cache) {
+    std::string error;
+    g_real_create_image = ctx.vk.loader.createImage;
+    ctx.vk.loader.createImage = capture_create_image;
+    auto desc = surface(0x25);
+    desc.width = 32;
+    desc.height = 16;
+    desc.linear_stride = 128;
+
+    TextureCache scaled_cache;
+    scaled_cache.init(ctx.device, &ctx.vk.loader, &allocator, nullptr, 2.0f);
+    desc.address = 0x600000;
+    auto plain = scaled_cache.resolve(desc, error, 1);
+    check(plain && plain->width == 32 && plain->height == 16 && !plain->is_scaled &&
+              plain->scaled_width == 32 && plain->scaled_height == 16 && g_captured_extent.width == 32 &&
+              g_captured_extent.height == 16,
+          "unscaled target extent", error);
+
+    auto target = desc;
+    target.address = 0x700000;
+    auto scaled = scaled_cache.create_private(target, error, true);
+    check(scaled && scaled->width == 32 && scaled->height == 16 && scaled->is_scaled &&
+              scaled->scaled_width == 64 && scaled->scaled_height == 32 && g_captured_extent.width == 64 &&
+              g_captured_extent.height == 32,
+          "scaled target extent", error);
+
+    target.address = 0x800000;
+    auto cached = scaled_cache.resolve(target, error, 5, true);
+    check(cached && cached->is_scaled && cached->width == 32 && cached->height == 16 &&
+              cached->scaled_width == 64 && cached->scaled_height == 32 &&
+              scaled_cache.resolve(target, error, 5, true) == cached && scaled_cache.existing(target, 5) == cached,
+          "scaled target cache match", error);
+
+    auto same = cache.resolve(target, error, 6, true);
+    check(same && !same->is_scaled && same->width == 32 && same->height == 16 && same->scaled_width == 32 &&
+              same->scaled_height == 16 && g_captured_extent.width == 32 && g_captured_extent.height == 16,
+          "unit render scale is a no-op", error);
+
+    scaled_cache.shutdown();
+    ctx.vk.loader.createImage = g_real_create_image;
+}
+
 void gpu_checks(render_test::TestContext& ctx) {
     std::string error;
     PFN_vkGetPhysicalDeviceMemoryProperties properties{};
@@ -361,6 +415,7 @@ void gpu_checks(render_test::TestContext& ctx) {
     cache.init(ctx.device, &ctx.vk.loader, &allocator);
     images(cache);
     upload_reuse(cache);
+    scaling(ctx, allocator, cache);
     fallback_clear(ctx, allocator, cache);
     cache.shutdown();
 }

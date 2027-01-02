@@ -55,7 +55,8 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     memory_.init(device, &vk, info.host_memory_type_index, info.host_memory_coherent, info.device_memory_type_index);
     staging.init(device, &vk, &memory_, &resource_destroy_gen_);
     buffers.init(device, &vk, &memory_, &staging, &resource_destroy_gen_);
-    textures_.init(device, &vk, &memory_, &resource_destroy_gen_);
+    textures_.init(device, &vk, &memory_, &resource_destroy_gen_, render_scale_);
+    submit_tex_init_.set_render_scale(render_scale_);
     shaders_.init(device, &vk);
     pipelines_.init(vk, device);
 }
