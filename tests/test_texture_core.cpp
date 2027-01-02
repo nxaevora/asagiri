@@ -275,7 +275,50 @@ void upload_reuse(TextureCache& cache) {
           "same-generation layout change recreates the image");
 }
 
-void fallback_clear(render_test::TestContext& ctx, DeviceMemoryAllocator& allocator, TextureCache& cache) {
+void target_pixel(render_test::TestContext& ctx, TextureCache& cache, float scale, VkCommandBuffer cb,
+                  VkBuffer buffer, VkDeviceSize offset) {
+    const auto& vk = ctx.vk.loader;
+    std::string error;
+    auto desc = surface(0x25);
+    desc.width = desc.height = 1;
+    auto image = cache.resolve(desc, error, 7, true);
+    const uint32_t extent = scale == 2.0f ? 2 : 1;
+    check(image && image->scaled_width == extent && image->scaled_height == extent &&
+              image->is_scaled == (extent != 1), "rounded target extent", error);
+    const auto generation = cache.generation();
+    const auto handle = image->image;
+    check(image->layout.transition(cb, vk.cmdPipelineBarrier, handle, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                   VK_ACCESS_TRANSFER_WRITE_BIT), "target clear transition");
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    const VkClearColorValue red{{1.f, 0.f, 0.f, 1.f}};
+    vk.cmdClearColorImage(cb, handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &red, 1, &range);
+
+    auto again = cache.resolve(desc, error, 7, true);
+    check(again && again->image == handle && cache.generation() == generation, "repeated target resolve at scale", std::to_string(scale));
+    DecodedTic tic;
+    tic.header_version = 3;
+    tic.tic0 = 8 | (2u << 7);
+    tic.gva = desc.address;
+    uint32_t layer = 0;
+    auto sampled = cache.resolve(tic, layer, error);
+    check(sampled && sampled->image == handle && layer == 0, "sampled target alias", error);
+    if (extent == 1) {
+        check(cache.resolve(desc, error, 7, false) == image, "same-size unscaled alias", error);
+    }
+    auto target = cache.resolve(desc, error, 7, true);
+    check(target && target->image == handle && cache.generation() == generation, "target after sampling", error);
+    check(target->layout.transition(cb, vk.cmdPipelineBarrier, handle, VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1,
+                                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_ACCESS_TRANSFER_READ_BIT), "target read transition");
+    VkBufferImageCopy copy{};
+    copy.bufferOffset = offset;
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {1, 1, 1};
+    vk.cmdCopyImageToBuffer(cb, target->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+}
+
+void clear_readback(render_test::TestContext& ctx, DeviceMemoryAllocator& allocator, TextureCache& cache) {
     const auto& vk = ctx.vk.loader;
     std::string error;
     VkCommandPoolCreateInfo pool_info{};
@@ -311,7 +354,10 @@ void fallback_clear(render_test::TestContext& ctx, DeviceMemoryAllocator& alloca
     VkBufferCreateInfo buffer_info{};
     buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     buffer_info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    buffer_info.size = 24;
+    constexpr std::array scales{1.f, 1.25f, 2.f};
+    constexpr std::array<uint8_t, 24> zero{};
+    constexpr std::array<uint8_t, 4> red{255, 0, 0, 255};
+    buffer_info.size = zero.size() + scales.size() * red.size();
     VkBuffer buffer{};
     check(vk.createBuffer(ctx.device, &buffer_info, nullptr, &buffer) == VK_SUCCESS, "readback buffer");
     VkMemoryRequirements req{};
@@ -328,6 +374,11 @@ void fallback_clear(render_test::TestContext& ctx, DeviceMemoryAllocator& alloca
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 6};
     copy.imageExtent = {1, 1, 1};
     vk.cmdCopyImageToBuffer(cb, image->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &copy);
+    std::array<TextureCache, scales.size()> targets;
+    for (size_t i = 0; i < scales.size(); ++i) {
+        targets[i].init(ctx.device, &vk, &allocator, nullptr, scales[i]);
+        target_pixel(ctx, targets[i], scales[i], cb, buffer, zero.size() + i * red.size());
+    }
     VkMemoryBarrier host{};
     host.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -351,8 +402,12 @@ void fallback_clear(render_test::TestContext& ctx, DeviceMemoryAllocator& alloca
     range.memory = memory;
     range.size = VK_WHOLE_SIZE;
     check(vk.invalidateMappedMemoryRanges(ctx.device, 1, &range) == VK_SUCCESS, "invalidate readback");
-    const std::array<uint8_t, 24> zero{};
     check(std::memcmp(mapped, zero.data(), zero.size()) == 0, "all six faces cleared to zero");
+    const auto* pixels = static_cast<const uint8_t*>(mapped) + zero.size();
+    for (size_t i = 0; i < targets.size(); ++i) {
+        check(std::memcmp(pixels + i * red.size(), red.data(), red.size()) == 0, "target contents after reuse");
+        targets[i].shutdown();
+    }
     vk.unmapMemory(ctx.device, memory);
     vk.destroyBuffer(ctx.device, buffer, nullptr);
     allocator.free_host_dedicated(memory);
@@ -453,7 +508,7 @@ void gpu_checks(render_test::TestContext& ctx) {
     images(cache);
     upload_reuse(cache);
     scaling(ctx, allocator, cache);
-    fallback_clear(ctx, allocator, cache);
+    clear_readback(ctx, allocator, cache);
     cache.shutdown();
 }
 
