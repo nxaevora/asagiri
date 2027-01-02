@@ -289,10 +289,10 @@ void RecordContext::access(Batch& batch, Work& work, const State& state, const a
     });
 }
 
-Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error) {
+Image Backend::texture(Batch& batch, asagiri_objects::Identity id, std::string& error, bool scale_target) {
     const auto* found = batch.objects.pinned(id);
     if (!found) { error = "missing texture descriptor"; return {}; }
-    auto image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, id.generation);
+    auto image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, id.generation, scale_target);
     if (image) { batch.pin(image); }
     return image;
 }

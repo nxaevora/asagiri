@@ -102,6 +102,7 @@ struct LogState {
     uint32_t texture_width = 0;
     uint32_t texture_height = 0;
     asagiri_texture_desc texture_desc{};
+    float render_scale = 1.0f;
     bool texture_b_present = false;
     uint64_t texture_b_address = 0;
     uint32_t texture_b_generation = 0;
@@ -493,6 +494,7 @@ asagiri* create_instance(LogState& state, uint32_t device_memory_type = kTestDev
     info.host_memory_type_index = 0;
     info.host_memory_coherent = 1;
     info.device_memory_type_index = device_memory_type;
+    info.render_scale = state.render_scale;
     info.settings.size = sizeof(info.settings);
     info.settings.version = ASAGIRI_INTERFACE_VERSION;
     info.settings.flags = 0;
@@ -1507,6 +1509,68 @@ void test_depth_layout_continuity_and_target_lifetime() {
     expect_true("removed target memory retired", memory != VK_NULL_HANDLE && fake_memory_freed(memory));
 }
 
+void test_scaled_target_dimensions() {
+    reset_fake_vk();
+    LogState state;
+    state.render_scale = 2.0f;
+    state.texture_present = true;
+    set_texture_desc(state, 0x40000, 9, 0x25, 1920, 1080, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x40000, 9));
+    append_synthetic_entry(list, kOpEffectPoint, make_effect_point_payload("post_lit_ao"));
+    expect_result("submit scaled bind", submit_command_list(instance, list, 111, 0x55550111), ASAGIRI_RESULT_OK);
+    expect_true("scaled bind done arrives", state.wait_for_done(111));
+    expect_true("scaled target image uses scaled extent", fake_image_count(3840, 2160) == 1);
+    const std::vector<EffectRecord> effects = state.effects_copy();
+    expect_true("scaled bind fires one effect", effects.size() == 1 && effects[0].target_count == 1);
+    if (effects.size() == 1 && effects[0].target_count == 1) {
+        expect_true("scaled effect width from target", effects[0].widths[0] == 3840u);
+        expect_true("scaled effect height from target", effects[0].heights[0] == 2160u);
+    }
+    asagiri_target target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire scaled target", asagiri_target_acquire(instance, &target), ASAGIRI_RESULT_OK);
+    expect_true("acquired scaled width", target.width == 3840u);
+    expect_true("acquired scaled height", target.height == 2160u);
+    target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    expect_result("release scaled target", asagiri_target_release(instance, &target), ASAGIRI_RESULT_OK);
+    expect_result("destroy scaled instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
+void test_unit_render_scale_target_dimensions() {
+    reset_fake_vk();
+    LogState state;
+    state.render_scale = 1.0f;
+    state.texture_present = true;
+    set_texture_desc(state, 0x42000, 3, 0x25, 1920, 1080, 0);
+    asagiri* instance = create_instance(state);
+    if (instance == nullptr) { return; }
+    std::vector<uint8_t> list;
+    append_synthetic_entry(list, kOpBindTargetName,
+                           make_bind_target_name_payload(ASAGIRI_TARGET_SCENE_COLOR, 0x42000, 3));
+    append_synthetic_entry(list, kOpEffectPoint, make_effect_point_payload("post_lit_ao"));
+    expect_result("submit unit scale bind", submit_command_list(instance, list, 112, 0x55550112),
+                  ASAGIRI_RESULT_OK);
+    expect_true("unit scale bind done arrives", state.wait_for_done(112));
+    expect_true("unit render scale keeps target extent", fake_image_count(1920, 1080) == 1 &&
+                fake_image_count(3840, 2160) == 0);
+    const std::vector<EffectRecord> effects = state.effects_copy();
+    expect_true("unit scale bind fires one effect", effects.size() == 1 && effects[0].target_count == 1);
+    if (effects.size() == 1 && effects[0].target_count == 1) {
+        expect_true("unit scale effect width is desc width", effects[0].widths[0] == 1920u);
+        expect_true("unit scale effect height is desc height", effects[0].heights[0] == 1080u);
+    }
+    asagiri_target target = make_target(ASAGIRI_TARGET_SCENE_COLOR);
+    expect_result("acquire unit scale target", asagiri_target_acquire(instance, &target), ASAGIRI_RESULT_OK);
+    expect_true("unit scale acquired width", target.width == 1920u);
+    expect_true("unit scale acquired height", target.height == 1080u);
+    target.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    expect_result("release unit scale target", asagiri_target_release(instance, &target), ASAGIRI_RESULT_OK);
+    expect_result("destroy unit scale instance", asagiri_destroy(instance), ASAGIRI_RESULT_OK);
+}
+
 void test_invalid_device_memory_type() {
     reset_fake_vk();
     LogState state;
@@ -1561,6 +1625,8 @@ int main() {
     test_layout_barrier_recorded();
     test_depth_layout_continuity_and_target_lifetime();
     test_shared_target_image_and_removal();
+    test_scaled_target_dimensions();
+    test_unit_render_scale_target_dimensions();
     test_invalid_device_memory_type();
     return failures == 0 ? 0 : 1;
 }
