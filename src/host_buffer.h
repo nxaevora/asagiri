@@ -15,6 +15,7 @@
 struct HostBufferOverride {
     uint32_t stage = 0;
     uint32_t slot = 0;
+    uint64_t program_address = 0;
     uint64_t size = 0;
     std::vector<uint8_t> bytes;
 };
@@ -30,6 +31,7 @@ inline void copy_host_overrides(const asagiri_submission& submission, std::vecto
         HostBufferOverride copy;
         copy.stage = source.stage;
         copy.slot = source.slot;
+        copy.program_address = source.program_address;
         copy.size = source.size;
         const uint8_t* begin = static_cast<const uint8_t*>(source.data);
         copy.bytes.assign(begin, begin + static_cast<size_t>(source.size));
@@ -37,13 +39,17 @@ inline void copy_host_overrides(const asagiri_submission& submission, std::vecto
     }
 }
 
-// Matches on (stage, slot) only. Returns nullptr when no entry matches.
+// Matches on (stage, slot). An exact program_address wins over the wildcard 0.
+// Returns nullptr when no entry matches.
 inline const HostBufferOverride* find_host_override(const std::vector<HostBufferOverride>& overrides, uint32_t stage,
-                                                    uint32_t slot) {
+                                                    uint32_t slot, uint64_t program_address) {
+    const HostBufferOverride* wildcard = nullptr;
     for (const HostBufferOverride& entry : overrides) {
-        if (entry.stage == stage && entry.slot == slot) { return &entry; }
+        if (entry.stage != stage || entry.slot != slot) { continue; }
+        if (program_address != 0 && entry.program_address == program_address) { return &entry; }
+        if (entry.program_address == 0 && wildcard == nullptr) { wildcard = &entry; }
     }
-    return nullptr;
+    return wildcard;
 }
 
 // Materialize an override into a descriptor-sized staging slice. A short

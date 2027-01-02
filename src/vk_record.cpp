@@ -306,7 +306,7 @@ void store_buffer_binding(const VkRecordContext& context, BindingTable& table, c
     entry.resolved = op.resolved;
     entry.has_native = op.has_native;
     if (context.host_overrides != nullptr) {
-        if (const auto* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot)) {
+        if (const auto* override_entry = find_host_override(*context.host_overrides, op.stage, op.slot, 0)) {
             entry.host_data = override_entry->bytes.empty() ? nullptr : override_entry->bytes.data();
             entry.host_size = override_entry->size;
             if (override_entry->size != op.size && context.log != nullptr) {
