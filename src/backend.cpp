@@ -58,7 +58,7 @@ void Backend::init(VkDevice device, const VulkanLoader& vk, const asagiri_create
     textures_.init(device, &vk, &memory_, &resource_destroy_gen_, render_scale_);
     submit_tex_init_.set_render_scale(render_scale_);
     shaders_.init(device, &vk);
-    pipelines_.init(vk, device);
+    pipelines_.init(vk, device, render_scale_);
 }
 
 void Backend::invalidate(Span span) {

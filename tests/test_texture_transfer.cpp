@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright 2026 the NXAevora contributors
 #include "render_fixture.h"
+#include "op_decode.h"
+#include "texture_cache.h"
 
 #include <array>
 #include <bit>
+
+namespace asagiri_res {
+bool validate_transfer_region(const TextureImage& image, const asagiri_op::Target& target, uint32_t type,
+                              const uint32_t* box, VkOffset3D& offset, VkExtent3D& extent, VkExtent3D& mip,
+                              std::string& error);
+}
 
 namespace {
 
@@ -73,9 +81,62 @@ bool verify(const Fixture& f, Expected expected) {
     return true;
 }
 
+bool transfer_region_scaling() {
+    asagiri_res::TextureImage image;
+    image.width = 1920;
+    image.height = 1080;
+    image.scaled_width = 3840;
+    image.scaled_height = 2160;
+    image.is_scaled = true;
+    image.levels = 1;
+    image.array_layers = 1;
+    image.depth = 1;
+    image.type = VK_IMAGE_TYPE_2D;
+    asagiri_op::Target target{};
+    std::string error;
+    VkOffset3D offset{};
+    VkExtent3D extent{}, mip{};
+    const uint32_t whole[6] = {0, 0, 0, 100, 100, 1};
+    if (!asagiri_res::validate_transfer_region(image, target, 0, whole, offset, extent, mip, error) ||
+        offset.x != 0 || offset.y != 0 || offset.z != 0 || extent.width != 200 || extent.height != 200 ||
+        extent.depth != 1 || mip.width != 3840 || mip.height != 2160) {
+        std::fprintf(stderr, "scaled transfer region: %s\n", error.c_str());
+        return false;
+    }
+    const uint32_t moved[6] = {100, 50, 0, 100, 100, 1};
+    if (!asagiri_res::validate_transfer_region(image, target, 0, moved, offset, extent, mip, error) ||
+        offset.x != 200 || offset.y != 100 || extent.width != 200 || extent.height != 200) {
+        std::fprintf(stderr, "scaled transfer offset: %s\n", error.c_str());
+        return false;
+    }
+    const uint32_t too_wide[6] = {0, 0, 0, 1921, 100, 1};
+    if (asagiri_res::validate_transfer_region(image, target, 0, too_wide, offset, extent, mip, error)) {
+        std::fprintf(stderr, "scaled transfer validation accepted a guest out-of-range box\n");
+        return false;
+    }
+    asagiri_res::TextureImage plain;
+    plain.width = 1920;
+    plain.height = 1080;
+    plain.scaled_width = 1920;
+    plain.scaled_height = 1080;
+    plain.is_scaled = false;
+    plain.levels = 1;
+    plain.array_layers = 1;
+    plain.depth = 1;
+    plain.type = VK_IMAGE_TYPE_2D;
+    if (!asagiri_res::validate_transfer_region(plain, target, 0, moved, offset, extent, mip, error) ||
+        offset.x != 100 || offset.y != 50 || extent.width != 100 || extent.height != 100 ||
+        mip.width != 1920 || mip.height != 1080) {
+        std::fprintf(stderr, "unit scale transfer region: %s\n", error.c_str());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
+    if (!transfer_region_scaling()) { return 1; }
     Fixture f;
     if (!f.init()) { return 1; }
     for (uint32_t id : {kA, kB, kC, kD}) { texture(f, id); }

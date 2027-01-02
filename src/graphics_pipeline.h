@@ -113,7 +113,7 @@ public:
     GraphicsPipelineCache(const GraphicsPipelineCache&) = delete;
     GraphicsPipelineCache& operator=(const GraphicsPipelineCache&) = delete;
 
-    void init(const VulkanLoader& loader, VkDevice device);
+    void init(const VulkanLoader& loader, VkDevice device, float render_scale = 1.0f);
     void reset();
 
     // A null or invalidated shadow emits all dynamic state on the next bind.
@@ -135,8 +135,9 @@ public:
     // current scissor, or the full attachment when it is disabled.
     struct ClearScissor {
         const VkRect2D* rect;
+        bool already_scaled = false;
         ClearScissor(const VkRecordState& state) : rect(state.has_scissor[0] ? state.scissors : nullptr) {}
-        ClearScissor(const VkRect2D& value) : rect(&value) {}
+        ClearScissor(const VkRect2D& value, bool scaled = false) : rect(&value), already_scaled(scaled) {}
     };
     uint64_t starts = 0;
     bool matches(const RenderTargets& targets) const;

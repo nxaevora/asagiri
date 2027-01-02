@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 
 #include "backend.h"
+#include "scale.h"
 
 #include <algorithm>
 #include <bit>
@@ -24,6 +25,11 @@ constexpr VkImageLayout kDst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 bool fail(std::string& error, const char* reason) {
     error = reason;
     return false;
+}
+
+int32_t scaled_offset(uint32_t value, float scale) {
+    // Offsets are non-negative; zero stays zero because scale_dim has a 1 pixel minimum.
+    return static_cast<int32_t>(value ? asagiri_res::scale_dim(value, scale) : 0u);
 }
 
 asagiri_objects::Identity identity(const Target& t) {
@@ -86,6 +92,16 @@ bool region(const TextureImage& image, const Target& target, uint32_t type, cons
     r.view.layer_count = volume ? 1 : d;
     r.offset = {int32_t(x), int32_t(y), volume ? int32_t(base + z) : 0};
     r.extent = {w, h, volume ? d : 1};
+    if (image.is_scaled && image.width && image.height && image.scaled_width && image.scaled_height) {
+        const float scale_x = static_cast<float>(image.scaled_width) / static_cast<float>(image.width);
+        const float scale_y = static_cast<float>(image.scaled_height) / static_cast<float>(image.height);
+        r.offset.x = scaled_offset(x, scale_x);
+        r.offset.y = scaled_offset(y, scale_y);
+        r.extent.width = asagiri_res::scale_dim(w, scale_x);
+        r.extent.height = asagiri_res::scale_dim(h, scale_y);
+        r.mip.width = asagiri_res::scale_dim(r.mip.width, scale_x);
+        r.mip.height = asagiri_res::scale_dim(r.mip.height, scale_y);
+    }
     return true;
 }
 
@@ -119,6 +135,8 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
     const asagiri_vk::RenderAttachment attachment{handle, image.format.vk_format, {r.mip.width, r.mip.height},
                                                   view.layer_count, image.samples, true};
     const VkRect2D bounds{{r.offset.x, r.offset.y}, {r.extent.width, r.extent.height}};
+    // The region is already scaled by region() when image.is_scaled; do not scale again in clear().
+    const asagiri_vk::RenderPassController::ClearScissor clear_bounds(bounds, true);
     asagiri_vk::RenderPassController pass;
     asagiri_vk::RenderTargets targets;
     bool ok;
@@ -128,7 +146,7 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
         asagiri_op::ClearColor color{};
         color.mask = clear.mask & 15;
         std::memcpy(color.color, clear.color, sizeof(color.color));
-        ok = pass.clear_color(vk, cb, targets, bounds, color, pipelines, error);
+        ok = pass.clear_color(vk, cb, targets, clear_bounds, color, pipelines, error);
     } else {
         targets.depth = attachment;
         asagiri_op::ClearDepthStencil ds{};
@@ -136,7 +154,7 @@ bool clear_rect(const VulkanLoader& vk, VkCommandBuffer cb, TextureCache& textur
         ds.stencil_mask = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) ? 0xffu : 0u;
         ds.depth_bits = clear.color[0];
         ds.stencil = clear.color[1];
-        ok = pass.clear_depth_stencil(vk, cb, targets, bounds, ds, pipelines, error);
+        ok = pass.clear_depth_stencil(vk, cb, targets, clear_bounds, ds, pipelines, error);
     }
     pass.end(vk, cb);
     return ok;
@@ -199,6 +217,17 @@ bool copy_region(const VulkanLoader& vk, VkCommandBuffer cb, const TextureImage&
 }
 
 } // namespace
+
+bool validate_transfer_region(const TextureImage& image, const asagiri_op::Target& target, uint32_t type,
+                              const uint32_t* box, VkOffset3D& offset, VkExtent3D& extent, VkExtent3D& mip,
+                              std::string& error) {
+    Region r;
+    if (!region(image, target, type, box, r, error)) { return false; }
+    offset = r.offset;
+    extent = r.extent;
+    mip = r.mip;
+    return true;
+}
 
 bool Backend::validate_transfer(Batch& batch, const Op& op, std::string& error) {
     auto desc = [&](const Target& t) -> const asagiri_texture_desc& {

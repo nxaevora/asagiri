@@ -2,6 +2,7 @@
 // Copyright 2026 the NXAevora contributors
 #include "graphics_pipeline.h"
 #include "guest_memory.h"
+#include "scale.h"
 
 #include <algorithm>
 #include <bit>
@@ -98,6 +99,33 @@ bool describe(const RenderTargets& targets, Formats& formats, Area& area, std::s
         if (mask & VK_IMAGE_ASPECT_STENCIL_BIT) { formats.stencil = targets.depth.format; }
     }
     return true;
+}
+
+uint32_t scaled_dim(uint32_t value, float scale) {
+    // scale_dim has a 1 pixel minimum; zero stays zero for offsets and empty rects.
+    return value ? asagiri_res::scale_dim(value, scale) : 0u;
+}
+
+int32_t scaled_coord(int32_t value, float scale) {
+    if (!value) { return 0; }
+    if (value < 0) { return -static_cast<int32_t>(scaled_dim(static_cast<uint32_t>(-int64_t(value)), scale)); }
+    return static_cast<int32_t>(scaled_dim(static_cast<uint32_t>(value), scale));
+}
+
+VkRect2D scaled_scissor(const VkRect2D& rect, float scale) {
+    if (scale == 1.0f) { return rect; }
+    return {{scaled_coord(rect.offset.x, scale), scaled_coord(rect.offset.y, scale)},
+            {scaled_dim(rect.extent.width, scale), scaled_dim(rect.extent.height, scale)}};
+}
+
+ViewportState scaled_viewport(const ViewportState& vp, float scale) {
+    if (scale == 1.0f) { return vp; }
+    ViewportState scaled = vp;
+    scaled.x = vp.x * scale;
+    scaled.y = vp.y * scale;
+    scaled.width = vp.width * scale;
+    scaled.height = vp.height * scale;
+    return scaled;
 }
 
 VkRect2D scissor(const VkRect2D* rect, VkExtent2D extent) {
@@ -521,7 +549,7 @@ VkResult create_pipeline(const VulkanLoader& vk, VkDevice device, VkPipelineCach
 }
 
 void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState& state, const Raster& raster,
-                 VkExtent2D extent, bool read_only, RecordedStateShadow& shadow, uint8_t groups) {
+                 VkExtent2D extent, float render_scale, bool read_only, RecordedStateShadow& shadow, uint8_t groups) {
     auto changed = [&](size_t slot, const auto& value) {
         static_assert(sizeof(value) <= sizeof(shadow.dynamic[0]));
         auto* last = shadow.dynamic[slot].data();
@@ -532,8 +560,9 @@ void set_dynamic(const VulkanLoader& vk, VkCommandBuffer cb, const VkRecordState
     const auto& cmd = vk.commands;
     if (groups & kDynViewportScissor) {
         const auto& vp = state.viewports[0];
-        auto rect = scissor(state.has_scissor[0] ? state.scissors : nullptr, extent);
-        auto viewport = upper_left_viewport(vp);
+        const auto scaled = state.has_scissor[0] ? scaled_scissor(state.scissors[0], render_scale) : VkRect2D{};
+        auto rect = scissor(state.has_scissor[0] ? &scaled : nullptr, extent);
+        auto viewport = upper_left_viewport(scaled_viewport(vp, render_scale));
         if (!vp.has_viewport || !vp.width || !vp.height) {
             if (vp.has_viewport) { rect.extent = {}; }
             viewport = {0, float(extent.height), float(extent.width), -float(extent.height), viewport.minDepth,
@@ -646,6 +675,7 @@ thread_local uint64_t asagiri_test_pipeline_lookups = 0;
 struct GraphicsPipelineCache::Impl {
     const VulkanLoader& vk;
     VkDevice device;
+    float render_scale = 1.0f;
     VkPipelineCache cache{};
     std::unordered_map<GraphicsPipelineKey, VkPipeline, KeyHash> pipelines;
 
@@ -673,7 +703,8 @@ struct GraphicsPipelineCache::Impl {
         return hot_[(h * 0x9e3779b185ebca87ull) >> 55];
     }
 
-    Impl(const VulkanLoader& loader, VkDevice device) : vk(loader), device(device) {}
+    Impl(const VulkanLoader& loader, VkDevice device, float render_scale = 1.0f)
+        : vk(loader), device(device), render_scale(render_scale) {}
     ~Impl() {
         for (const auto& pair : pipelines) { vk.destroyPipeline(device, pair.second, nullptr); }
         if (cache) { vk.destroyPipelineCache(device, cache, nullptr); }
@@ -710,8 +741,8 @@ struct GraphicsPipelineCache::Impl {
 GraphicsPipelineCache::GraphicsPipelineCache() = default;
 GraphicsPipelineCache::~GraphicsPipelineCache() = default;
 
-void GraphicsPipelineCache::init(const VulkanLoader& loader, VkDevice device) {
-    impl_ = std::make_unique<Impl>(loader, device);
+void GraphicsPipelineCache::init(const VulkanLoader& loader, VkDevice device, float render_scale) {
+    impl_ = std::make_unique<Impl>(loader, device, render_scale);
 }
 
 void GraphicsPipelineCache::reset() { impl_.reset(); }
@@ -735,7 +766,9 @@ bool GraphicsPipelineCache::bind(VkCommandBuffer cb, const RenderTargets& target
     auto dynamic = [&](const Raster& raster, VkExtent2D extent) {
         const bool narrow = same_draw && last.extent.width == extent.width && last.extent.height == extent.height;
         const auto groups = narrow ? state.dynamic_dirty_mask : kDynAll;
-        if (groups) { set_dynamic(vk, cb, state, raster, extent, targets.depth_read_only, last, groups); }
+        if (groups) {
+            set_dynamic(vk, cb, state, raster, extent, impl_->render_scale, targets.depth_read_only, last, groups);
+        }
     };
     bool reuse = last.pipeline && last.layout == layout && same_draw &&
                  !(dirty & (kDirtyTargets | kDirtyVertexLayout | kDirtyFixedState)) &&
@@ -927,11 +960,18 @@ bool RenderPassController::clear_depth_stencil(const VulkanLoader& loader, VkCom
 
 bool RenderPassController::clear(const VulkanLoader& loader, VkCommandBuffer cb, const RenderTargets& targets,
                                  ClearScissor bounds, VkClearAttachment attachment, uint32_t mask,
-                                 GraphicsPipelineCache&, std::string& error) {
+                                 GraphicsPipelineCache& pipelines, std::string& error) {
     Formats formats;
     Area area;
     if (!describe(targets, formats, area, error)) { return false; }
-    const VkClearRect rect{scissor(bounds.rect, area.extent), 0, area.layers};
+    VkRect2D scaled{};
+    const VkRect2D* bounds_rect = bounds.rect;
+    if (bounds_rect && !bounds.already_scaled) {
+        const float render_scale = pipelines.impl_ ? pipelines.impl_->render_scale : 1.0f;
+        scaled = scaled_scissor(*bounds_rect, render_scale);
+        bounds_rect = &scaled;
+    }
+    const VkClearRect rect{scissor(bounds_rect, area.extent), 0, area.layers};
     if (!rect.rect.extent.width || !rect.rect.extent.height) { return true; }
     uint32_t required = 0;
     if (attachment.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
