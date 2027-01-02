@@ -5,6 +5,7 @@
 
 #include "blocklinear.h"
 #include "buffer_cache.h"
+#include "scale.h"
 
 #include <algorithm>
 #include <bit>
@@ -16,6 +17,7 @@ namespace {
 using namespace asagiri_tex;
 
 constexpr uint32_t kMaxSamplers = 3072;
+constexpr uint32_t kMaxImageExtent = 16384;
 constexpr VkImageAspectFlags kDepthStencil = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
 constexpr VkFormat kColor32[] = {
     VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_SNORM,
@@ -161,9 +163,9 @@ void TextureInitTracker::remember(uint64_t address) {
 }
 
 std::shared_ptr<TextureImage> TextureInitTracker::resolve(const asagiri_texture_desc& desc, std::string& error,
-                                                          uint64_t generation) {
+                                                          uint64_t generation, bool scale_target) {
     remember(desc.address);
-    return TextureCache::resolve(desc, error, generation);
+    return TextureCache::resolve(desc, error, generation, scale_target);
 }
 
 std::shared_ptr<TextureImage> TextureInitTracker::resolve(const DecodedTic& tic, uint32_t& layer, std::string& error) {
@@ -222,12 +224,13 @@ TextureSampler::~TextureSampler() {
 }
 
 void TextureCache::init(VkDevice device, const VulkanLoader* loader, DeviceMemoryAllocator* allocator,
-                        std::atomic<uint64_t>* destroy_gen) {
+                        std::atomic<uint64_t>* destroy_gen, float render_scale) {
     shutdown();
     device_ = device;
     loader_ = loader;
     allocator_ = allocator;
     destroy_gen_ = destroy_gen;
+    render_scale_ = render_scale;
 }
 
 void TextureCache::shutdown() {
@@ -239,22 +242,27 @@ void TextureCache::shutdown() {
     shadow_sampler_.reset();
     samplers_.clear();
     serial_ = 0;
+    render_scale_ = 1.0f;
     device_ = VK_NULL_HANDLE;
     loader_ = nullptr;
     allocator_ = nullptr;
 }
 
 std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_desc& desc, FormatInfo format,
-                                                          std::string& error) {
+                                                          std::string& error, bool scale_target) {
     const auto view = nvn_view_type(desc.target);
     const auto type = image_type(view);
     const uint32_t layers = layer_count(desc);
     const uint32_t depth = type == VK_IMAGE_TYPE_3D ? desc.depth : 1;
     const uint32_t height = type == VK_IMAGE_TYPE_1D ? 1 : desc.height;
     const uint32_t levels = std::max(desc.levels, 1u);
+    const uint32_t scaled_width = scale_target ? asagiri_res::scale_dim(desc.width, render_scale_) : desc.width;
+    const uint32_t scaled_height = scale_target ? asagiri_res::scale_dim(height, render_scale_) : height;
+    const bool is_scaled = scale_target && (scaled_width != desc.width || scaled_height != height);
     const uint32_t longest = std::max({desc.width, height, depth});
     if (!format.bytes_per_block || type == VK_IMAGE_TYPE_MAX_ENUM || !desc.width || !height || !depth ||
-        longest > 16384 || layers > 2048 || depth > 2048 || levels > static_cast<uint32_t>(std::bit_width(longest)) || desc.samples > 1 ||
+        longest > kMaxImageExtent || scaled_width > kMaxImageExtent || scaled_height > kMaxImageExtent ||
+        layers > 2048 || depth > 2048 || levels > static_cast<uint32_t>(std::bit_width(longest)) || desc.samples > 1 ||
         (cube(view) && (desc.width != height || layers % 6)) ||
         (type == VK_IMAGE_TYPE_3D && (format.aspect & kDepthStencil))) {
         error = "unsupported image format, dimensions or sample count";
@@ -288,6 +296,9 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     result->layer_stride = stride;
     result->width = desc.width;
     result->height = height;
+    result->scaled_width = scaled_width;
+    result->scaled_height = scaled_height;
+    result->is_scaled = is_scaled;
     result->depth = depth;
     result->array_layers = layers;
     result->levels = levels;
@@ -298,7 +309,7 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     VkImageCreateInfo info{};
     info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     info.imageType = type;
-    info.extent = {desc.width, height, depth};
+    info.extent = {scaled_width, scaled_height, depth};
     info.arrayLayers = layers;
     info.mipLevels = levels;
     info.samples = result->samples;
@@ -343,9 +354,10 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     return result;
 }
 
-std::shared_ptr<TextureImage> TextureCache::create_private(const asagiri_texture_desc& desc, std::string& error) {
+std::shared_ptr<TextureImage> TextureCache::create_private(const asagiri_texture_desc& desc, std::string& error,
+                                                            bool scale_target) {
     if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }
-    return create_image(desc, map_nvn_format(desc.format, allocator_->d24s8_supported()), error);
+    return create_image(desc, map_nvn_format(desc.format, allocator_->d24s8_supported()), error, scale_target);
 }
 
 bool TextureCache::Entry::matches(const asagiri_texture_desc& desc, uint64_t gen, const FormatInfo& format) const {
@@ -377,19 +389,20 @@ std::shared_ptr<TextureImage> TextureCache::existing(const asagiri_texture_desc&
 }
 
 std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& desc, std::string& error,
-                                                    uint64_t generation) {
+                                                    uint64_t generation, bool scale_target) {
     if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }
     const auto format = map_nvn_format(desc.format, allocator_->d24s8_supported());
     const auto [begin, end] = by_gva_.equal_range(desc.address);
+    const bool want_scaled = scale_target && render_scale_ != 1.0f;
     for (auto it = begin; it != end; ++it) {
         auto& entry = it->second;
-        if (entry.matches(desc, generation, format)) {
+        if (entry.matches(desc, generation, format) && entry.image->is_scaled == want_scaled) {
             entry.generation = generation;
             entry.descriptor = desc;
             return entry.image;
         }
     }
-    auto image = create_image(desc, format, error);
+    auto image = create_image(desc, format, error, scale_target);
     if (image) {
         by_gva_.emplace(desc.address, Entry{generation, image, desc});
         max_storage_size_ = std::max(max_storage_size_, image->storage_size);

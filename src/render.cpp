@@ -355,8 +355,15 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
         if (!t.texture) { return true; }
         auto& image = images[i];
         const asagiri_objects::Identity id{ASAGIRI_OBJECT_TEXTURE, t.texture, t.generation};
-        image = preparing ? submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)),
-                                                    error, t.generation) : texture(batch, id, error);
+        if (preparing) {
+            image = submit_tex_init_.resolve(std::get<asagiri_texture_desc>(*batch.objects.at(id)), error,
+                                             t.generation, true);
+        } else {
+            const auto* found = batch.objects.pinned(id);
+            if (!found) { error = "missing texture descriptor"; return false; }
+            image = textures_.resolve(std::get<asagiri_texture_desc>(**found), error, t.generation, true);
+            if (image) { batch.pin(image); }
+        }
         if (!image) { return false; }
         auto& key = views[i];
         key.is_attachment = true;
@@ -377,7 +384,8 @@ bool Backend::attachments(Batch& batch, const State& state, bool discard, bool p
         if (!a.view) { return false; }
         a.format = key.format;
         a.layers = key.layer_count;
-        a.extent = {std::max(1u, image->width >> key.base_mip), std::max(1u, image->height >> key.base_mip)};
+        a.extent = {std::max(1u, (image->is_scaled ? image->scaled_width : image->width) >> key.base_mip),
+                    std::max(1u, (image->is_scaled ? image->scaled_height : image->height) >> key.base_mip)};
         a.samples = image->samples;
         a.defined = image->layout.state(key.base_mip, key.base_layer)->layout != VK_IMAGE_LAYOUT_UNDEFINED;
         return true;
