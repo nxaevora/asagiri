@@ -737,6 +737,9 @@ class Backend {
     // Engine sampler anisotropy override from asagiri_create_info. 0 or 1 means no override.
     // Set once in Backend::init and immutable for the instance lifetime.
     uint32_t max_anisotropy_ = 0;
+    // Engine render scale from asagiri_create_info. 0.0f is normalized to 1.0f.
+    // Set once in Backend::init and immutable for the instance lifetime.
+    float render_scale_ = 1.0f;
 public:
     ~Backend();
     uint64_t resource_destroy_gen() const { return resource_destroy_gen_.load(std::memory_order_acquire); }
