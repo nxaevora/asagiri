@@ -50,6 +50,18 @@ VkImageType image_type(VkImageViewType view) {
     }
 }
 
+struct ImageExtent {
+    uint32_t width, height;
+    bool scaled;
+};
+
+// Small targets can round back to their guest dimensions at fractional scales.
+ImageExtent effective_extent(uint32_t width, uint32_t height, float scale) {
+    if (scale == 1.0f) { return {width, height, false}; }
+    const auto w = scale_dim(width, scale), h = scale_dim(height, scale);
+    return {w, h, w != width || h != height};
+}
+
 bool cube(VkImageViewType view) {
     return view == VK_IMAGE_VIEW_TYPE_CUBE || view == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
 }
@@ -256,9 +268,8 @@ std::shared_ptr<TextureImage> TextureCache::create_image(const asagiri_texture_d
     const uint32_t depth = type == VK_IMAGE_TYPE_3D ? desc.depth : 1;
     const uint32_t height = type == VK_IMAGE_TYPE_1D ? 1 : desc.height;
     const uint32_t levels = std::max(desc.levels, 1u);
-    const uint32_t scaled_width = scale_target ? asagiri_res::scale_dim(desc.width, render_scale_) : desc.width;
-    const uint32_t scaled_height = scale_target ? asagiri_res::scale_dim(height, render_scale_) : height;
-    const bool is_scaled = scale_target && (scaled_width != desc.width || scaled_height != height);
+    const auto [scaled_width, scaled_height, is_scaled] =
+        effective_extent(desc.width, height, scale_target ? render_scale_ : 1.0f);
     const uint32_t longest = std::max({desc.width, height, depth});
     if (!format.bytes_per_block || type == VK_IMAGE_TYPE_MAX_ENUM || !desc.width || !height || !depth ||
         longest > kMaxImageExtent || scaled_width > kMaxImageExtent || scaled_height > kMaxImageExtent ||
@@ -393,10 +404,12 @@ std::shared_ptr<TextureImage> TextureCache::resolve(const asagiri_texture_desc& 
     if (!allocator_ || !allocator_->ensure_probed(error)) { return {}; }
     const auto format = map_nvn_format(desc.format, allocator_->d24s8_supported());
     const auto [begin, end] = by_gva_.equal_range(desc.address);
-    const bool want_scaled = scale_target && render_scale_ != 1.0f;
+    const float scale = scale_target ? render_scale_ : 1.0f;
     for (auto it = begin; it != end; ++it) {
         auto& entry = it->second;
-        if (entry.matches(desc, generation, format) && entry.image->is_scaled == want_scaled) {
+        if (!entry.matches(desc, generation, format)) { continue; }
+        const auto& image = *entry.image;
+        if (image.is_scaled == effective_extent(image.width, image.height, scale).scaled) {
             entry.generation = generation;
             entry.descriptor = desc;
             return entry.image;
